@@ -102,6 +102,8 @@ func (f *si64UnaryOperator) unaryOpType() ʘUnaryOperatorType {
 	switch f {
 	case &absi64:
 		return absOpType
+	case &signi64:
+		return signOpType
 	case &negi64:
 		return negOpType
 	}
@@ -113,6 +115,8 @@ func (f *si32UnaryOperator) unaryOpType() ʘUnaryOperatorType {
 	switch f {
 	case &absi32:
 		return absOpType
+	case &signi32:
+		return signOpType
 	case &negi32:
 		return negOpType
 	}
