@@ -451,28 +451,14 @@ func (op repeatOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal Value,
 		t = tensor.New(tensor.FromScalar(s))
 	case tensor.Tensor:
 		if iv.Shape().IsScalarEquiv() {
-			data := iv.Data()
-			switch dt := data.(type) {
-			case float64:
-				ptd := pt.Data().([]float64)
-				for i := range ptd {
-					ptd[i] = dt
-				}
-			case float32:
-				ptd := pt.Data().([]float32)
-				for i := range ptd {
-					ptd[i] = dt
-				}
-			case []float64:
-				ptd := pt.Data().([]float64)
-				for i := range ptd {
-					ptd[i] = dt[0]
-				}
-			case []float32:
-				ptd := pt.Data().([]float32)
-				for i := range ptd {
-					ptd[i] = dt[0]
-				}
+			dense, ok := iv.(*tensor.Dense)
+			if !ok {
+				return nil, errors.Errorf(nyiTypeFail, "repeatOp.UsePreallocDo()", iv)
+			}
+			// prealloc is recycled memory, so a dtype that is not written here
+			// would come back as whatever was left in it.
+			if err = pt.Memset(dense.Get(0)); err != nil {
+				return nil, errors.Wrapf(err, "Failed to repeat a single %v", dense.Dtype())
 			}
 			return pt, nil
 		}
