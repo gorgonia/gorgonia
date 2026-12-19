@@ -226,6 +226,20 @@ func (m *tapeMachine) Run(frag fragment) (err error) {
 }
 
 func (m *tapeMachine) RunAll() (err error) {
+	if !CUDA && m.ExternMetadata.WorkAvailable() == nil {
+		// Nothing has to run on this thread meanwhile, so the program can. Passing
+		// it on to another goroutine takes long compared to a small graph, and a
+		// panic there could not be recovered from.
+		errChan, doneChan := make(chan error, 1), make(chan struct{}, 1)
+		m.runall(errChan, doneChan)
+		select {
+		case err := <-errChan:
+			return err
+		case <-doneChan:
+			return m.finish()
+		}
+	}
+
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	defer m.DoWork()
@@ -249,18 +263,22 @@ func (m *tapeMachine) RunAll() (err error) {
 		case err := <-errChan:
 			return err
 		case <-doneChan:
-			err := m.ExternMetadata.DoWork()
-			if err != nil {
-				return err
-			}
-			for _, closure := range m.closureQueue {
-				if err := closure(); err != nil {
-					return err
-				}
-			}
-			return nil
+			return m.finish()
 		}
 	}
+}
+
+// finish does what is left once all instructions have run.
+func (m *tapeMachine) finish() error {
+	if err := m.ExternMetadata.DoWork(); err != nil {
+		return err
+	}
+	for _, closure := range m.closureQueue {
+		if err := closure(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *tapeMachine) runall(errChan chan error, doneChan chan struct{}) {
