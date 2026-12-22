@@ -450,13 +450,16 @@ func TestSigmoidDiff(t *testing.T) {
 
 	correct := math.Exp(-v) / ((1 + math.Exp(-v)) * (1 + math.Exp(-v)))
 	xG := x.boundTo.(*dualValue).d
-	assert.True(dawson.CloseF64(correct, extractF64(xG)))
+	// The derivative is computed as y*(1-y), which loses relative precision as y
+	// approaches 1. x is random and unbounded, so only the absolute error is bounded.
+	const delta = 1e-15
+	assert.InDelta(correct, extractF64(xG), delta)
 
 	// Tensor edition
 	xdvd := xT.boundTo.(*dualValue).d
 	negCorrect := math.Exp(v) / ((1 + math.Exp(v)) * (1 + math.Exp(v)))
 	corrects := []float64{negCorrect, correct}
-	assert.True(floatsEqual64(corrects, extractF64s(xdvd)))
+	assert.InDeltaSlice(corrects, extractF64s(xdvd), delta)
 }
 
 func TestLog1pDiff(t *testing.T) {
