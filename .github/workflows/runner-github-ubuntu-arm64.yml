@@ -1,0 +1,78 @@
+## DO NOT EDIT - This file is generated
+on: [pull_request]
+name: Build and Tests on Linux/arm64
+env:
+  GOPROXY: "https://proxy.golang.org"
+jobs:
+  stable-go:
+    name: Build and test on latest stable Go release - Linux/arm64 
+    env:
+      GOVERSION: 'stable'
+    strategy:
+      matrix:
+        experimental: [false]
+        tags: [none]
+    runs-on: "ubuntu-24.04-arm"
+    continue-on-error: ${{ matrix.experimental }}
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+    # Also caches the Go build and module caches, keyed on go.sum
+    - name: Install Go
+      uses: actions/setup-go@v7
+      with:
+        go-version: ${{ env.GOVERSION }}
+    - name: Build without tags (all plateforms)
+      if: matrix.tags == 'none'
+      run: |
+        GOARCH=arm GOOS=linux go build . 
+        GOARCH=amd64 GOOS=linux go build .
+        GOARCH=amd64 GOOS=darwin go build .
+    - name: Test without tags
+      if: matrix.tags == 'none'
+      run: |
+        go test  -timeout 30m
+    - name: Build with tag 
+      if: matrix.tags != 'none'
+      run: |
+        go build -tags=${{ matrix.tags }}
+    - name: Test with tag
+      if: matrix.tags != 'none'
+      run: |
+        go test  -timeout 30m -tags=${{ matrix.tags }}
+  previous-go:
+    name: Build and test on previous stable Go release - Linux/arm64 
+    env:
+      GOVERSION: 'oldstable'
+    strategy:
+      matrix:
+        experimental: [false]
+        tags: [none]
+    runs-on: "ubuntu-24.04-arm"
+    continue-on-error: ${{ matrix.experimental }}
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+    # Also caches the Go build and module caches, keyed on go.sum
+    - name: Install Go
+      uses: actions/setup-go@v7
+      with:
+        go-version: ${{ env.GOVERSION }}
+    - name: Build without tags (all plateforms)
+      if: matrix.tags == 'none'
+      run: |
+        GOARCH=arm GOOS=linux go build . 
+        GOARCH=amd64 GOOS=linux go build .
+        GOARCH=amd64 GOOS=darwin go build .
+    - name: Test without tags
+      if: matrix.tags == 'none'
+      run: |
+        go test  -timeout 30m
+    - name: Build with tag 
+      if: matrix.tags != 'none'
+      run: |
+        go build -tags=${{ matrix.tags }}
+    - name: Test with tag
+      if: matrix.tags != 'none'
+      run: |
+        go test  -timeout 30m -tags=${{ matrix.tags }}
