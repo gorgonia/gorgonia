@@ -146,6 +146,19 @@ func TestEagerMachine_gradients(t *testing.T) {
 				assert.Equal(t, n.Value().Shape().TotalSize(), grad.Shape().TotalSize())
 			}
 
+			// again, but with memory left over from the first time
+			first := make([][]float64, len(in))
+			for i, n := range in {
+				first[i] = append([]float64(nil), eagerGrad(t, n)...)
+			}
+			for rep := 0; rep < 2; rep++ {
+				m.ZeroGrad(in...)
+				require.NoError(t, m.Backward(cost))
+				for i, n := range in {
+					assert.Equal(t, first[i], eagerGrad(t, n), "input %d", i)
+				}
+			}
+
 			// against central differences
 			const h = 1e-5
 			for i := range vals {
@@ -424,5 +437,73 @@ func TestEagerMachine_releasesHistory(t *testing.T) {
 			t.Fatal("the history of a computation is still reachable after its results are gone")
 		case <-time.After(10 * time.Millisecond):
 		}
+	}
+}
+
+// The memory that Backward reuses must not be shared with anything that the user can get a hold of.
+func TestEagerMachine_recyclingIsInvisible(t *testing.T) {
+	m := NewEagerMachine()
+	x := NodeFromAny(m.Graph(), eagerDense(1, 3, 3), RequiresGrad())
+	f := func(scale float64) *Node {
+		h := Must(Tanh(Must(Mul(x, x))))
+		return Must(Sum(Must(HadamardProd(Must(HadamardProd(h, h)), NewConstant(scale)))))
+	}
+
+	grads, err := m.Grad(f(1), x)
+	require.NoError(t, err)
+	want := append([]float64(nil), eagerFloats(t, grads[0].Value())...)
+
+	mid := Must(Tanh(x))
+	midWant := append([]float64(nil), eagerFloats(t, mid.Value())...)
+	require.NoError(t, m.Backward(f(1)))
+	assert.InDeltaSlice(t, want, eagerGrad(t, x), 1e-12)
+	held, err := x.Grad()
+	require.NoError(t, err)
+	assert.NotEmpty(t, m.free)
+	for _, bufs := range m.free {
+		for _, buf := range bufs {
+			for _, v := range []Value{held, x.Value(), mid.Value(), grads[0].Value()} {
+				assert.NotEqual(t, v.Uintptr(), buf.Uintptr())
+			}
+		}
+	}
+
+	// another input, going through the same shapes with different values
+	other := NodeFromAny(m.Graph(), eagerDense(2, 3, 3), RequiresGrad())
+	require.NoError(t, m.Backward(Must(Sum(Must(Tanh(Must(Mul(other, other))))))))
+	assert.InDeltaSlice(t, want, eagerGrad(t, x), 1e-12)
+	assert.Equal(t, want, eagerFloats(t, grads[0].Value()))
+	assert.Equal(t, midWant, eagerFloats(t, mid.Value()))
+
+	// a failure halfway doesn't poison the next one
+	require.Error(t, m.Backward(x))
+	m.ZeroGrad(x)
+	require.NoError(t, m.Backward(f(2)))
+	for i := range want {
+		assert.InDelta(t, 2*want[i], eagerGrad(t, x)[i], 1e-12)
+	}
+	m.Reset()
+	assert.Empty(t, m.free)
+}
+
+// Cached types must not let through what would've been refused otherwise.
+func TestEagerMachine_typeCache(t *testing.T) {
+	m := NewEagerMachine()
+	g := m.Graph()
+	a := NodeFromAny(g, eagerDense(1, 2, 3))
+	f32 := NodeFromAny(g, tensor.New(tensor.WithShape(2, 3), tensor.Of(Float32)))
+	for i := 0; i < 2; i++ {
+		_, err := Add(a, f32)
+		assert.Error(t, err)
+		for _, tc := range []struct {
+			along []int
+			dims  int
+		}{{[]int{0}, 1}, {[]int{1}, 1}, {[]int{0, 1}, 0}} {
+			assert.Equal(t, tc.dims, Must(Sum(a, tc.along...)).Dims())
+		}
+		assert.Equal(t, 1, Must(Reshape(a, tensor.Shape{6})).Dims())
+		assert.Equal(t, 3, Must(Reshape(a, tensor.Shape{1, 2, 3})).Dims())
+		assert.Equal(t, Float64, Must(Gt(a, a, true)).Dtype())
+		assert.Equal(t, Bool, Must(Gt(a, a, false)).Dtype())
 	}
 }

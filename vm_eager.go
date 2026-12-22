@@ -3,6 +3,7 @@ package gorgonia
 import (
 	"sort"
 
+	"github.com/chewxy/hm"
 	"github.com/pkg/errors"
 	"gorgonia.org/tensor"
 )
@@ -45,13 +46,20 @@ type EagerMachine struct {
 	evalMode bool
 	watchNaN bool
 	watchInf bool
+
+	types map[eagerTypeKey]hm.Type // cache of inferred types
+
+	// Backward's intermediate results are never seen by the user, so their memory is reused by the next call to Backward.
+	inBackward bool
+	free       map[eagerBufKey][]Value // available for reuse
+	used       []Value                 // handed out during the current call to Backward
 }
 
 // NewEagerMachine creates a VM that executes operations as they are applied. Nodes have to be created in the graph returned by Graph().
 //
 // The supported options are EvalMode, WithNaNWatch, WithInfWatch and WithEngine.
 func NewEagerMachine(opts ...VMOpt) *EagerMachine {
-	m := &EagerMachine{g: NewGraph()}
+	m := &EagerMachine{g: NewGraph(), types: make(map[eagerTypeKey]hm.Type)}
 	m.g.eager = m
 	for _, opt := range opts {
 		opt(m)
@@ -71,11 +79,14 @@ func (m *EagerMachine) Graph() *ExprGraph { return m.g }
 // RunAll is a no-op: by the time it can be called, everything has already been executed. It exists to satisfy the VM interface.
 func (m *EagerMachine) RunAll() error { return nil }
 
-// Reset is a no-op: there is no program to rewind. It exists to satisfy the VM interface.
-func (m *EagerMachine) Reset() {}
+// Reset releases the memory that the machine holds on to in order to speed up the next call to Backward. Calling it is never required.
+func (m *EagerMachine) Reset() { m.free = nil }
 
-// Close is a no-op: the machine holds no external resources. It exists to satisfy the VM interface.
-func (m *EagerMachine) Close() error { return nil }
+// Close does the same as Reset: the machine holds no external resources. It exists to satisfy the VM interface.
+func (m *EagerMachine) Close() error {
+	m.Reset()
+	return nil
+}
 
 // SetEvalMode switches evaluation mode on or off. In evaluation mode, operations that behave differently
 // during training (e.g. Dropout) are executed in their non-training form.
@@ -99,6 +110,9 @@ func (m *EagerMachine) NoGrad(fn func() error) error {
 // The gradients are available with the .Grad() method of those inputs, and they accumulate: calling Backward again without clearing them
 // adds to what is already there. Solvers clear the gradients they've used; otherwise, use ZeroGrad.
 func (m *EagerMachine) Backward(loss *Node) error {
+	m.inBackward = true
+	defer m.recycle()
+
 	return m.NoGrad(func() error {
 		grads, err := m.backprop(loss, nil)
 		if err != nil {
@@ -146,6 +160,113 @@ func (m *EagerMachine) ZeroGrad(nodes ...*Node) {
 	}
 }
 
+// apply creates a node that is the result of applying op to children, and executes it.
+// It's the counterpart of what ApplyOp does for other graphs, without the parts that only matter if nodes are kept and compared.
+func (m *EagerMachine) apply(op Op, children Nodes) (*Node, error) {
+	if err := checkArity(op, len(children)); err != nil {
+		return nil, err
+	}
+	t, err := m.inferType(op, children)
+	if err != nil {
+		return nil, errors.Wrapf(err, "Type inference error. Op: %v. Children: %#Y, OpType:%v", op, children, op.Type())
+	}
+
+	ds := children.dimSizers()
+	s, err := op.InferShape(ds...)
+	returnDimSizers(ds)
+	if err != nil {
+		return nil, errors.Wrapf(err, "Failed to infer shape. Op: %v", op)
+	}
+
+	n := borrowNode()
+	n.dataOn = CPU
+	n.id = -1
+	n.t = t
+	n.op = op
+	n.g = m.g
+	if n.IsScalar() {
+		n.shape = scalarShape
+	} else {
+		n.shape = s.Clone()
+	}
+	// the node outlives this call as part of the history, so it must not share the caller's slice
+	n.children = make(Nodes, len(children))
+	for i, child := range children {
+		n.children[i] = m.g.addEagerNode(child)
+	}
+	m.g.addEagerNode(n)
+	incrNN()
+
+	if err = m.exec(n); err != nil {
+		return nil, err
+	}
+	return n, nil
+}
+
+// eagerTypeKey holds everything that the type of the result of an operation depends on.
+type eagerTypeKey struct {
+	op      interface{} // an Op if all of it matters. Otherwise a value that identifies the kind of Op, which makes use of a, b and c
+	a, b, c int
+	args    [2]hm.Type
+}
+
+type eagerOpKind byte
+
+const (
+	eagerSizeOp eagerOpKind = iota
+	eagerReshapeOp
+	eagerRepeatOp
+	eagerSumOp
+)
+
+// inferType is a cached inferNodeType. The same few combinations of operations and types come up over and over again
+// in a training loop, and inference is expensive compared to executing an operation on small values.
+func (m *EagerMachine) inferType(op Op, children Nodes) (hm.Type, error) {
+	var key eagerTypeKey
+	if len(children) > len(key.args) {
+		return inferNodeType(op, children...)
+	}
+	for i, child := range children {
+		key.args[i] = child.t
+	}
+
+	// Only ops of which it is known what their type depends on can be cached. That excludes ops from outside of this package.
+	switch o := op.(type) {
+	case elemBinOp, elemUnaryOp, linAlgBinOp:
+		key.op = op
+	case sizeOp:
+		key.op, key.a = eagerSizeOp, o.d
+	case reshapeOp:
+		key.op, key.a, key.b = eagerReshapeOp, o.from.Dims(), o.to.Dims()
+	case *repeatOp:
+		key.op, key.a = eagerRepeatOp, o.inputShape.Dims()
+	case sumOp:
+		var axes int // a bitmap
+		for _, axis := range o.along {
+			if axis < 0 || axis >= 32 {
+				return inferNodeType(op, children...)
+			}
+			axes |= 1 << uint(axis)
+		}
+		key.op, key.a, key.b, key.c = eagerSumOp, o.d, len(o.along), axes
+	default:
+		return inferNodeType(op, children...)
+	}
+
+	if t, ok := m.types[key]; ok {
+		return t, nil
+	}
+	t, err := inferNodeType(op, children...)
+	if err != nil {
+		return nil, err
+	}
+	switch t.(type) {
+	case TensorType, tensor.Dtype: // these are values, so they can be shared between nodes
+		m.types[key] = t
+	}
+	return t, nil
+}
+
 // exec executes the op of a freshly created node, and records how it was made if it's going to be needed for differentiation.
 func (m *EagerMachine) exec(n *Node) error {
 	inputs := make([]Value, len(n.children))
@@ -170,7 +291,7 @@ func (m *EagerMachine) exec(n *Node) error {
 		}
 	}
 
-	v, err := n.op.Do(inputs...)
+	v, err := m.do(n, inputs)
 	if err != nil {
 		return errors.Wrapf(err, execFail, n.op, n)
 	}
@@ -193,6 +314,71 @@ func (m *EagerMachine) exec(n *Node) error {
 		n.children = nil // nothing will ever walk through this node, so let go of the history
 	}
 	return nil
+}
+
+// eagerBufKey identifies interchangeable buffers.
+type eagerBufKey struct {
+	dt   tensor.Dtype
+	dims int
+	size [4]int
+}
+
+// do executes the op of n, reusing memory from the previous call to Backward if it can.
+func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
+	if !m.inBackward || n.IsScalar() || n.shape.Dims() > 4 {
+		return n.op.Do(inputs...)
+	}
+
+	// Only ops that are known to always write their result to memory of its own are eligible.
+	// Others may return (a view of) an input, which would then be overwritten while still in use.
+	var op UsePreallocDoer
+	switch o := n.op.(type) {
+	case elemBinOp:
+		op = o
+	case linAlgBinOp:
+		if o.āBinaryOperator != matMulOperator {
+			return n.op.Do(inputs...)
+		}
+		op = o
+	default:
+		return n.op.Do(inputs...)
+	}
+
+	key := eagerBufKey{dt: n.Dtype(), dims: n.shape.Dims()}
+	copy(key.size[:], n.shape)
+
+	var v Value
+	var err error
+	if bufs := m.free[key]; len(bufs) > 0 {
+		buf := bufs[len(bufs)-1]
+		m.free[key] = bufs[:len(bufs)-1]
+		if v, err = op.UsePreallocDo(buf, inputs...); err != nil {
+			v, err = n.op.Do(inputs...)
+		}
+	} else {
+		v, err = n.op.Do(inputs...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if t, ok := v.(*tensor.Dense); ok && t.Dtype() == key.dt && t.Shape().Eq(n.shape) {
+		m.used = append(m.used, v)
+	}
+	return v, nil
+}
+
+// recycle marks the end of Backward. What was used by it becomes available to the next one, and what wasn't is let go of.
+func (m *EagerMachine) recycle() {
+	m.inBackward = false
+	m.free = make(map[eagerBufKey][]Value, len(m.free))
+	for i, v := range m.used {
+		shape := v.Shape()
+		key := eagerBufKey{dt: v.Dtype(), dims: shape.Dims()}
+		copy(key.size[:], shape)
+		m.free[key] = append(m.free[key], v)
+		m.used[i] = nil
+	}
+	m.used = m.used[:0]
 }
 
 // backprop differentiates output, by walking backwards through the operations that led to it.
