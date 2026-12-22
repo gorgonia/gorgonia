@@ -200,11 +200,21 @@ func ApplyOp(op Op, children ...*Node) (retVal *Node, err error) {
 		return
 	}
 
+	if g.eager != nil {
+		// the node outlives this call as part of the tape, so it must not share the caller's slice.
+		children = append(Nodes(nil), children...)
+	}
+
 	ds := Nodes(children).dimSizers()
 	var s tensor.Shape
 	if s, err = op.InferShape(ds...); err == nil {
 		shapeLogf("inferred shape %v", s)
 		retVal = NewUniqueNode(WithType(retType), WithOp(op), WithChildren(children), In(g), WithShape(s...))
+		if g.eager != nil {
+			if err = g.eager.exec(retVal); err != nil {
+				retVal = nil
+			}
+		}
 	} else {
 		err = errors.Wrapf(err, "Failed to infer shape. Op: %v", op)
 		// retVal = newUniqueNode(withType(retType), withOp(op), withChildren(children), withGraph(g))

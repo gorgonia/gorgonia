@@ -1,0 +1,428 @@
+package gorgonia
+
+import (
+	"math"
+	"math/rand"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/pkg/errors"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorgonia.org/tensor"
+)
+
+func eagerDense(seed int64, shape ...int) *tensor.Dense {
+	r := rand.New(rand.NewSource(seed))
+	data := make([]float64, tensor.Shape(shape).TotalSize())
+	for i := range data {
+		data[i] = 0.2 + r.Float64() // positive, so that log and sqrt are defined
+	}
+	return tensor.New(tensor.WithShape(shape...), tensor.WithBacking(data))
+}
+
+func eagerFloats(t testing.TB, v Value) []float64 {
+	switch d := v.Data().(type) {
+	case float64:
+		return []float64{d}
+	case []float64:
+		return d
+	}
+	t.Fatalf("unexpected data %T", v.Data())
+	return nil
+}
+
+func eagerScalar(g *ExprGraph, v float64, name string) *Node {
+	return NewScalar(g, Float64, WithValue(v), WithName(name), RequiresGrad())
+}
+
+func eagerGrad(t testing.TB, n *Node) []float64 {
+	grad, err := n.Grad()
+	require.NoError(t, err)
+	return eagerFloats(t, grad)
+}
+
+type eagerGradCase struct {
+	name   string
+	shapes [][]int
+	noTape bool
+	f      func(in Nodes) (*Node, error)
+}
+
+func eagerGradCases() []eagerGradCase {
+	un := func(f func(*Node) (*Node, error)) func(Nodes) (*Node, error) {
+		return func(in Nodes) (*Node, error) { return f(in[0]) }
+	}
+	bin := func(f func(a, b *Node) (*Node, error)) func(Nodes) (*Node, error) {
+		return func(in Nodes) (*Node, error) { return f(in[0], in[1]) }
+	}
+	one := [][]int{{2, 3}}
+	two := [][]int{{2, 3}, {2, 3}}
+	return []eagerGradCase{
+		{name: "Add", shapes: two, f: bin(Add)},
+		{name: "Sub", shapes: two, f: bin(Sub)},
+		{name: "HadamardProd", shapes: two, f: bin(HadamardProd)},
+		{name: "HadamardDiv", shapes: two, f: bin(HadamardDiv)},
+		{name: "Pow", shapes: two, f: bin(Pow)},
+		{name: "MatMul", shapes: [][]int{{2, 3}, {3, 4}}, f: bin(Mul)},
+		{name: "MatVec", shapes: [][]int{{2, 3}, {3}}, f: bin(Mul)},
+		{name: "VecDot", shapes: [][]int{{3}, {3}}, f: bin(Mul)},
+		{name: "OuterProd", shapes: [][]int{{3}, {2}}, f: bin(OuterProd)},
+		{name: "BatchedMatMul", shapes: [][]int{{2, 2, 3}, {2, 3, 2}}, f: func(in Nodes) (*Node, error) { return BatchedMatMul(in[0], in[1]) }},
+		{name: "BroadcastAdd", shapes: [][]int{{2, 3}, {1, 3}}, f: func(in Nodes) (*Node, error) { return BroadcastAdd(in[0], in[1], nil, []byte{0}) }},
+		{name: "Tanh", shapes: one, f: un(Tanh)},
+		{name: "Sigmoid", shapes: one, f: un(Sigmoid)},
+		{name: "Exp", shapes: one, f: un(Exp)},
+		{name: "Log", shapes: one, f: un(Log)},
+		{name: "Log1p", shapes: one, f: un(Log1p)},
+		{name: "Sqrt", shapes: one, f: un(Sqrt)},
+		{name: "Square", shapes: one, f: un(Square)},
+		{name: "Softplus", shapes: one, f: un(Softplus)},
+		{name: "Rectify", shapes: one, f: un(Rectify)},
+		{name: "SoftMax", shapes: one, f: func(in Nodes) (*Node, error) { return SoftMax(in[0]) }},
+		{name: "SumAxis", shapes: one, f: func(in Nodes) (*Node, error) { return Sum(in[0], 1) }},
+		{name: "Mean", shapes: one, f: func(in Nodes) (*Node, error) { return Mean(in[0]) }},
+		{name: "Transpose", shapes: one, f: func(in Nodes) (*Node, error) { return Transpose(in[0], 1, 0) }},
+		{name: "Reshape", shapes: one, f: func(in Nodes) (*Node, error) { return Reshape(in[0], tensor.Shape{3, 2}) }},
+		{name: "Slice", shapes: one, f: func(in Nodes) (*Node, error) { return Slice(in[0], nil, S(1)) }},
+		{name: "Concat", shapes: two, f: func(in Nodes) (*Node, error) { return Concat(0, in...) }},
+		{name: "Conv2d", shapes: [][]int{{1, 1, 4, 4}, {2, 1, 3, 3}}, f: func(in Nodes) (*Node, error) {
+			return Conv2d(in[0], in[1], tensor.Shape{3, 3}, []int{1, 1}, []int{1, 1}, []int{1, 1})
+		}},
+		{name: "MaxPool2D", shapes: [][]int{{1, 1, 4, 4}}, f: func(in Nodes) (*Node, error) {
+			return MaxPool2D(in[0], tensor.Shape{2, 2}, []int{0, 0}, []int{2, 2})
+		}},
+		{name: "SharedInput", shapes: one, f: func(in Nodes) (*Node, error) {
+			a, err := Tanh(in[0])
+			if err != nil {
+				return nil, err
+			}
+			b, err := HadamardProd(a, in[0])
+			if err != nil {
+				return nil, err
+			}
+			return Add(a, b)
+		}},
+	}
+}
+
+// eagerCost squares before summing, so that the gradient flowing into the op under test isn't merely ones.
+func eagerCost(n *Node, err error) (*Node, error) {
+	if err != nil {
+		return nil, err
+	}
+	if n, err = Square(n); err != nil || n.IsScalar() {
+		return n, err
+	}
+	return Sum(n)
+}
+
+func TestEagerMachine_gradients(t *testing.T) {
+	for _, tc := range eagerGradCases() {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			vals := make([]*tensor.Dense, len(tc.shapes))
+			for i, s := range tc.shapes {
+				vals[i] = eagerDense(int64(i+1), s...)
+			}
+
+			run := func() (*EagerMachine, *Node, Nodes) {
+				m := NewEagerMachine()
+				in := make(Nodes, len(vals))
+				for i, v := range vals {
+					in[i] = NodeFromAny(m.Graph(), v.Clone().(*tensor.Dense), RequiresGrad())
+				}
+				cost, err := eagerCost(tc.f(in))
+				require.NoError(t, err)
+				return m, cost, in
+			}
+			m, cost, in := run()
+			require.NoError(t, m.Backward(cost))
+			for i, n := range in {
+				assert.Equal(t, vals[i].Data(), n.Value().Data(), "input %d was modified", i)
+				grad, err := n.Grad()
+				require.NoError(t, err)
+				assert.Equal(t, n.Value().Shape().TotalSize(), grad.Shape().TotalSize())
+			}
+
+			// against central differences
+			const h = 1e-5
+			for i := range vals {
+				data := vals[i].Data().([]float64)
+				got := eagerGrad(t, in[i])
+				for j, orig := range data {
+					data[j] = orig + h
+					_, hi, _ := run()
+					data[j] = orig - h
+					_, lo, _ := run()
+					data[j] = orig
+					want := (eagerFloats(t, hi.Value())[0] - eagerFloats(t, lo.Value())[0]) / (2 * h)
+					assert.InDelta(t, want, got[j], 1e-4*(1+math.Abs(want)), "input %d, element %d", i, j)
+				}
+			}
+
+			// against the tape machine
+			g := NewGraph()
+			tin := make(Nodes, len(vals))
+			for i, v := range vals {
+				tin[i] = NodeFromAny(g, v.Clone().(*tensor.Dense), WithName(string(rune('a'+i))))
+			}
+			tcost, err := eagerCost(tc.f(tin))
+			require.NoError(t, err)
+			_, err = Grad(tcost, tin...)
+			require.NoError(t, err)
+			tm := NewTapeMachine(g, BindDualValues(tin...))
+			defer tm.Close()
+			require.NoError(t, tm.RunAll())
+			assert.InDeltaSlice(t, eagerFloats(t, tcost.Value()), eagerFloats(t, cost.Value()), 1e-9)
+			for i := range in {
+				assert.InDeltaSlice(t, eagerGrad(t, tin[i]), eagerGrad(t, in[i]), 1e-9, "input %d", i)
+			}
+		})
+	}
+}
+
+func TestEagerMachine_executesImmediately(t *testing.T) {
+	m := NewEagerMachine()
+	g := m.Graph()
+	x := eagerScalar(g, 3, "x")
+
+	// the number of iterations depends on computed values
+	y, steps := x, 0
+	for y.Value().Data().(float64) < 100 {
+		y = Must(Mul(y, x))
+		steps++
+	}
+	assert.Equal(t, 4, steps)
+	assert.Equal(t, 243.0, y.Value().Data())
+	require.NoError(t, m.Backward(y))
+	assert.InDelta(t, 5*81.0, eagerGrad(t, x)[0], 1e-9)
+
+	var read Value
+	Read(y, &read)
+	assert.Equal(t, 243.0, read.Data())
+
+	r := UniformRandomNode(g, Float64, 0, 1, 2, 2)
+	require.NotNil(t, r.Value())
+	assert.NotNil(t, Must(Add(r, r)).Value())
+}
+
+func TestEagerMachine_seesUpdatedValues(t *testing.T) {
+	m := NewEagerMachine()
+	g := m.Graph()
+	w := NodeFromAny(g, tensor.New(tensor.WithBacking([]float64{1, 2})), WithName("w"))
+	assert.Equal(t, []float64{1, 4}, Must(Square(w)).Value().Data())
+	w.Value().Data().([]float64)[0] = 5
+	assert.Equal(t, []float64{25, 4}, Must(Square(w)).Value().Data())
+	require.NoError(t, Let(w, tensor.New(tensor.WithBacking([]float64{3, 3}))))
+	assert.Equal(t, []float64{9, 9}, Must(Square(w)).Value().Data())
+
+	// same name and shape, but different nodes
+	w2 := NodeFromAny(g, tensor.New(tensor.WithBacking([]float64{7, 7})), WithName("w"))
+	assert.Equal(t, []float64{49, 49}, Must(Square(w2)).Value().Data())
+	assert.Equal(t, []float64{3, 3}, w.Value().Data())
+}
+
+func TestEagerMachine_accumulatesGrads(t *testing.T) {
+	m := NewEagerMachine()
+	x := eagerScalar(m.Graph(), 3, "x")
+	v := NodeFromAny(m.Graph(), tensor.New(tensor.WithBacking([]float64{1, 2})), RequiresGrad())
+	y := Must(Add(Must(Square(x)), Must(Sum(v))))
+	require.NoError(t, m.Backward(y))
+	require.NoError(t, m.Backward(y))
+	assert.Equal(t, []float64{12}, eagerGrad(t, x))
+	assert.Equal(t, []float64{2, 2}, eagerGrad(t, v))
+	m.ZeroGrad(x, v)
+	assert.Equal(t, []float64{0}, eagerGrad(t, x))
+	assert.Equal(t, []float64{0, 0}, eagerGrad(t, v))
+	require.NoError(t, m.Backward(y))
+	assert.Equal(t, []float64{6}, eagerGrad(t, x))
+}
+
+func TestEagerMachine_higherOrderGrad(t *testing.T) {
+	m := NewEagerMachine()
+	x := eagerScalar(m.Graph(), 2, "x")
+	y := Must(Mul(Must(Square(x)), x))
+	for _, want := range []float64{12, 12, 6} { // 3x², 6x, 6
+		grads, err := Grad(y, x)
+		require.NoError(t, err)
+		y = grads[0]
+		assert.InDelta(t, want, y.Value().Data(), 1e-9)
+	}
+	_, err := x.Grad()
+	assert.Error(t, err, "Grad should leave the accumulated gradients alone")
+
+	// with regards to an intermediate node
+	mid := Must(Square(x))
+	grads, err := m.Grad(Must(Square(mid)), mid, x)
+	require.NoError(t, err)
+	assert.InDelta(t, 8, grads[0].Value().Data(), 1e-9)
+	assert.InDelta(t, 32, grads[1].Value().Data(), 1e-9)
+}
+
+func TestEagerMachine_noGrad(t *testing.T) {
+	m := NewEagerMachine()
+	x := eagerScalar(m.Graph(), 2, "x")
+	var y *Node
+	sentinel := errors.New("sentinel")
+	assert.Equal(t, sentinel, m.NoGrad(func() error {
+		y = Must(Square(x))
+		return sentinel
+	}))
+	assert.Equal(t, 4.0, y.Value().Data())
+	assert.Error(t, m.Backward(y))
+
+	// acts as a constant from here on
+	z := Must(Mul(y, x))
+	require.NoError(t, m.Backward(z))
+	assert.Equal(t, []float64{4}, eagerGrad(t, x))
+}
+
+func TestEagerMachine_nodesSurviveReuse(t *testing.T) {
+	m := NewEagerMachine()
+	x := eagerScalar(m.Graph(), 1, "x")
+	a := Must(Add(x, NewConstant(1.0)))
+	l := Must(Log(a)) // stabilization would've destroyed a
+	require.Equal(t, 2.0, a.Value().Data())
+	require.NoError(t, m.Backward(Must(Mul(l, a)))) // d((x+1)ln(x+1)) = ln(x+1) + 1
+	assert.InDelta(t, math.Log(2)+1, eagerGrad(t, x)[0], 1e-9)
+
+	// the slice passed to an op may be reused by the caller
+	p := NodeFromAny(m.Graph(), tensor.New(tensor.WithBacking([]float64{1, 2})), RequiresGrad())
+	q := NodeFromAny(m.Graph(), tensor.New(tensor.WithBacking([]float64{3, 4})), RequiresGrad())
+	parts := Nodes{p, q}
+	c := Must(Concat(0, parts...))
+	parts[0], parts[1] = nil, nil
+	require.NoError(t, m.Backward(Must(Sum(Must(Square(c))))))
+	assert.Equal(t, []float64{2, 4}, eagerGrad(t, p))
+	assert.Equal(t, []float64{6, 8}, eagerGrad(t, q))
+}
+
+func TestEagerMachine_errors(t *testing.T) {
+	m := NewEagerMachine()
+	g := m.Graph()
+	x := eagerScalar(g, 2, "x")
+
+	_, err := Square(NewScalar(g, Float64, WithName("unbound")))
+	assert.Error(t, err)
+	assert.Error(t, m.Backward(Must(Square(NewScalar(g, Float64, WithValue(1.0))))), "no RequiresGrad")
+	assert.Error(t, m.Backward(NodeFromAny(g, eagerDense(1, 2), RequiresGrad())), "not a scalar")
+	assert.Error(t, NewEagerMachine().Backward(Must(Square(x))), "wrong machine")
+	_, err = m.Grad(Must(Square(x)), eagerScalar(g, 1, "unrelated"))
+	assert.Error(t, err)
+	_, err = Backpropagate(Nodes{x}, Nodes{x}, Nodes{x})
+	assert.Error(t, err)
+	_, _, err = Compile(g)
+	assert.Error(t, err)
+
+	nan := NewEagerMachine(WithNaNWatch(), WithInfWatch())
+	_, err = Log(eagerScalar(nan.Graph(), -1, "x"))
+	assert.Error(t, err)
+	_, err = Log(eagerScalar(nan.Graph(), 0, "x"))
+	assert.Error(t, err)
+}
+
+func TestEagerMachine_dropoutEvalMode(t *testing.T) {
+	m := NewEagerMachine(EvalMode())
+	x := NodeFromAny(m.Graph(), tensor.Ones(Float64, 100), RequiresGrad())
+	assert.Equal(t, x.Value().Data(), Must(Dropout(x, 0.5)).Value().Data())
+
+	m.SetEvalMode(false)
+	y := Must(Dropout(x, 0.5))
+	assert.NotEqual(t, x.Value().Data(), y.Value().Data())
+	require.NoError(t, m.Backward(Must(Sum(y))))
+	assert.Equal(t, y.Value().Data(), eagerGrad(t, x)) // x is ones, so the mask is both the output and the gradient
+}
+
+func TestEagerMachine_batchNorm(t *testing.T) {
+	val := eagerDense(1, 4, 2)
+	build := func(g *ExprGraph, opts ...NodeConsOpt) (cost *Node, in Nodes, op *BatchNormOp) {
+		mk := func(name string, v *tensor.Dense) *Node {
+			return NodeFromAny(g, v, append([]NodeConsOpt{WithName(name)}, opts...)...)
+		}
+		in = Nodes{mk("x", val.Clone().(*tensor.Dense)), mk("s", eagerDense(2, 4, 2)), mk("b", eagerDense(3, 4, 2))}
+		y, _, _, op, err := BatchNorm(in[0], in[1], in[2], 0.9, 1e-5)
+		require.NoError(t, err)
+		return Must(Sum(Must(Square(y)))), in, op
+	}
+
+	m := NewEagerMachine()
+	cost, in, op := build(m.Graph(), RequiresGrad())
+	require.NoError(t, m.Backward(cost))
+
+	g := NewGraph()
+	tcost, tin, _ := build(g)
+	_, err := Grad(tcost, tin...)
+	require.NoError(t, err)
+	tm := NewTapeMachine(g, BindDualValues(tin...))
+	defer tm.Close()
+	require.NoError(t, tm.RunAll())
+	assert.InDeltaSlice(t, eagerFloats(t, tcost.Value()), eagerFloats(t, cost.Value()), 1e-9)
+	for i := range in {
+		assert.InDeltaSlice(t, eagerGrad(t, tin[i]), eagerGrad(t, in[i]), 1e-9, "input %d", i)
+	}
+
+	// the op carries the statistics over to evaluation
+	m.SetEvalMode(true)
+	a := Must(ApplyOp(op, in[0]))
+	b := Must(ApplyOp(op, in[0]))
+	assert.Equal(t, a.Value().Data(), b.Value().Data())
+	assert.False(t, hasNaN(a.Value(), CPU))
+}
+
+// xor isn't linearly separable, so solving it takes working gradients through both layers.
+func TestEagerMachine_training(t *testing.T) {
+	m := NewEagerMachine()
+	g := m.Graph()
+	r := rand.New(rand.NewSource(1))
+	param := func(shape ...int) *Node {
+		data := make([]float64, tensor.Shape(shape).TotalSize())
+		for i := range data {
+			data[i] = r.NormFloat64()
+		}
+		return NodeFromAny(g, tensor.New(tensor.WithShape(shape...), tensor.WithBacking(data)), RequiresGrad())
+	}
+	w1, b1, w2 := param(2, 8), param(1, 8), param(8, 1)
+	model := NodesToValueGrads(Nodes{w1, b1, w2})
+	solver := NewAdamSolver(WithLearnRate(0.05))
+
+	xs := tensor.New(tensor.WithShape(4, 2), tensor.WithBacking([]float64{0, 0, 0, 1, 1, 0, 1, 1}))
+	ys := tensor.New(tensor.WithShape(4, 1), tensor.WithBacking([]float64{0, 1, 1, 0}))
+	var loss float64
+	for i := 0; i < 500; i++ {
+		x, y := NodeFromAny(g, xs), NodeFromAny(g, ys)
+		h := Must(Tanh(Must(BroadcastAdd(Must(Mul(x, w1)), b1, nil, []byte{0}))))
+		cost := Must(Mean(Must(Square(Must(Sub(Must(Mul(h, w2)), y))))))
+		loss = cost.Value().Data().(float64)
+		require.NoError(t, m.Backward(cost))
+		require.NoError(t, solver.Step(model))
+	}
+	assert.Less(t, loss, 1e-3)
+}
+
+func TestEagerMachine_releasesHistory(t *testing.T) {
+	m := NewEagerMachine()
+	x := NodeFromAny(m.Graph(), eagerDense(1, 2, 2), RequiresGrad())
+	collected := make(chan struct{}, 1)
+	func() {
+		mid := Must(Tanh(x))
+		runtime.SetFinalizer(mid, func(*Node) { collected <- struct{}{} })
+		require.NoError(t, m.Backward(Must(Sum(mid))))
+	}()
+	assert.Empty(t, m.Graph().AllNodes())
+
+	deadline := time.After(5 * time.Second)
+	for {
+		runtime.GC()
+		select {
+		case <-collected:
+			runtime.KeepAlive(m)
+			runtime.KeepAlive(x)
+			return
+		case <-deadline:
+			t.Fatal("the history of a computation is still reachable after its results are gone")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}

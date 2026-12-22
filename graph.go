@@ -25,6 +25,10 @@ type ExprGraph struct {
 	constants Nodes
 	roots     Nodes
 	counter   uint
+
+	// eager is non-nil if this graph belongs to an *EagerMachine. Nodes of such a graph are
+	// executed as they are created, and are NOT retained by the graph.
+	eager *EagerMachine
 }
 
 // graphconopt sets options
@@ -135,6 +139,10 @@ func (g *ExprGraph) Clone() interface{} {
 
 // AddNode adds n to the graph. It panics if the added node ID matches an existing node ID.
 func (g *ExprGraph) AddNode(n *Node) (retVal *Node) {
+	if g.eager != nil {
+		return g.addEagerNode(n)
+	}
+
 	defer func() {
 		if _, ok := g.to[retVal]; !ok {
 			g.to[retVal] = nil
