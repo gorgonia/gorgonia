@@ -170,3 +170,93 @@ func Test_tapeMachinePointerWatchFail(t *testing.T) {
 
 	c.True(strings.Contains(err.Error(), "Pointer clash found in value."))
 }
+
+// Test_tapeMachineRegisterReuse tests that intermediate values are not overwritten
+// when they shouldn't be. This is a regression test for issue #576.
+// See: https://github.com/gorgonia/gorgonia/issues/576
+func Test_tapeMachineRegisterReuse(t *testing.T) {
+	c := require.New(t)
+
+	g := NewGraph()
+
+	// Create input tensors
+	aVal := tensor.New(tensor.WithShape(4), tensor.WithBacking([]float64{1, 2, 3, 4}))
+	bVal := tensor.New(tensor.WithShape(4), tensor.WithBacking([]float64{10, 20, 30, 40}))
+
+	a := NewTensor(g, Float64, 1, WithShape(4), WithValue(aVal), WithName("a"))
+	b := NewTensor(g, Float64, 1, WithShape(4), WithValue(bVal), WithName("b"))
+
+	// squared = a * a (element-wise)
+	squared := Must(Square(a))
+
+	// result = squared + b
+	result := Must(Add(squared, b))
+
+	// Run the tape machine
+	vm := NewTapeMachine(g)
+	defer vm.Close()
+
+	err := vm.RunAll()
+	c.NoError(err)
+
+	// Verify result is correct: [1+10, 4+20, 9+30, 16+40] = [11, 24, 39, 56]
+	resultData := result.Value().Data().([]float64)
+	c.Equal([]float64{11, 24, 39, 56}, resultData, "result should be [11, 24, 39, 56]")
+
+	// CRITICAL: Verify squared retains its correct value: [1, 4, 9, 16]
+	// Before the fix for issue #576, squared would incorrectly show [11, 24, 39, 56]
+	// because it shared the same register as result.
+	squaredData := squared.Value().Data().([]float64)
+	c.Equal([]float64{1, 4, 9, 16}, squaredData, "squared should be [1, 4, 9, 16], not aliased with result")
+
+	// Verify they don't share the same backing memory
+	squaredPtr := reflect.ValueOf(squared.Value().Data()).Pointer()
+	resultPtr := reflect.ValueOf(result.Value().Data()).Pointer()
+	c.NotEqual(squaredPtr, resultPtr, "squared and result should not share the same backing memory")
+}
+
+// The result of a reshape shares its memory with the input. If a later operation is allowed to overwrite that
+// result, it overwrites the input too, and every following run computes something else.
+func Test_tapeMachineReshapeKeepsInput(t *testing.T) {
+	reshape := func(n *Node) *Node { return Must(Reshape(n, tensor.Shape{3, 2})) }
+
+	testCases := []struct {
+		desc     string
+		f        func(x, c *Node) *Node
+		expected float64
+	}{
+		{"sub", func(x, c *Node) *Node { return Must(Sub(reshape(x), c)) }, 15},
+		{"square", func(x, c *Node) *Node { return Must(Square(reshape(x))) }, 91},
+		{"used twice", func(x, c *Node) *Node {
+			r := reshape(x)
+			return Must(Add(r, Must(Square(r))))
+		}, 112},
+	}
+
+	for _, tC := range testCases {
+		for _, withGrad := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v, gradient: %t", tC.desc, withGrad), func(t *testing.T) {
+				req := require.New(t)
+
+				g := NewGraph()
+				xVal := tensor.New(tensor.WithShape(2, 3), tensor.WithBacking([]float64{1, 2, 3, 4, 5, 6}))
+				x := NewMatrix(g, Float64, WithShape(2, 3), WithValue(xVal), WithName("x"))
+				c := NewMatrix(g, Float64, WithShape(3, 2), WithInit(Ones()), WithName("c"))
+				cost := Must(Sum(tC.f(x, c)))
+				if withGrad {
+					_, err := Grad(cost, x)
+					req.NoError(err)
+				}
+
+				vm := NewTapeMachine(g)
+				defer vm.Close()
+				for i := 0; i < 3; i++ {
+					req.NoError(vm.RunAll())
+					req.Equal(tC.expected, cost.Value().Data(), "cost of run %d", i)
+					req.Equal([]float64{1, 2, 3, 4, 5, 6}, x.Value().Data(), "x after run %d", i)
+					vm.Reset()
+				}
+			})
+		}
+	}
+}
