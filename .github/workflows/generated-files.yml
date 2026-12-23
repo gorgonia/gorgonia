@@ -1,0 +1,19 @@
+on: [pull_request]
+name: Generated workflows
+jobs:
+  up-to-date:
+    name: Workflow files match their generator
+    runs-on: "ubuntu-latest"
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+    - name: Install Go
+      uses: actions/setup-go@v7
+      with:
+        go-version: stable
+    - name: Regenerate and compare
+      working-directory: .github/workflows
+      run: |
+        go run main.go job-template.go
+        git add --intent-to-add .
+        git diff --exit-code .
