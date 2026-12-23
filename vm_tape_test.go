@@ -214,3 +214,49 @@ func Test_tapeMachineRegisterReuse(t *testing.T) {
 	resultPtr := reflect.ValueOf(result.Value().Data()).Pointer()
 	c.NotEqual(squaredPtr, resultPtr, "squared and result should not share the same backing memory")
 }
+
+// The result of a reshape shares its memory with the input. If a later operation is allowed to overwrite that
+// result, it overwrites the input too, and every following run computes something else.
+func Test_tapeMachineReshapeKeepsInput(t *testing.T) {
+	reshape := func(n *Node) *Node { return Must(Reshape(n, tensor.Shape{3, 2})) }
+
+	testCases := []struct {
+		desc     string
+		f        func(x, c *Node) *Node
+		expected float64
+	}{
+		{"sub", func(x, c *Node) *Node { return Must(Sub(reshape(x), c)) }, 15},
+		{"square", func(x, c *Node) *Node { return Must(Square(reshape(x))) }, 91},
+		{"used twice", func(x, c *Node) *Node {
+			r := reshape(x)
+			return Must(Add(r, Must(Square(r))))
+		}, 112},
+	}
+
+	for _, tC := range testCases {
+		for _, withGrad := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v, gradient: %t", tC.desc, withGrad), func(t *testing.T) {
+				req := require.New(t)
+
+				g := NewGraph()
+				xVal := tensor.New(tensor.WithShape(2, 3), tensor.WithBacking([]float64{1, 2, 3, 4, 5, 6}))
+				x := NewMatrix(g, Float64, WithShape(2, 3), WithValue(xVal), WithName("x"))
+				c := NewMatrix(g, Float64, WithShape(3, 2), WithInit(Ones()), WithName("c"))
+				cost := Must(Sum(tC.f(x, c)))
+				if withGrad {
+					_, err := Grad(cost, x)
+					req.NoError(err)
+				}
+
+				vm := NewTapeMachine(g)
+				defer vm.Close()
+				for i := 0; i < 3; i++ {
+					req.NoError(vm.RunAll())
+					req.Equal(tC.expected, cost.Value().Data(), "cost of run %d", i)
+					req.Equal([]float64{1, 2, 3, 4, 5, 6}, x.Value().Data(), "x after run %d", i)
+					vm.Reset()
+				}
+			})
+		}
+	}
+}
