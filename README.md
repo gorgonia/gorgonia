@@ -135,9 +135,7 @@ Gorgonia's API is as of right now, not considered stable. It will be stable from
 
 ## Go Version Support ##
 
-Gorgonia supports 2 versions below the Master branch of Go. This means Gorgonia will support the current released version of Go, and up to 4 previous versions - providing something doesn't break. Where possible a shim will be provided (for things like new `sort` APIs or `math/bits` which came out in Go 1.9).
-
-The current version of Go is 1.13.1. The earliest version Gorgonia supports is Go 1.11.x but Gonum supports only 1.12+. Therefore, the minimum Go version to run the master branch is Go > 1.12.
+Gorgonia requires Go 1.25 or later. It is tested on Go 1.25 and on the latest Go release.
 
 ## Hardware and OS supported ##
 

@@ -42,12 +42,12 @@ func xy(dt tensor.Dtype) (x tensor.Tensor, y tensor.Tensor) {
 }
 
 func random(dt tensor.Dtype) interface{} {
-	rand.Seed(13370)
+	r := rand.New(rand.NewSource(13370))
 	switch dt {
 	case tensor.Float32:
-		return rand.Float32()
+		return r.Float32()
 	case tensor.Float64:
-		return rand.Float64()
+		return r.Float64()
 	default:
 		panic("Unhandled dtype")
 	}

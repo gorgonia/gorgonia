@@ -9,9 +9,9 @@ import (
 )
 
 const (
-	// Aliases resolved by actions/setup-go to the two supported Go releases.
-	latestGo   = "stable"
-	previousGo = "oldstable"
+	latestGo = "stable" // resolved by actions/setup-go to the latest Go release
+	// The oldest supported release. Keep it in step with the go line in go.mod.
+	previousGo = "1.25.x"
 )
 
 func main() {

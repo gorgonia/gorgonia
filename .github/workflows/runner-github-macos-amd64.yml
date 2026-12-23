@@ -43,7 +43,7 @@ jobs:
   previous-go:
     name: Build and test on previous stable Go release - MacOS/amd64 
     env:
-      GOVERSION: 'oldstable'
+      GOVERSION: '1.25.x'
     strategy:
       matrix:
         experimental: [false]
