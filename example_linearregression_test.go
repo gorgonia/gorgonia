@@ -16,6 +16,7 @@ const (
 
 // manually generate a fake dataset which is y=2x+random
 func xy(dt tensor.Dtype) (x tensor.Tensor, y tensor.Tensor) {
+	r := rand.New(rand.NewSource(1337)) // a fixed seed makes the output reproducible
 	var xBack, yBack interface{}
 	switch dt {
 	case Float32:
@@ -23,7 +24,7 @@ func xy(dt tensor.Dtype) (x tensor.Tensor, y tensor.Tensor) {
 		yBackC := tensor.Range(tensor.Float32, 1, vecSize+1).([]float32)
 
 		for i, v := range yBackC {
-			yBackC[i] = v*2 + rand.Float32()
+			yBackC[i] = v*2 + r.Float32()
 		}
 		yBack = yBackC
 	case Float64:
@@ -31,7 +32,7 @@ func xy(dt tensor.Dtype) (x tensor.Tensor, y tensor.Tensor) {
 		yBackC := tensor.Range(tensor.Float64, 1, vecSize+1).([]float64)
 
 		for i, v := range yBackC {
-			yBackC[i] = v*2 + rand.Float64()
+			yBackC[i] = v*2 + r.Float64()
 		}
 		yBack = yBackC
 	}

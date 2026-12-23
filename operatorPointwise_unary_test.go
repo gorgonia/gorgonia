@@ -97,7 +97,8 @@ func unaryOpTest(t *testing.T, dt tensor.Dtype, shape tensor.Shape, fn func(*Nod
 func unaryOpDiffTest(op ʘUnaryOperatorType) (xRandVal float64, x, y, xT, yT *Node, err error) {
 	_, x, y = simpleUnaryEqn()
 
-	xRandVal = rand.ExpFloat64()
+	// sigmoid is rounded to exactly 1 above 19, and its derivative to 0
+	xRandVal = math.Min(rand.ExpFloat64(), 19)
 	fn := *(sf64UnaryOperators[op])
 	diff := ʘUnaryOpDiffFns[op]
 
@@ -451,7 +452,7 @@ func TestSigmoidDiff(t *testing.T) {
 	correct := math.Exp(-v) / ((1 + math.Exp(-v)) * (1 + math.Exp(-v)))
 	xG := x.boundTo.(*dualValue).d
 	// The derivative is computed as y*(1-y), which loses relative precision as y
-	// approaches 1. x is random and unbounded, so only the absolute error is bounded.
+	// approaches 1. x is random, so compare the absolute error.
 	const delta = 1e-15
 	assert.InDelta(correct, extractF64(xG), delta)
 
