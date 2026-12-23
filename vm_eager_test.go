@@ -46,7 +46,6 @@ func eagerGrad(t testing.TB, n *Node) []float64 {
 type eagerGradCase struct {
 	name   string
 	shapes [][]int
-	noTape bool
 	f      func(in Nodes) (*Node, error)
 }
 
@@ -216,9 +215,14 @@ func TestEagerMachine_executesImmediately(t *testing.T) {
 	Read(y, &read)
 	assert.Equal(t, 243.0, read.Data())
 
-	r := UniformRandomNode(g, Float64, 0, 1, 2, 2)
-	require.NotNil(t, r.Value())
-	assert.NotNil(t, Must(Add(r, r)).Value())
+	for _, r := range (Nodes{
+		UniformRandomNode(g, Float64, 0, 1, 2, 2),
+		GaussianRandomNode(g, Float64, 0, 1, 2, 2),
+		BinomialRandomNode(g, Float64, 1, 0.5, 2, 2),
+	}) {
+		require.NotNil(t, r.Value(), "%v", r)
+		assert.NotNil(t, Must(Add(r, r)).Value(), "%v", r)
+	}
 }
 
 func TestEagerMachine_seesUpdatedValues(t *testing.T) {
@@ -290,6 +294,19 @@ func TestEagerMachine_noGrad(t *testing.T) {
 	z := Must(Mul(y, x))
 	require.NoError(t, m.Backward(z))
 	assert.Equal(t, []float64{4}, eagerGrad(t, x))
+
+	// leaving a nested NoGrad doesn't resume recording, but leaving the outermost one does
+	m.ZeroGrad(x)
+	require.NoError(t, m.NoGrad(func() error {
+		if err := m.NoGrad(func() error { return nil }); err != nil {
+			return err
+		}
+		y = Must(Square(x))
+		return nil
+	}))
+	assert.Error(t, m.Backward(y))
+	require.NoError(t, m.Backward(Must(Square(x))))
+	assert.Equal(t, []float64{4}, eagerGrad(t, x))
 }
 
 func TestEagerMachine_nodesSurviveReuse(t *testing.T) {
@@ -328,6 +345,7 @@ func TestEagerMachine_errors(t *testing.T) {
 	assert.Error(t, err)
 	_, _, err = Compile(g)
 	assert.Error(t, err)
+	assert.Panics(t, func() { Set(x, x) })
 
 	nan := NewEagerMachine(WithNaNWatch(), WithInfWatch())
 	_, err = Log(eagerScalar(nan.Graph(), -1, "x"))
