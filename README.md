@@ -115,6 +115,16 @@ Additionally, there is no support for branching - that is to say, there are no c
 ---
 More examples are present in the `example` subfolder of the project, and step-by-step tutorials are present on the [main website](https://gorgonia.org/tutorials/)
 
+## Using less memory ##
+
+By default, the result of every node remains available after running a graph. If you don't need all of them, pass `WithMemoryReuse()` to `NewTapeMachine`. Intermediate results are then let go of as soon as they aren't needed any more, and their memory is reused:
+
+```go
+machine := NewTapeMachine(g, BindDualValues(weights...), WithMemoryReuse(prediction))
+```
+
+Inputs, scalars such as the cost, final results and the gradients of the inputs are always kept. For any other node, `Value()` returns `nil`, unless you pass the node to `WithMemoryReuse`, like `prediction` above.
+
 ## Using CUDA ##
 
 Gorgonia comes with CUDA support out of the box.
