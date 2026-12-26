@@ -62,7 +62,13 @@ func (op *stochasticDepthOp) UsePreallocDo(prealloc Value, inputs ...Value) (Val
 	if err := checkArity(op, len(inputs)); err != nil {
 		return nil, err
 	}
-	op.scales = make([]float64, inputs[0].Shape()[0])
+	op.sample(inputs[0].Shape()[0])
+	return scaleSamples(op, op.scales, prealloc, inputs)
+}
+
+// sample decides which of the n samples are skipped.
+func (op *stochasticDepthOp) sample(n int) {
+	op.scales = make([]float64, n)
 	for i := range op.scales {
 		switch {
 		case !op.training:
@@ -71,7 +77,6 @@ func (op *stochasticDepthOp) UsePreallocDo(prealloc Value, inputs ...Value) (Val
 			op.scales[i] = 1 / (1 - op.prob)
 		}
 	}
-	return scaleSamples(op, op.scales, prealloc, inputs)
 }
 
 func (op *stochasticDepthOp) ownsResult()           {}

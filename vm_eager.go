@@ -34,7 +34,7 @@ var _ VM = &EagerMachine{}
 //   - Only nodes created with RequiresGrad() (and whatever was computed from them) are differentiated.
 //   - The numerical stabilization rewrites (see UseStabilization) are not applied, because they would replace nodes that
 //     have already been computed, and which the user may still be holding. Use Log1p, Expm1, Softplus etc. explicitly.
-//   - Execution is on the CPU only.
+//   - Execution is on the CPU, unless the machine was created with NewMetalMachine.
 //
 // Backward and Grad use the values that the nodes hold at the time they are called. Do not modify a value (e.g. with a Solver or Let)
 // between computing a result and differentiating it.
@@ -43,6 +43,7 @@ var _ VM = &EagerMachine{}
 type EagerMachine struct {
 	g      *ExprGraph
 	engine tensor.Engine
+	device eagerDevice // nil for the CPU
 
 	noGrad    bool // when true, operations are executed but not recorded
 	evalMode  bool
@@ -350,7 +351,7 @@ func (m *EagerMachine) inferType(op Op, children Nodes) (hm.Type, error) {
 func (m *EagerMachine) exec(n *Node) error {
 	inputs := make([]Value, len(n.children))
 	for i, child := range n.children {
-		if inputs[i] = child.Value(); inputs[i] == nil {
+		if inputs[i] = child.value(); inputs[i] == nil {
 			return errors.Errorf("Cannot execute %v: input %d (%v) has no value", n.op, i, child)
 		}
 		if m.engine != nil {
@@ -384,6 +385,8 @@ func (m *EagerMachine) exec(n *Node) error {
 		} else {
 			v = inputs[0]
 		}
+	} else if m.device != nil {
+		v, err = m.doOnDevice(n, inputs)
 	} else {
 		v, err = m.do(n, inputs)
 	}
@@ -395,6 +398,9 @@ func (m *EagerMachine) exec(n *Node) error {
 	}
 	if m.engine != nil {
 		setEngine(v, m.engine)
+	}
+	if m.watchNaN || m.watchInf {
+		n.wait()
 	}
 	if m.watchNaN && hasNaN(v, CPU) {
 		return errors.Errorf("NaN found in the result of %v", n)
@@ -760,6 +766,9 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 // recycle marks the end of Backward. What was used by it becomes available to the next one, and what wasn't is let go of.
 func (m *EagerMachine) recycle() {
 	m.inBackward = false
+	if m.device != nil {
+		m.device.recycle()
+	}
 	m.free = make(map[eagerBufKey][]Value, len(m.free))
 	for i, v := range m.used {
 		shape := v.Shape()

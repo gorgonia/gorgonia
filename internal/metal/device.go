@@ -1,0 +1,297 @@
+//go:build darwin && metal
+
+package metal
+
+/*
+#cgo CFLAGS: -fobjc-arc -O2
+#cgo LDFLAGS: -framework Foundation -framework Metal -framework MetalPerformanceShaders
+#include <stdlib.h>
+#include "bridge.h"
+*/
+import "C"
+
+import (
+	_ "embed"
+	"errors"
+	"fmt"
+	"math/bits"
+	"reflect"
+	"runtime"
+	"sync"
+	"time"
+	"unsafe"
+)
+
+//go:embed kernels.metal
+var source string
+
+const (
+	pageSize = 16 << 10
+	// how many operations are sent to the GPU at once. It can start with them while the next ones are being prepared
+	batchSize = 32
+	// how many bytes have to be handed out before it's worth collecting garbage
+	minGarbage = 512 << 20
+)
+
+// Device is the GPU. Operations are queued, and executed in order. Its methods must not be called by several goroutines at the same time.
+//
+// Buffers are ordinary memory of Go that the GPU has access to. Anything that points into them keeps them alive. When nothing does,
+// a finalizer makes them available for the next Alloc. This relies on Go's garbage collector not moving memory.
+type Device struct {
+	pipelines map[pipelineKey]C.int
+	queued    int    // operations that were not sent to the GPU yet
+	seq, done uint64 // number of the current batch, and of the last one that is known to be finished
+	err       error
+
+	mu      sync.Mutex
+	free    map[int][]*buffer
+	buffers map[uintptr]*buffer // by address of the first element. That is not a reference
+
+	handedOut int // bytes since the last garbage collection
+
+	Syncs, Allocated int // statistics
+}
+
+// Constants are values that a kernel is compiled for.
+type Constants [6]uint32
+
+type pipelineKey struct {
+	kernel    string
+	constants Constants
+}
+
+type buffer struct {
+	start uintptr // page-aligned
+	size  int
+	mtl   unsafe.Pointer
+	used  uint64         // the last batch that uses it
+	mem   unsafe.Pointer // of the allocation. Only set while it's free, so that it's not garbage collected
+	armed bool           // has a finalizer
+}
+
+var open = sync.OnceValues(func() (*Device, error) {
+	src := C.CString(source)
+	defer C.free(unsafe.Pointer(src))
+	if err := goError(C.metal_open(src)); err != nil {
+		return nil, err
+	}
+	return &Device{
+		pipelines: make(map[pipelineKey]C.int), seq: 1,
+		free: make(map[int][]*buffer), buffers: make(map[uintptr]*buffer),
+	}, nil
+})
+
+// Open returns the GPU. There is only one Device.
+func Open() (*Device, error) { return open() }
+
+func goError(msg *C.char) error {
+	if msg == nil {
+		return nil
+	}
+	defer C.free(unsafe.Pointer(msg))
+	return errors.New("metal: " + C.GoString(msg))
+}
+
+// sizeClass rounds up, so that buffers can be reused for slightly different sizes.
+func sizeClass(size int) int {
+	step := pageSize
+	if s := 1 << bits.Len(uint(size)) / 16; s > step {
+		step = s
+	}
+	return (size + step - 1) / step * step
+}
+
+// Alloc returns n elements with arbitrary values, for the GPU to write to. If cpu is true, the CPU can write to them right away.
+func (d *Device) Alloc(n int, cpu bool) ([]float32, error) {
+	size := sizeClass(maxInt(4*n, 1))
+	a := d.reuse(size, n, cpu)
+	if a == nil && d.handedOut > maxInt(minGarbage, d.Allocated/2) {
+		// Only the garbage collector knows which buffers aren't used anymore, and it doesn't know that they're worth looking for
+		runtime.GC()
+		d.handedOut = 0
+		for i := 0; i < 20 && a == nil; i++ {
+			time.Sleep(20 * time.Microsecond) // the finalizers run concurrently
+			a = d.reuse(size, n, cpu)
+		}
+	}
+	d.handedOut += size
+	if a != nil {
+		return a, nil
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	mem := reflect.New(reflect.ArrayOf(size+pageSize, reflect.TypeOf(byte(0)))).UnsafePointer()
+	start := (uintptr(mem) + pageSize - 1) &^ (pageSize - 1)
+	b := &buffer{start: start, size: size, mtl: C.metal_wrap(C.uintptr_t(start), C.size_t(size))}
+	if b.mtl == nil {
+		return nil, fmt.Errorf("metal: cannot make a buffer of %d bytes", size)
+	}
+	d.buffers[start] = b
+	d.Allocated += size
+	return d.handOut(b, mem, n), nil
+}
+
+// reuse returns memory of a free buffer, or nil if there is none.
+func (d *Device) reuse(size, n int, cpu bool) []float32 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	free := d.free[size]
+	for i := len(free) - 1; i >= 0; i-- {
+		b := free[i]
+		if cpu && b.used > d.done {
+			continue // the GPU may still be reading it
+		}
+		d.free[size] = append(free[:i], free[i+1:]...)
+		return d.handOut(b, b.mem, n)
+	}
+	return nil
+}
+
+func (d *Device) handOut(b *buffer, mem unsafe.Pointer, n int) []float32 {
+	if !b.armed {
+		b.armed = true
+		runtime.SetFinalizer((*byte)(mem), func(p *byte) {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			b.armed = false
+			if b.mem == nil {
+				d.release(b, unsafe.Pointer(p))
+			}
+		})
+	}
+	b.mem = nil
+	return unsafe.Slice((*float32)(unsafe.Add(mem, b.start-uintptr(mem))), n)
+}
+
+func (d *Device) release(b *buffer, mem unsafe.Pointer) {
+	b.mem = mem
+	d.free[b.size] = append(d.free[b.size], b)
+}
+
+// Free makes a buffer from Alloc available again, without waiting for the garbage collector. Nothing may use it anymore,
+// except for operations that are already queued.
+func (d *Device) Free(a []float32) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	p := unsafe.Pointer(unsafe.SliceData(a))
+	if b := d.buffers[uintptr(p)]; b != nil && b.mem == nil {
+		d.release(b, p) // a pointer to the inside is enough to keep it alive
+	}
+}
+
+// Has returns whether a is in the memory of a buffer.
+func (d *Device) Has(a []float32) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.find(a) != nil
+}
+
+func (d *Device) find(a []float32) *buffer {
+	at := uintptr(unsafe.Pointer(unsafe.SliceData(a)))
+	if b := d.buffers[at]; b != nil {
+		return b
+	}
+	for start, b := range d.buffers {
+		if at >= start && at < start+uintptr(b.size) {
+			return b
+		}
+	}
+	return nil
+}
+
+func (d *Device) ref(a []float32) C.metal_ref {
+	b := d.find(a)
+	if b == nil {
+		panic("metal: the memory is not that of a buffer")
+	}
+	b.used = d.seq
+	return C.metal_ref{buf: b.mtl, offset: C.size_t(uintptr(unsafe.Pointer(unsafe.SliceData(a))) - b.start)}
+}
+
+// Params are the numbers that are passed to a kernel.
+type Params struct {
+	U [20]uint32
+	F [4]float32
+}
+
+// Run queues a kernel, which is executed for each point of the grid.
+func (d *Device) Run(kernel string, p Params, x, y, z int, bufs ...[]float32) {
+	d.run(pipelineKey{kernel: kernel}, p, x, y, z, 0, bufs)
+}
+
+// RunFor queues a kernel that is compiled for the constants, for each of n points.
+func (d *Device) RunFor(kernel string, c Constants, p Params, n int, bufs ...[]float32) {
+	d.run(pipelineKey{kernel, c}, p, n, 1, 1, 0, bufs)
+}
+
+// RunRows queues a kernel, which is executed by a SIMD group of 32 threads for each of the n rows.
+func (d *Device) RunRows(kernel string, p Params, n int, bufs ...[]float32) {
+	d.run(pipelineKey{kernel: kernel}, p, n, 1, 1, 32, bufs)
+}
+
+func (d *Device) run(kernel pipelineKey, p Params, x, y, z, group int, bufs [][]float32) {
+	id, ok := d.pipelines[kernel]
+	if !ok {
+		name := C.CString(kernel.kernel)
+		id = C.metal_pipeline(name, (*C.uint32_t)(&kernel.constants[0]), C.int(len(kernel.constants)))
+		C.free(unsafe.Pointer(name))
+		if id < 0 {
+			panic("metal: cannot make a pipeline for " + kernel.kernel)
+		}
+		d.pipelines[kernel] = id
+	}
+	d.mu.Lock()
+	var refs [8]C.metal_ref
+	for i, b := range bufs {
+		refs[i] = d.ref(b)
+	}
+	d.mu.Unlock()
+	C.metal_dispatch(id, &refs[0], C.int(len(bufs)), unsafe.Pointer(&p), C.size_t(unsafe.Sizeof(p)), C.size_t(x), C.size_t(y), C.size_t(z), C.size_t(group))
+	d.count()
+}
+
+// Gemm queues c = a·b + beta·c, where a is m×k and b is k×n after they have been transposed.
+func (d *Device) Gemm(transA, transB bool, m, n, k int, a, b []float32, beta float32, c []float32) {
+	toInt := func(b bool) C.int {
+		if b {
+			return 1
+		}
+		return 0
+	}
+	d.mu.Lock()
+	ra, rb, rc := d.ref(a), d.ref(b), d.ref(c)
+	d.mu.Unlock()
+	C.metal_gemm(toInt(transA), toInt(transB), C.size_t(m), C.size_t(n), C.size_t(k), ra, rb, C.float(beta), rc)
+	d.count()
+}
+
+func (d *Device) count() {
+	if d.queued++; d.queued%batchSize == 0 {
+		C.metal_commit()
+	}
+}
+
+// Sync waits until everything that was queued is finished. After an error, the values are undefined, and it's returned by all later calls.
+func (d *Device) Sync() error {
+	if d.queued > 0 {
+		err := goError(C.metal_wait())
+		if d.err == nil {
+			d.err = err
+		}
+		d.mu.Lock()
+		d.done = d.seq
+		d.seq++
+		d.mu.Unlock()
+		d.queued = 0
+		d.Syncs++
+	}
+	return d.err
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
