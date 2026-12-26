@@ -1549,16 +1549,13 @@ func (s *BarzilaiBorweinSolver) Step(model []ValueGrad) (err error) {
 }
 
 type adamwState struct {
-	expMA   tensor.Tensor // exponential moving average
-	expMASq tensor.Tensor
-	denom   tensor.Tensor // a temporary tensor used for computation
+	m, v *tensor.Dense // exponential moving averages of the gradient and of its square
 }
 
 // AdamW is a Adam-like solver where the weight decay regularization is decoupled.
 // See also: https://arxiv.org/abs/1711.05101
 type AdamW struct {
 	η     float64 // learn rate
-	ε     float64 // smoothing
 	λ     float64 // weight decay
 	ɛ     float64 // epsilon, a fudge factor
 	β1    float64
@@ -1571,10 +1568,12 @@ type AdamW struct {
 	useL1Reg, useL2Reg, useClip bool
 
 	// unsettable
-	iter   float64
-	states map[*Node]*adamwState
+	iter   int
+	states map[ValueGrad]*adamwState
 }
 
+// NewAdamW creates an AdamW solver with the same defaults as PyTorch: a learn rate of 0.001, betas of 0.9 and 0.999, an epsilon of 1e-8 and
+// a weight decay of 0.01.
 func NewAdamW(opts ...SolverOpt) *AdamW {
 	s := &AdamW{
 		η:      0.001,
@@ -1582,7 +1581,7 @@ func NewAdamW(opts ...SolverOpt) *AdamW {
 		λ:      0.01,
 		β1:     0.9,
 		β2:     0.999,
-		states: make(map[*Node]*adamwState),
+		states: make(map[ValueGrad]*adamwState),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -1590,149 +1589,107 @@ func NewAdamW(opts ...SolverOpt) *AdamW {
 	return s
 }
 
+// WithWeightDecay sets the weight decay of the AdamW solver. It has no effect on other solvers.
+func WithWeightDecay(decay float64) SolverOpt {
+	return func(s Solver) {
+		if st, ok := s.(*AdamW); ok {
+			st.λ = decay
+		}
+	}
+}
+
+// Step updates the weights in place, and zeroes their gradients.
 func (a *AdamW) Step(model []ValueGrad) (err error) {
-	/*
-	 In the rest of the algorithm, we will use the following symbols for explainersx:
-	 	θ  - the parameter to be updated.
-	        _t - at time step t
-	        m  - the moving average (first moment)
-	        v  - the second momennt (MA squared)
-	*/
 	a.iter++
 	for _, n := range model {
-		n := n.(*Node)
-		var weights, grad Value
-		if weights, grad, err = extractWeightGrad(n); err != nil {
+		weights, grad, err := extractWeightGrad(n)
+		if err != nil {
 			return err
 		}
-		w := weights.(tensor.Tensor)
-		g := grad.(tensor.Tensor)
+		w, ok := weights.(*tensor.Dense)
+		if !ok {
+			return errors.Errorf(nyiFail, "AdamW step", weights)
+		}
+		g, ok := grad.(*tensor.Dense)
+		if !ok || g.Dtype() != w.Dtype() || g.Size() != w.Size() {
+			return errors.Errorf("The gradient of %v doesn't match its value", n)
+		}
+		if w.RequiresIterator() || g.RequiresIterator() || w.DataOrder().IsColMajor() != g.DataOrder().IsColMajor() {
+			return errors.Errorf("Cannot update %v: its elements or those of its gradient are not contiguous, or not in the same order", n)
+		}
 
 		st, ok := a.states[n]
 		if !ok {
-			st = new(adamwState)
-			st.expMA = tensor.New(tensor.WithShape(grad.Shape().Clone()...), tensor.Of(grad.Dtype()))
-			st.expMASq = tensor.New(tensor.WithShape(grad.Shape().Clone()...), tensor.Of(grad.Dtype()))
-			st.denom = tensor.New(tensor.WithShape(grad.Shape().Clone()...), tensor.Of(grad.Dtype()))
+			st = &adamwState{
+				m: tensor.New(tensor.WithShape(w.Shape().Clone()...), tensor.Of(w.Dtype())),
+				v: tensor.New(tensor.WithShape(w.Shape().Clone()...), tensor.Of(w.Dtype())),
+			}
 			a.states[n] = st
 		}
 
-		var decay, a1, a2, b1, b2, b2sqrt, ss, eps interface{}
-		var l1reg, l2reg, clip, negClip interface{}
-		switch weights.Dtype() {
+		switch w.Dtype() {
 		case tensor.Float64:
-			lr := a.η
-			wd := a.λ
-			β1 := a.β1
-			β2 := a.β2
-			it := a.iter
-			eps = a.ɛ
-			decay = 1.0 - lr*wd
-			b1f := 1.0 - math.Pow(β1, it) // correction for beta
-			b2f := 1.0 - math.Pow(β2, it)
-			a1 = 1.0 - b1f
-			a2 = 1.0 - b2f // note here b2f is not sqrt'd
-			b1 = b1f
-			b2 = b2f
-			b2sqrt = math.Sqrt(b2f)
-			ss = -(lr / b1f)
-
-			l1reg = a.l1reg
-			l2reg = a.l2reg
-			clip = a.clip
-			negClip = -a.clip
+			adamwStep(a, w.Float64s(), g.Float64s(), st.m.Float64s(), st.v.Float64s())
 		case tensor.Float32:
-			lr := float32(a.η)
-			wd := float32(a.λ)
-			β1 := float32(a.β1)
-			β2 := float32(a.β2)
-			it := float32(a.iter)
-			eps = float32(a.ɛ)
-
-			decay = float32(1.0) - lr*wd
-			b1f := float32(1.0) - math32.Pow(β1, it) // correction for beta
-			b2f := float32(1.0) - math32.Pow(β2, it)
-			a1 = float32(1.0) - b1f
-			a2 = float32(1.0) - b2f // note here b2f is not sqrt'd
-			b1 = b1f
-			b2 = b2f
-			b2sqrt = math32.Sqrt(b2f)
-			ss = -(lr / b1f)
-
-			l1reg = a.l1reg
-			l2reg = a.l2reg
-			clip = a.clip
-			negClip = -a.clip
-
+			adamwStep(a, w.Float32s(), g.Float32s(), st.m.Float32s(), st.v.Float32s())
+		default:
+			return errors.Errorf(nyiFail, "AdamW step", w.Dtype())
 		}
-		// regularization of gradients
+	}
+	return nil
+}
 
+// adamwStep does the following for each element, where t is the number of the step:
+//
+//	w = w·(1 - ηλ)
+//	m = β1·m + (1-β1)·g
+//	v = β2·v + (1-β2)·g²
+//	w = w - η/(1-β1ᵗ)·m / (√v/√(1-β2ᵗ) + ɛ)
+func adamwStep[T float](a *AdamW, w, g, m, v []T) {
+	if a.useL1Reg || a.useL2Reg || a.batch > 1 || a.useClip && a.clip > 0 {
+		adamwRegularize(a, w, g)
+	}
+	t := float64(a.iter)
+	decay := T(1 - a.η*a.λ)
+	β1, β2 := T(a.β1), T(a.β2)
+	c1, c2 := T(1-a.β1), T(1-a.β2)
+	step := T(a.η / (1 - math.Pow(a.β1, t)))
+	scale := T(1 / math.Sqrt(1-math.Pow(a.β2, t)))
+	ɛ := T(a.ɛ)
+	parallelFor(len(w), 4096, func(from, to int) {
+		w, g := w[from:to], g[from:to]
+		m, v := m[from:to][:len(w)], v[from:to][:len(w)]
+		for i, grad := range g[:len(w)] {
+			mi := β1*m[i] + c1*grad
+			vi := β2*v[i] + c2*grad*grad
+			m[i], v[i] = mi, vi
+			w[i] = w[i]*decay - step*mi/(T(math.Sqrt(float64(vi)))*scale+ɛ)
+		}
+		clear(g)
+	})
+}
+
+// adamwRegularize applies the options that change the gradients, in the same order as the other solvers do.
+func adamwRegularize[T float](a *AdamW, w, g []T) {
+	l1, l2, clip := T(a.l1reg), T(a.l2reg), T(a.clip)
+	for i, grad := range g {
 		if a.useL1Reg {
-			if err = doL1Reg(w, g, l1reg); err != nil {
-				return errors.Wrapf(err, "Failed to perform L1 regularization on the gradients of %v", n)
+			switch {
+			case w[i] > 0:
+				grad += l1
+			case w[i] < 0:
+				grad -= l1
 			}
 		}
 		if a.useL2Reg {
-			if err = doL2Reg(w, g, l2reg); err != nil {
-				return errors.Wrapf(err, "Failed to perform L2 regularization on the gradients of %v", n)
-			}
+			grad += l2 * w[i]
 		}
 		if a.batch > 1 {
-			if err = divBatch(g, a.batch); err != nil {
-				return errors.Wrapf(err, "Failed to divide gradients by batch count of %v", n)
-			}
+			grad /= T(a.batch)
 		}
 		if a.useClip && a.clip > 0 {
-			if err = clipGrad(g, clip, negClip); err != nil {
-				return errors.Wrapf(err, "Failed to clip gradients of %v to between %v and %v", n, clip, negClip)
-			}
+			grad = min(max(grad, -clip), clip)
 		}
-
-		var gSq tensor.Tensor
-
-		// θ_t =  (1 - ηλ)θ_t-1
-		if w, err = tensor.Mul(w, decay); err != nil {
-			return err
-		}
-
-		// m_t = = β_1*m_t-1 + (1-β_1)g
-		if st.expMA, err = tensor.Mul(st.expMA, b1, tensor.UseUnsafe()); err != nil {
-			return err
-		}
-		if _, err = tensor.Mul(g, a1, tensor.WithIncr(st.expMA)); err != nil {
-			return err
-		}
-
-		// v_t = β_2*v_t-1 + (1 - β_2)g²
-		if st.expMASq, err = tensor.Mul(st.expMASq, b2, tensor.UseUnsafe()); err != nil {
-			return err
-		}
-		if gSq, err = tensor.Mul(g, g, tensor.UseUnsafe()); err != nil {
-			return err
-		}
-		if _, err = tensor.Mul(gSq, a2, tensor.WithIncr(st.expMASq)); err != nil {
-			return err
-		}
-
-		if st.denom, err = tensor.Sqrt(st.expMASq, tensor.WithReuse(st.denom)); err != nil {
-			return err
-		}
-		if st.denom, err = tensor.Div(st.denom, b2sqrt, tensor.UseUnsafe()); err != nil {
-			return err
-		}
-		if st.denom, err = tensor.Add(st.denom, eps, tensor.UseUnsafe()); err != nil {
-			return err
-		}
-
-		if st.denom, err = tensor.Div(st.expMA, st.denom, tensor.WithReuse(st.denom)); err != nil {
-			return err
-		}
-
-		if w, err = tensor.Mul(st.denom, ss, tensor.WithIncr(w)); err != nil {
-			return err
-		}
-
-		g.(tensor.Tensor).Zero()
+		g[i] = grad
 	}
-	return nil
 }

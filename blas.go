@@ -4,7 +4,6 @@ import (
 	"sync"
 
 	"gonum.org/v1/gonum/blas"
-	"gonum.org/v1/gonum/blas/gonum"
 	"gorgonia.org/tensor"
 )
 
@@ -12,7 +11,7 @@ var blasdoor sync.Mutex
 var whichblas BLAS
 
 // BLAS represents all the possible implementations of BLAS.
-// The default is Gonum's Native
+// The default is the same as that of the tensor package, which is based on Gonum's Native
 type BLAS interface {
 	blas.Float32
 	blas.Float64
@@ -35,6 +34,8 @@ type batchedBLAS interface {
 //		Use(cubone.Implementation())
 //		Use(cgo.Implementation)
 // Note the differences in the brackets. The blase and cubone ones are functions.
+//
+// The methods of b can be called from several goroutines at the same time.
 func Use(b BLAS) {
 	// close the blast door! close the blast door!
 	blasdoor.Lock()
@@ -53,5 +54,5 @@ func Use(b BLAS) {
 func WhichBLAS() BLAS { return whichblas }
 
 func init() {
-	whichblas = gonum.Implementation{}
+	whichblas = tensor.WhichBLAS() // tensor has a faster multiplication of matrices than Gonum on some architectures
 }

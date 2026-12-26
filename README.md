@@ -110,7 +110,31 @@ You might note that it's a little more verbose than other packages of similar na
 
 The author would like to contend that this is a Good Thing - to shift one's thinking to machine-based thinking. It helps a lot in figuring out where things might go wrong.
 
-Additionally, there is no support for branching - that is to say, there are no conditionals (if/else) or loops. The aim is not to build a Turing-complete computer.
+Additionally, there is no support for branching within a graph that is run this way - that is to say, there are no conditionals (if/else) or loops. The aim is not to build a Turing-complete computer. If you need those, use the define-by-run mode below.
+
+### Define-by-run (PyTorch style)
+
+With an `EagerMachine`, operations are executed as soon as they're applied. There is no separate compile or run step, values can be inspected at any time, and regular Go control flow can depend on them:
+
+```Go
+m := NewEagerMachine()
+g := m.Graph()
+
+w := NewScalar(g, Float64, WithValue(3.0), RequiresGrad())
+y := Must(Square(w))
+fmt.Println(y.Value()) // 9 - it's already computed
+
+if y.Value().Data().(float64) > 5 {
+	y = Must(Mul(y, w))
+}
+
+if err := m.Backward(y); err != nil { // d(w³)/dw
+	log.Fatal(err)
+}
+fmt.Println(w.Grad()) // 27 <nil>
+```
+
+Gradients accumulate until they're cleared by a `Solver` or by `m.ZeroGrad`. Use `m.NoGrad` for inference, and `Grad` for gradients that can be differentiated again. The `EagerMachine` runs on the CPU only, and doesn't perform the whole-graph optimizations of the `TapeMachine`.
 
 ---
 More examples are present in the `example` subfolder of the project, and step-by-step tutorials are present on the [main website](https://gorgonia.org/tutorials/)

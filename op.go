@@ -184,6 +184,10 @@ func ApplyOp(op Op, children ...*Node) (retVal *Node, err error) {
 		return nil, errors.New("Not all children have the same graph")
 	}
 
+	if g.eager != nil {
+		return g.eager.apply(op, children)
+	}
+
 	// typecheck  before creating
 	typeSysLogf("Inferring node type of %v :: %v with children: %#Y", op, op.Type(), Nodes(children))
 	enterLogScope()

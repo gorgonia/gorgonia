@@ -116,18 +116,15 @@ func TestByIndicesOpFull(t *testing.T) {
 			),
 			indices: tensor.New(
 				tensor.WithShape(7),
-				tensor.WithBacking([]int{0, 3, 2, 1, 0, 5, 1}),
+				tensor.WithBacking([]int{0, 3, 2, 1, 0, 3, 1}),
 			),
 			axis:           0,
-			expectedOutput: []float64{0, 1, 6, 7, 4, 5, 2, 3, 0, 1, 0, 1, 2, 3},
+			expectedOutput: []float64{0, 1, 6, 7, 4, 5, 2, 3, 0, 1, 6, 7, 2, 3},
 			expectedShape:  tensor.Shape{7, 2},
 		},
 	}
 
-	for i, tcase := range testCases {
-		if i != 1 {
-			continue
-		}
+	for _, tcase := range testCases {
 		t.Run(tcase.desc, func(t *testing.T) {
 
 			c := require.New(t)
