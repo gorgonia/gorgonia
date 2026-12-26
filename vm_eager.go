@@ -340,6 +340,8 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 			return n.op.Do(inputs...)
 		}
 		op = o
+	case ownsResult:
+		op = o
 	default:
 		return n.op.Do(inputs...)
 	}

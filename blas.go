@@ -4,7 +4,6 @@ import (
 	"sync"
 
 	"gonum.org/v1/gonum/blas"
-	"gonum.org/v1/gonum/blas/gonum"
 	"gorgonia.org/tensor"
 )
 
@@ -12,7 +11,7 @@ var blasdoor sync.Mutex
 var whichblas BLAS
 
 // BLAS represents all the possible implementations of BLAS.
-// The default is Gonum's Native
+// The default is the same as that of the tensor package, which is based on Gonum's Native
 type BLAS interface {
 	blas.Float32
 	blas.Float64
@@ -53,5 +52,5 @@ func Use(b BLAS) {
 func WhichBLAS() BLAS { return whichblas }
 
 func init() {
-	whichblas = gonum.Implementation{}
+	whichblas = tensor.WhichBLAS() // tensor has a faster multiplication of matrices than Gonum on some architectures
 }
