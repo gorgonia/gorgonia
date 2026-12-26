@@ -34,6 +34,8 @@ type batchedBLAS interface {
 //		Use(cubone.Implementation())
 //		Use(cgo.Implementation)
 // Note the differences in the brackets. The blase and cubone ones are functions.
+//
+// The methods of b can be called from several goroutines at the same time.
 func Use(b BLAS) {
 	// close the blast door! close the blast door!
 	blasdoor.Lock()
