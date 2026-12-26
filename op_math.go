@@ -502,6 +502,24 @@ func (op elemUnaryOp) UnsafeDo(inputs ...Value) (Value, error) {
 	return op.do(inputs[0], tensor.UseUnsafe())
 }
 
+func (op elemUnaryOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
+	if err := checkArity(op, len(inputs)); err != nil {
+		return nil, err
+	}
+	reuse, ok := prealloc.(*tensor.Dense)
+	in, ok2 := inputs[0].(*tensor.Dense)
+	if !ok || !ok2 || reuse.Dtype() != in.Dtype() || !reuse.Shape().Eq(in.Shape()) ||
+		in.RequiresIterator() || !in.DataOrder().IsRowMajor() {
+		return op.do(inputs[0])
+	}
+
+	// tensor.WithReuse can't be used: Map would apply the function to whatever is in reuse, instead of to the input.
+	if err := tensor.Copy(reuse, in); err != nil {
+		return nil, err
+	}
+	return op.do(reuse, tensor.UseUnsafe())
+}
+
 // fulfils UnaryOp interface
 
 func (op elemUnaryOp) isUnary() bool { return true }
