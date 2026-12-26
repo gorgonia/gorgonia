@@ -7,14 +7,22 @@
 #include "bridge.h"
 
 static id<MTLDevice> device;
-static id<MTLCommandQueue> queue;
 static id<MTLLibrary> library;
-static NSMutableArray<id<MTLComputePipelineState>> *pipelines;
-static NSMutableDictionary<NSString *, MPSMatrixMultiplication *> *products;
 
-static id<MTLCommandBuffer> commands; // not committed yet
-static id<MTLComputeCommandEncoder> encoder;
-static NSMutableArray<id<MTLCommandBuffer>> *committed;
+@interface GorgoniaQueue : NSObject {
+@public
+	id<MTLCommandQueue> queue;
+	NSMutableArray<id<MTLComputePipelineState>> *pipelines;
+	NSMutableDictionary<NSString *, MPSMatrixMultiplication *> *products;
+
+	id<MTLCommandBuffer> commands; // not committed yet
+	id<MTLComputeCommandEncoder> encoder;
+	NSMutableArray<id<MTLCommandBuffer>> *committed;
+}
+@end
+
+@implementation GorgoniaQueue
+@end
 
 static char *describe(NSError *err, const char *fallback) {
 	return strdup(err ? err.localizedDescription.UTF8String : fallback);
@@ -30,15 +38,27 @@ char *metal_open(const char *source) {
 		NSError *err = nil;
 		library = [device newLibraryWithSource:@(source) options:options error:&err];
 		if (!library) return describe(err, "cannot compile the shaders");
-		queue = [device newCommandQueue];
-		pipelines = [NSMutableArray new];
-		products = [NSMutableDictionary new];
-		committed = [NSMutableArray new];
 		return NULL;
 	}
 }
 
-int metal_pipeline(const char *name, const uint32_t *constants, int n) {
+void *metal_queue_new(void) {
+	@autoreleasepool {
+		GorgoniaQueue *q = [GorgoniaQueue new];
+		q->queue = [device newCommandQueue];
+		if (!q->queue) return NULL;
+		q->pipelines = [NSMutableArray new];
+		q->products = [NSMutableDictionary new];
+		q->committed = [NSMutableArray new];
+		return (void *)CFBridgingRetain(q);
+	}
+}
+
+void metal_queue_free(void *queue) { CFRelease(queue); }
+
+static GorgoniaQueue *of(void *queue) { return (__bridge GorgoniaQueue *)queue; }
+
+int metal_pipeline(void *queue, const char *name, const uint32_t *constants, int n) {
 	@autoreleasepool {
 		MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
 		for (int i = 0; i < n; i++) [values setConstantValue:&constants[i] type:MTLDataTypeUInt atIndex:i];
@@ -46,32 +66,37 @@ int metal_pipeline(const char *name, const uint32_t *constants, int n) {
 		if (!fn) return -1;
 		id<MTLComputePipelineState> p = [device newComputePipelineStateWithFunction:fn error:nil];
 		if (!p) return -1;
-		[pipelines addObject:p];
-		return (int)pipelines.count - 1;
+		GorgoniaQueue *q = of(queue);
+		[q->pipelines addObject:p];
+		return (int)q->pipelines.count - 1;
 	}
 }
 
 void *metal_wrap(uintptr_t ptr, size_t size) {
 	id<MTLBuffer> b = [device newBufferWithBytesNoCopy:(void *)ptr length:size options:MTLResourceStorageModeShared deallocator:nil];
-	return (void *)CFBridgingRetain(b);
+	return b ? (void *)CFBridgingRetain(b) : NULL;
 }
+
+void metal_release(void *buf) { CFRelease(buf); }
 
 static id<MTLBuffer> buffer(metal_ref r) { return (__bridge id<MTLBuffer>)r.buf; }
 
-static void begin(void) {
-	if (!commands) commands = [queue commandBuffer];
+static void begin(GorgoniaQueue *q) {
+	if (!q->commands) q->commands = [q->queue commandBuffer];
 }
 
-static void endEncoder(void) {
-	[encoder endEncoding];
-	encoder = nil;
+static void endEncoder(GorgoniaQueue *q) {
+	[q->encoder endEncoding];
+	q->encoder = nil;
 }
 
-void metal_dispatch(int pipeline, const metal_ref *refs, int n, const void *params, size_t size, size_t x, size_t y, size_t z, size_t group) {
+void metal_dispatch(void *queue, int pipeline, const metal_ref *refs, int n, const void *params, size_t size, size_t x, size_t y, size_t z, size_t group) {
 	@autoreleasepool {
-		begin();
-		if (!encoder) encoder = [commands computeCommandEncoder]; // dispatches in it are executed in order
-		id<MTLComputePipelineState> p = pipelines[pipeline];
+		GorgoniaQueue *q = of(queue);
+		begin(q);
+		if (!q->encoder) q->encoder = [q->commands computeCommandEncoder]; // dispatches in it are executed in order
+		id<MTLComputeCommandEncoder> encoder = q->encoder;
+		id<MTLComputePipelineState> p = q->pipelines[pipeline];
 		[encoder setComputePipelineState:p];
 		for (int i = 0; i < n; i++) [encoder setBuffer:buffer(refs[i]) offset:refs[i].offset atIndex:i];
 		[encoder setBytes:params length:size atIndex:n];
@@ -90,37 +115,40 @@ static MPSMatrix *matrix(metal_ref r, size_t rows, size_t cols) {
 	return [[MPSMatrix alloc] initWithBuffer:buffer(r) offset:r.offset descriptor:d];
 }
 
-void metal_gemm(int transA, int transB, size_t m, size_t n, size_t k, metal_ref a, metal_ref b, float beta, metal_ref c) {
+void metal_gemm(void *queue, int transA, int transB, size_t m, size_t n, size_t k, metal_ref a, metal_ref b, float beta, metal_ref c) {
 	@autoreleasepool {
 		NSString *key = [NSString stringWithFormat:@"%d %d %zu %zu %zu %g", transA, transB, m, n, k, beta];
-		MPSMatrixMultiplication *p = products[key];
+		GorgoniaQueue *q = of(queue);
+		MPSMatrixMultiplication *p = q->products[key];
 		if (!p) {
 			p = [[MPSMatrixMultiplication alloc] initWithDevice:device transposeLeft:transA transposeRight:transB
 				resultRows:m resultColumns:n interiorColumns:k alpha:1 beta:beta];
-			products[key] = p;
+			q->products[key] = p;
 		}
-		begin();
-		endEncoder();
-		[p encodeToCommandBuffer:commands
+		begin(q);
+		endEncoder(q);
+		[p encodeToCommandBuffer:q->commands
 			leftMatrix:(transA ? matrix(a, k, m) : matrix(a, m, k))
 			rightMatrix:(transB ? matrix(b, n, k) : matrix(b, k, n))
 			resultMatrix:matrix(c, m, n)];
 	}
 }
 
-void metal_commit(void) {
+void metal_commit(void *queue) {
 	@autoreleasepool {
-		if (!commands) return;
-		endEncoder();
-		[commands commit];
-		[committed addObject:commands];
-		commands = nil;
+		GorgoniaQueue *q = of(queue);
+		if (!q->commands) return;
+		endEncoder(q);
+		[q->commands commit];
+		[q->committed addObject:q->commands];
+		q->commands = nil;
 	}
 }
 
-char *metal_wait(void) {
+char *metal_wait(void *queue) {
 	@autoreleasepool {
-		metal_commit();
+		metal_commit(queue);
+		NSMutableArray<id<MTLCommandBuffer>> *committed = of(queue)->committed;
 		[committed.lastObject waitUntilCompleted];
 		char *msg = NULL;
 		for (id<MTLCommandBuffer> c in committed) {

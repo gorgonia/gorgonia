@@ -7,7 +7,9 @@ import (
 	"math"
 	"math/rand"
 	"runtime"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"gorgonia.org/tensor"
@@ -201,5 +203,76 @@ func TestMetal_uploads(t *testing.T) {
 		a := r.Value().Data().([]float32)
 		require.Equal(t, float32(i+1), a[0])
 		require.Equal(t, float32(i+1), a[len(a)-1])
+	}
+}
+
+// Each machine can be used by its own goroutine.
+func TestMetal_severalMachines(t *testing.T) {
+	x, w := randomF32(1, 32, 64), randomF32(2, 64, 64)
+	run := func(m *EagerMachine) (Value, error) {
+		xn, wn := NodeFromAny(m.Graph(), x), NodeFromAny(m.Graph(), w, RequiresGrad())
+		y, err := GELU(Must(Linear(xn, wn, nil)))
+		if err != nil {
+			return nil, err
+		}
+		if err = m.Backward(Must(Sum(y))); err != nil {
+			return nil, err
+		}
+		return wn.Grad()
+	}
+	want, err := run(NewEagerMachine())
+	require.NoError(t, err)
+
+	machines := make([]*EagerMachine, 4)
+	results := make([]Value, len(machines))
+	errs := make([]error, len(machines))
+	for i := range machines {
+		machines[i] = newMetalMachine(t)
+	}
+	var wg sync.WaitGroup
+	for i, m := range machines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50 && errs[i] == nil; j++ {
+				results[i], errs[i] = run(m)
+			}
+		}()
+	}
+	wg.Wait()
+	for i := range machines {
+		require.NoError(t, errs[i])
+		requireNear(t, want, results[i], fmt.Sprintf("machine %d", i))
+	}
+}
+
+// Machines that are dropped, also while the GPU is still working for them, are garbage collected with their memory.
+func TestMetal_droppedMachines(t *testing.T) {
+	newMetalMachine(t)
+	var kept [][]float32
+	x := randomF32(1, 1024, 1024)
+	want := append([]float32(nil), Must(GELU(NodeFromAny(NewEagerMachine().Graph(), x))).Value().Data().([]float32)[:10]...)
+	var stats runtime.MemStats
+	for i := 0; i < 60; i++ {
+		m := newMetalMachine(t)
+		y := Must(GELU(NodeFromAny(m.Graph(), x)))
+		if i%20 == 0 {
+			kept = append(kept, y.Value().Data().([]float32)[:10])
+		}
+		for j := 0; j < 5; j++ {
+			y = Must(Add(y, y)) // not waited for
+		}
+		runtime.GC()
+	}
+	for i := 0; i < 20; i++ {
+		runtime.GC()
+		time.Sleep(5 * time.Millisecond) // for the finalizers
+	}
+	runtime.ReadMemStats(&stats)
+	require.Less(t, stats.HeapAlloc, uint64(300<<20), "60 machines used about 28 MB each")
+	for _, k := range kept {
+		for i := range want {
+			require.InDelta(t, want[i], k[i], 1e-5)
+		}
 	}
 }

@@ -486,7 +486,7 @@ func (k *metalKernel) convPatchesDiff(c convSizes, wrt int) bool {
 
 var _ eagerDevice = &metalDevice{}
 
-// MetalStats describes what a machine from NewMetalMachine did, to find out why it's slow.
+// MetalStats describes what a machine from NewMetalMachine did, to find out why it's slow. It needs the build tag metal.
 func MetalStats(m *EagerMachine) (string, error) {
 	d, ok := m.device.(*metalDevice)
 	if !ok {

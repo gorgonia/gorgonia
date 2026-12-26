@@ -399,8 +399,10 @@ func (m *EagerMachine) exec(n *Node) error {
 	if m.engine != nil {
 		setEngine(v, m.engine)
 	}
-	if m.watchNaN || m.watchInf {
-		n.wait()
+	if m.device != nil && (m.watchNaN || m.watchInf) {
+		if err = m.device.sync(); err != nil {
+			return errors.Wrapf(err, execFail, n.op, n)
+		}
 	}
 	if m.watchNaN && hasNaN(v, CPU) {
 		return errors.Errorf("NaN found in the result of %v", n)

@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 	"unsafe"
+	"weak"
 )
 
 //go:embed kernels.metal
@@ -33,15 +34,17 @@ const (
 	minGarbage = 512 << 20
 )
 
-// Device is the GPU. Operations are queued, and executed in order. Its methods must not be called by several goroutines at the same time.
+// Device is a queue of operations for the GPU, which are executed in order. Its methods must not be called by several goroutines at the
+// same time. Different Devices are independent of each other: they can be used at the same time, and don't share memory.
 //
 // Buffers are ordinary memory of Go that the GPU has access to. Anything that points into them keeps them alive. When nothing does,
 // a finalizer makes them available for the next Alloc. This relies on Go's garbage collector not moving memory.
 type Device struct {
+	q         *queue
 	pipelines map[pipelineKey]C.int
 	queued    int    // operations that were not sent to the GPU yet
 	seq, done uint64 // number of the current batch, and of the last one that is known to be finished
-	err       error
+	err       error  // the first one
 
 	mu      sync.Mutex
 	free    map[int][]*buffer
@@ -66,23 +69,43 @@ type buffer struct {
 	mtl   unsafe.Pointer
 	used  uint64         // the last batch that uses it
 	mem   unsafe.Pointer // of the allocation. Only set while it's free, so that it's not garbage collected
-	armed bool           // has a finalizer
 }
 
-var open = sync.OnceValues(func() (*Device, error) {
+// queue is the part of a Device that has to live until the GPU doesn't access its buffers anymore.
+type queue struct {
+	mu  sync.Mutex // only needed because of finalizers
+	ptr unsafe.Pointer
+}
+
+// wait returns after everything that was queued is finished.
+func (q *queue) wait() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return goError(C.metal_wait(q.ptr))
+}
+
+var open = sync.OnceValue(func() error {
 	src := C.CString(source)
 	defer C.free(unsafe.Pointer(src))
-	if err := goError(C.metal_open(src)); err != nil {
+	return goError(C.metal_open(src))
+})
+
+// Open returns a new Device.
+func Open() (*Device, error) {
+	if err := open(); err != nil {
 		return nil, err
 	}
+	q := &queue{ptr: C.metal_queue_new()}
+	if q.ptr == nil {
+		return nil, errors.New("metal: cannot make a queue")
+	}
+	runtime.SetFinalizer(q, func(q *queue) { C.metal_queue_free(q.ptr) })
 	return &Device{
+		q:         q,
 		pipelines: make(map[pipelineKey]C.int), seq: 1,
 		free: make(map[int][]*buffer), buffers: make(map[uintptr]*buffer),
 	}, nil
-})
-
-// Open returns the GPU. There is only one Device.
-func Open() (*Device, error) { return open() }
+}
 
 func goError(msg *C.char) error {
 	if msg == nil {
@@ -129,7 +152,27 @@ func (d *Device) Alloc(n int, cpu bool) ([]float32, error) {
 	}
 	d.buffers[start] = b
 	d.Allocated += size
-	return d.handOut(b, mem, n), nil
+	runtime.SetFinalizer((*byte)(mem), finalizer(weak.Make(d), d.q, start, b.mtl))
+	return b.handOut(mem, n), nil
+}
+
+// finalizer returns what is called when nothing refers to the memory of a buffer anymore. It must not refer to the Device or the memory
+// itself, because these would never be garbage collected then.
+func finalizer(device weak.Pointer[Device], q *queue, start uintptr, mtl unsafe.Pointer) func(*byte) {
+	var fn func(*byte)
+	fn = func(mem *byte) {
+		if d := device.Value(); d != nil {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			d.release(d.buffers[start], unsafe.Pointer(mem))
+			runtime.SetFinalizer(mem, fn) // for the next time
+			return
+		}
+		q.wait() // the GPU may still be using the memory. Nobody is interested in errors anymore
+		C.metal_release(mtl)
+		runtime.KeepAlive(mem)
+	}
+	return fn
 }
 
 // reuse returns memory of a free buffer, or nil if there is none.
@@ -143,23 +186,13 @@ func (d *Device) reuse(size, n int, cpu bool) []float32 {
 			continue // the GPU may still be reading it
 		}
 		d.free[size] = append(free[:i], free[i+1:]...)
-		return d.handOut(b, b.mem, n)
+		return b.handOut(b.mem, n)
 	}
 	return nil
 }
 
-func (d *Device) handOut(b *buffer, mem unsafe.Pointer, n int) []float32 {
-	if !b.armed {
-		b.armed = true
-		runtime.SetFinalizer((*byte)(mem), func(p *byte) {
-			d.mu.Lock()
-			defer d.mu.Unlock()
-			b.armed = false
-			if b.mem == nil {
-				d.release(b, unsafe.Pointer(p))
-			}
-		})
-	}
+// handOut returns the first n elements. After that, only the finalizer knows when the memory is free again.
+func (b *buffer) handOut(mem unsafe.Pointer, n int) []float32 {
 	b.mem = nil
 	return unsafe.Slice((*float32)(unsafe.Add(mem, b.start-uintptr(mem))), n)
 }
@@ -234,7 +267,7 @@ func (d *Device) run(kernel pipelineKey, p Params, x, y, z, group int, bufs [][]
 	id, ok := d.pipelines[kernel]
 	if !ok {
 		name := C.CString(kernel.kernel)
-		id = C.metal_pipeline(name, (*C.uint32_t)(&kernel.constants[0]), C.int(len(kernel.constants)))
+		id = C.metal_pipeline(d.q.ptr, name, (*C.uint32_t)(&kernel.constants[0]), C.int(len(kernel.constants)))
 		C.free(unsafe.Pointer(name))
 		if id < 0 {
 			panic("metal: cannot make a pipeline for " + kernel.kernel)
@@ -247,7 +280,7 @@ func (d *Device) run(kernel pipelineKey, p Params, x, y, z, group int, bufs [][]
 		refs[i] = d.ref(b)
 	}
 	d.mu.Unlock()
-	C.metal_dispatch(id, &refs[0], C.int(len(bufs)), unsafe.Pointer(&p), C.size_t(unsafe.Sizeof(p)), C.size_t(x), C.size_t(y), C.size_t(z), C.size_t(group))
+	C.metal_dispatch(d.q.ptr, id, &refs[0], C.int(len(bufs)), unsafe.Pointer(&p), C.size_t(unsafe.Sizeof(p)), C.size_t(x), C.size_t(y), C.size_t(z), C.size_t(group))
 	d.count()
 }
 
@@ -262,20 +295,20 @@ func (d *Device) Gemm(transA, transB bool, m, n, k int, a, b []float32, beta flo
 	d.mu.Lock()
 	ra, rb, rc := d.ref(a), d.ref(b), d.ref(c)
 	d.mu.Unlock()
-	C.metal_gemm(toInt(transA), toInt(transB), C.size_t(m), C.size_t(n), C.size_t(k), ra, rb, C.float(beta), rc)
+	C.metal_gemm(d.q.ptr, toInt(transA), toInt(transB), C.size_t(m), C.size_t(n), C.size_t(k), ra, rb, C.float(beta), rc)
 	d.count()
 }
 
 func (d *Device) count() {
 	if d.queued++; d.queued%batchSize == 0 {
-		C.metal_commit()
+		C.metal_commit(d.q.ptr)
 	}
 }
 
 // Sync waits until everything that was queued is finished. After an error, the values are undefined, and it's returned by all later calls.
 func (d *Device) Sync() error {
 	if d.queued > 0 {
-		err := goError(C.metal_wait())
+		err := d.q.wait()
 		if d.err == nil {
 			d.err = err
 		}
