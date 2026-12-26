@@ -1598,10 +1598,11 @@ func WithWeightDecay(decay float64) SolverOpt {
 	}
 }
 
-// Step updates the weights in place, and zeroes their gradients.
+// Step updates the weights in place, and zeroes their gradients. If it returns an error, nothing was changed.
 func (a *AdamW) Step(model []ValueGrad) (err error) {
-	a.iter++
-	for _, n := range model {
+	type pair struct{ w, g *tensor.Dense }
+	params := make([]pair, len(model))
+	for i, n := range model {
 		weights, grad, err := extractWeightGrad(n)
 		if err != nil {
 			return err
@@ -1617,7 +1618,15 @@ func (a *AdamW) Step(model []ValueGrad) (err error) {
 		if w.RequiresIterator() || g.RequiresIterator() || w.DataOrder().IsColMajor() != g.DataOrder().IsColMajor() {
 			return errors.Errorf("Cannot update %v: its elements or those of its gradient are not contiguous, or not in the same order", n)
 		}
+		if dt := w.Dtype(); dt != tensor.Float64 && dt != tensor.Float32 {
+			return errors.Errorf(nyiFail, "AdamW step", dt)
+		}
+		params[i] = pair{w, g}
+	}
 
+	a.iter++
+	for i, n := range model {
+		w, g := params[i].w, params[i].g
 		st, ok := a.states[n]
 		if !ok {
 			st = &adamwState{
@@ -1632,8 +1641,6 @@ func (a *AdamW) Step(model []ValueGrad) (err error) {
 			adamwStep(a, w.Float64s(), g.Float64s(), st.m.Float64s(), st.v.Float64s())
 		case tensor.Float32:
 			adamwStep(a, w.Float32s(), g.Float32s(), st.m.Float32s(), st.v.Float32s())
-		default:
-			return errors.Errorf(nyiFail, "AdamW step", w.Dtype())
 		}
 	}
 	return nil
