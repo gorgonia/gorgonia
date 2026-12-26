@@ -525,3 +525,10 @@ func TestEagerMachine_typeCache(t *testing.T) {
 		assert.Equal(t, Bool, Must(Gt(a, a, false)).Dtype())
 	}
 }
+
+func TestEagerMachine_gradWithoutNodes(t *testing.T) {
+	m := NewEagerMachine()
+	x := NewScalar(m.Graph(), Float64, WithValue(3.0), RequiresGrad())
+	_, err := Grad(Must(Square(x)))
+	require.Error(t, err)
+}

@@ -135,6 +135,9 @@ func (m *EagerMachine) Backward(loss *Node) error {
 // Unless called within NoGrad, computing the gradients is itself recorded, so they can be used in further
 // computation and be differentiated again.
 func (m *EagerMachine) Grad(cost *Node, wrt ...*Node) (Nodes, error) {
+	if len(wrt) == 0 {
+		return nil, errors.Errorf("Expected at least one node to differentiate %v with regards to", cost)
+	}
 	grads, err := m.backprop(cost, wrt)
 	if err != nil {
 		return nil, err
