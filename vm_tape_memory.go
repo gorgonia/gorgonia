@@ -34,6 +34,18 @@ func WithMemoryReuse(keep ...*Node) VMOpt {
 	return f
 }
 
+// NewResultDoer is an op whose result never shares memory with its inputs. Any op can implement it, to take part in
+// WithMemoryReuse.
+//
+// UsePreallocDo has to overwrite everything in prealloc, whatever it contained. The op must not hold on to prealloc or to its
+// inputs.
+type NewResultDoer interface {
+	UsePreallocDoer
+
+	// ResultIsNew does nothing. It only marks the op.
+	ResultIsNew()
+}
+
 // bufKey identifies interchangeable memory
 type bufKey struct {
 	dt   tensor.Dtype
@@ -76,7 +88,7 @@ const (
 
 func aliasingOf(op Op) aliasing {
 	switch op.(type) {
-	case elemBinOp, elemUnaryOp, linAlgBinOp:
+	case elemBinOp, elemUnaryOp, linAlgBinOp, NewResultDoer:
 		return aliasNone
 	case reshapeOp, transposeOp, repeatOp, *repeatOp, sumOp, *sumOp, maxOp, *maxOp, sizeOp, *sliceOp, sliceIncrOp:
 		return aliasInputs
@@ -87,7 +99,7 @@ func aliasingOf(op Op) aliasing {
 // canReuse returns true if the op overwrites everything in the memory passed to UsePreallocDo, whatever it contained.
 func canReuse(op Op) bool {
 	switch o := op.(type) {
-	case elemBinOp, elemUnaryOp:
+	case elemBinOp, elemUnaryOp, NewResultDoer:
 		return true
 	case linAlgBinOp:
 		return o.āBinaryOperator == matMulOperator || o.āBinaryOperator == matVecMulOperator

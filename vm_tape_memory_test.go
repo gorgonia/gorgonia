@@ -2,11 +2,13 @@ package gorgonia
 
 import (
 	"fmt"
+	"hash"
 	"math"
 	"math/rand"
 	"runtime"
 	"testing"
 
+	"github.com/chewxy/hm"
 	"github.com/stretchr/testify/require"
 	"gorgonia.org/tensor"
 )
@@ -356,4 +358,85 @@ func TestWithMemoryReuse_training(t *testing.T) {
 
 	expected := train(BindDualValues())
 	require.Equal(t, expected, train(BindDualValues(), WithMemoryReuse()))
+}
+
+// addOneOp is an op that the package doesn't know
+type addOneOp struct {
+	prealloced *int // counts the calls of UsePreallocDo
+}
+
+func (op addOneOp) Arity() int { return 1 }
+func (op addOneOp) Type() hm.Type {
+	a := hm.TypeVariable('a')
+	return hm.NewFnType(a, a)
+}
+func (op addOneOp) InferShape(in ...DimSizer) (tensor.Shape, error) {
+	return in[0].(tensor.Shape).Clone(), nil
+}
+func (op addOneOp) ReturnsPtr() bool      { return false }
+func (op addOneOp) CallsExtern() bool     { return false }
+func (op addOneOp) OverwritesInput() int  { return -1 }
+func (op addOneOp) WriteHash(h hash.Hash) { h.Write([]byte(op.String())) }
+func (op addOneOp) Hashcode() uint32      { return simpleHash(op) }
+func (op addOneOp) String() string        { return "addOne" }
+
+func (op addOneOp) Do(in ...Value) (Value, error) {
+	return op.write(tensor.New(tensor.WithShape(in[0].Shape().Clone()...), tensor.Of(in[0].Dtype())), in[0])
+}
+func (op addOneOp) UsePreallocDo(prealloc Value, in ...Value) (Value, error) {
+	*op.prealloced++
+	return op.write(prealloc, in[0])
+}
+func (op addOneOp) write(out, in Value) (Value, error) {
+	for i, f := range in.Data().([]float64) {
+		out.Data().([]float64)[i] = f + 1
+	}
+	return out, nil
+}
+
+// markedAddOneOp is the same, but takes part in the reuse of memory
+type markedAddOneOp struct{ addOneOp }
+
+func (op markedAddOneOp) ResultIsNew() {}
+
+func TestWithMemoryReuse_customOp(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked %v", marked), func(t *testing.T) {
+			var prealloced int
+			var op Op = addOneOp{&prealloced}
+			if marked {
+				op = markedAddOneOp{addOneOp{&prealloced}}
+			}
+
+			g := NewGraph()
+			x := NewVector(g, Float64, WithShape(3), WithValue(tensor.New(tensor.WithBacking([]float64{1, 2, 3}))))
+			early := Must(ApplyOp(op, x))
+			n := early
+			for i := 0; i < 5; i++ {
+				n = Must(ApplyOp(op, n))
+			}
+			out := Must(Add(n, early)) // early has to survive all the others
+
+			m := NewTapeMachine(g, WithMemoryReuse())
+			defer m.Close()
+			recycled := 0
+			m.mem.onRecycle = func(backing interface{}) {
+				recycled++
+				poison(backing)
+			}
+			for i := 0; i < 3; i++ {
+				require.NoError(t, m.RunAll())
+				require.Equal(t, []float64{9, 11, 13}, out.Value().Data())
+				require.Equal(t, []float64{1, 2, 3}, x.Value().Data())
+				m.Reset()
+			}
+			if marked {
+				require.NotZero(t, prealloced)
+				require.NotZero(t, recycled)
+			} else {
+				require.Zero(t, prealloced)
+				require.Zero(t, recycled)
+			}
+		})
+	}
 }
