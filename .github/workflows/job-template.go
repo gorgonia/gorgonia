@@ -16,7 +16,7 @@ type job struct {
 	JobID     string          //stable-go
 	JobName   string          //Build and test on latest stable Go release
 	RunsOn    string          //ubuntu-latest
-	GoVersion string          //1.15.x
+	GoVersion string          //stable
 	Tags      map[string]bool // none:false, avx:true, sse:true
 	WithRace  bool            // false
 }
@@ -50,43 +50,13 @@ jobs:
     runs-on: "{{ .RunsOn }}"
     continue-on-error: ${{"{{"}} matrix.experimental {{"}}"}}
     steps:
-    - name: Install Go 
-      uses: actions/setup-go@v2
+    - name: Checkout
+      uses: actions/checkout@v7
+    # Also caches the Go build and module caches, keyed on go.sum
+    - name: Install Go
+      uses: actions/setup-go@v7
       with:
         go-version: ${{"{{"}} env.GOVERSION {{"}}"}}
-    # Get values for cache paths to be used in later steps
-    - id: go-cache-paths
-      run: |
-        echo "::set-output name=go-build::$(go env GOCACHE)"
-        echo "::set-output name=go-mod::$(go env GOMODCACHE)"
-    - name: Checkout
-      uses: actions/checkout@v2
-    # Cache go build cache, used to speedup go test
-    - name: Go Build Cache
-      if: steps.go-cache-paths.outputs.go-build != ''
-      id: build-cache
-      uses: actions/cache@v2
-      with:
-        path: ${{"{{"}} steps.go-cache-paths.outputs.go-build {{"}}"}}
-        key: ${{"{{"}} runner.os {{"}}"}}-go-build-${{"{{"}} hashFiles('**/go.sum') {{"}}"}}
-        restore-keys: |
-          ${{"{{"}} runner.os {{"}}"}}-go-build- 
-    # Cache go mod cache, used to speedup builds
-    - name: Go Mod Cache
-      if: steps.go-cache-paths.outputs.go-mod != ''
-      id: build-mod-cache
-      uses: actions/cache@v2
-      with:
-        path: ${{"{{"}} steps.go-cache-paths.outputs.go-mod {{"}}"}}
-        key: ${{"{{"}} runner.os {{"}}"}}-go-mod-${{"{{"}} hashFiles('**/go.sum') {{"}}"}}
-        restore-keys: |
-          ${{"{{"}} runner.os {{"}}"}}-go-mod- 
-    - name: Install Dependencies
-      if: steps.build-mod-cache.outputs.cache-hit != 'true'
-      run: |
-        GOARCH=arm GOOS=linux go get -t .
-        GOARCH=amd64 GOOS=linux go get -t .
-        GOARCH=amd64 GOOS=darwin go get -t .
     - name: Build without tags (all plateforms)
       if: matrix.tags == 'none'
       run: |

@@ -3,31 +3,33 @@ package main
 import (
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"text/template"
 )
 
 const (
-	latestGo   = "1.16.x"
-	previousGo = "1.15.x"
+	latestGo = "stable" // resolved by actions/setup-go to the latest Go release
+	// The oldest supported release. Keep it in step with the go line in go.mod.
+	previousGo = "1.25.x"
 )
 
 func main() {
-	workflowLinux, err := os.OpenFile("runner-github-ubuntu-amd64.yml", os.O_RDWR|os.O_CREATE, 0660)
+	workflowLinux, err := os.OpenFile("runner-github-ubuntu-amd64.yml", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0660)
 	if err != nil {
 		panic(err)
 	}
 	defer workflowLinux.Close()
-	workflowMac, err := os.OpenFile("runner-github-macos-amd64.yml", os.O_RDWR|os.O_CREATE, 0660)
+	workflowMac, err := os.OpenFile("runner-github-macos-amd64.yml", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0660)
 	if err != nil {
 		panic(err)
 	}
 	defer workflowMac.Close()
-	workflowSelf, err := os.OpenFile("runner-self-hosted.yml", os.O_RDWR|os.O_CREATE, 0660)
+	workflowArm, err := os.OpenFile("runner-github-ubuntu-arm64.yml", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0660)
 	if err != nil {
 		panic(err)
 	}
-	defer workflowSelf.Close()
+	defer workflowArm.Close()
 
 	err = generateWorkflow(workflowLinux, "Build and Tests on Linux/amd64", "Linux/amd64", "ubuntu-latest", map[string]bool{
 		"none": false,
@@ -37,7 +39,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	err = generateWorkflow(workflowMac, "Build and Tests on MacOS/amd64", "MacOS/amd64", "macos-latest", map[string]bool{
+	err = generateWorkflow(workflowMac, "Build and Tests on MacOS/amd64", "MacOS/amd64", "macos-26-intel", map[string]bool{
 		"none": false,
 		"avx":  false,
 		"sse":  false,
@@ -45,7 +47,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	err = generateWorkflow(workflowSelf, "Build and Tests on Self-Hosted (arm)", "Self-Hosted", "self-hosted", map[string]bool{
+	err = generateWorkflow(workflowArm, "Build and Tests on Linux/arm64", "Linux/arm64", "ubuntu-24.04-arm", map[string]bool{
 		"none": false,
 	}, false)
 	if err != nil {
@@ -87,15 +89,12 @@ func generateWorkflow(w io.Writer, workflowName, runnerName, runsOn string, tags
 }
 
 func mapToList(m map[string]bool) string {
-	var b strings.Builder
+	tags := make([]string, 0, len(m))
 	for tag := range m {
-		b.WriteString(tag)
-		b.WriteString(",")
+		tags = append(tags, tag)
 	}
-	s := b.String()   // no copying
-	s = s[:b.Len()-1] // no copying (removes trailing ", ")
-	return s
-
+	sort.Strings(tags) // keep the generated files stable between runs
+	return strings.Join(tags, ",")
 }
 
 func hasExperimental(m map[string]bool) bool {
