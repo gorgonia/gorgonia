@@ -347,6 +347,46 @@ func TestConcatOp(t *testing.T) {
 	assert.True(ValueEq(xx.Value(), aa.Value()))
 }
 
+func TestSizeOp_dtypes(t *testing.T) {
+	for _, tc := range []struct {
+		backing interface{}
+		want    Value
+	}{
+		{make([]float64, 6), NewF64(3)},
+		{make([]float32, 6), NewF32(3)},
+		{make([]int, 6), NewI(3)},
+		{make([]int64, 6), NewI64(3)},
+		{make([]int32, 6), NewI32(3)},
+		{make([]uint8, 6), NewU8(3)},
+		{make([]bool, 6), NewI(3)}, // a bool can't hold a size
+	} {
+		x := tensor.New(tensor.WithShape(2, 3), tensor.WithBacking(tc.backing))
+		t.Run(x.Dtype().String(), func(t *testing.T) {
+			g := NewGraph()
+			size, err := SizeOf(1, NodeFromAny(g, x))
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := NewTapeMachine(g)
+			defer m.Close()
+			if err := m.RunAll(); err != nil {
+				t.Fatal(err)
+			}
+			assert.Equal(t, tc.want, size.Value())
+		})
+	}
+}
+
+func TestSizeOp_uint8Overflow(t *testing.T) {
+	op := sizeOp{axis: 0, d: 1}
+	got, err := op.Do(tensor.New(tensor.WithShape(255), tensor.Of(tensor.Uint8)))
+	assert.NoError(t, err)
+	assert.Equal(t, NewU8(255), got)
+
+	_, err = op.Do(tensor.New(tensor.WithShape(256), tensor.Of(tensor.Uint8)))
+	assert.Error(t, err)
+}
+
 func Test_atOp_WriteHash(t *testing.T) {
 	defer func() {
 		if r := recover(); r != nil {
