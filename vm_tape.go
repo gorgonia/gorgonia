@@ -39,6 +39,11 @@ type tapeMachine struct {
 
 	runFlags uint16 //  spare2: trace(copy values and put into nodes)
 	evalMode bool
+
+	// memory reuse
+	reuseMem  bool
+	keepNodes Nodes // nodes of which the results have to be kept
+	mem       *memReuse
 }
 
 // NewTapeMachine creates a VM that compiles a graph into a prog.
@@ -76,6 +81,13 @@ func NewTapeMachine(g *ExprGraph, opts ...VMOpt) *tapeMachine {
 		if op, ok := n.op.(TrainModeOp); ok {
 			op.SetTraining(!m.evalMode)
 		}
+	}
+
+	if m.reuseMem {
+		if m.bindDV() && len(m.bindNodesDV) == 0 {
+			m.bindNodesDV = append(m.p.g.Inputs(), m.keepNodes...).Set()
+		}
+		m.mem = newMemReuse(m)
 	}
 
 	runtime.SetFinalizer(m, finalizeTapeMachine) // a "defer" to deinitialize CUDA stuff (if using CUDA build)
@@ -134,6 +146,9 @@ func (m *tapeMachine) Reset() {
 }
 
 func (m *tapeMachine) Close() error {
+	if m.mem != nil {
+		m.mem.free = make(map[bufKey][]interface{})
+	}
 	finalizeTapeMachine(m)
 	return nil
 }
@@ -258,6 +273,9 @@ func (m *tapeMachine) runall(errChan chan error, doneChan chan struct{}) {
 	for ; m.pc < len(m.p.instructions); m.pc++ {
 		instr := m.p.instructions[m.pc]
 		m.logf("PC %d", m.pc)
+		if m.mem != nil {
+			m.mem.before(m, m.pc)
+		}
 
 		if err := instr.exec(m); err != nil {
 			errNode := m.nodeFromInstr(instr)
@@ -342,6 +360,9 @@ func (m *tapeMachine) runall(errChan chan error, doneChan chan struct{}) {
 				pointers[id] = pointerID
 			}
 		}
+	}
+	if m.mem != nil {
+		m.mem.after(m)
 	}
 	doneChan <- struct{}{}
 }
