@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash"
+	"math"
 	"sort"
 
 	"github.com/chewxy/hm"
@@ -133,6 +134,18 @@ func (op sizeOp) Do(inputs ...Value) (retVal Value, err error) {
 		case tensor.Float32:
 			retVal = NewF32(float32(size))
 		case tensor.Int:
+			retVal = NewI(size)
+		case tensor.Int64:
+			retVal = NewI64(int64(size))
+		case tensor.Int32:
+			retVal = NewI32(int32(size))
+		case tensor.Uint8:
+			if size > math.MaxUint8 {
+				return nil, errors.Errorf("Size %d of axis %d does not fit in a %v", size, op.axis, t.Dtype())
+			}
+			retVal = NewU8(uint8(size))
+		case tensor.Bool:
+			// bools are special - see the Scalar case above
 			retVal = NewI(size)
 		default:
 			return nil, errors.Errorf(nyiFail, "sizeOf.Do()", t.Dtype())
