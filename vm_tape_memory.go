@@ -37,8 +37,8 @@ func WithMemoryReuse(keep ...*Node) VMOpt {
 // NewResultDoer is an op whose result never shares memory with its inputs. Any op can implement it, to take part in
 // WithMemoryReuse.
 //
-// UsePreallocDo has to overwrite everything in prealloc, whatever it contained. The op must not hold on to prealloc or to its
-// inputs.
+// UsePreallocDo has to overwrite everything in prealloc, whatever it contained. The op must not hold on to prealloc, to its
+// inputs, or to the result of Do or UsePreallocDo, because their memory is used again for other results, also in later runs.
 type NewResultDoer interface {
 	UsePreallocDoer
 
