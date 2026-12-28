@@ -7,6 +7,19 @@ import (
 	"gorgonia.org/tensor"
 )
 
+// Two pools of the same input that differ only in which side they pad have the same output shape, so nothing but the op's
+// hash keeps them from being merged.
+func TestAveragePool2D_paddingSideIsHashed(t *testing.T) {
+	g := NewGraph()
+	x := NodeFromAny(g, tensor.New(tensor.WithShape(1, 1, 3, 3), tensor.WithBacking(tensor.Range(tensor.Float32, 0, 9))))
+	a, err := AveragePool2D(x, tensor.Shape{2, 2}, []int{1, 0, 1, 1}, []int{2, 2})
+	require.NoError(t, err)
+	b, err := AveragePool2D(x, tensor.Shape{2, 2}, []int{1, 0, 1, 0}, []int{2, 2})
+	require.NoError(t, err)
+	require.Equal(t, a.Shape(), b.Shape())
+	require.NotEqual(t, a.Hashcode(), b.Hashcode())
+}
+
 func TestAvgPoolOp(t *testing.T) {
 	testCases := []struct {
 		desc           string
