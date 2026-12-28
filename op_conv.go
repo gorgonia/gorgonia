@@ -266,16 +266,55 @@ func convForward[T float](op conv2dOp, out []T, in []*tensor.Dense) {
 	g := c.groups
 	gic, goc := c.ic/g, c.oc/g
 	ks := gic * c.kh * c.kw
-	parallelFor(c.n*g, 1, func(from, to int) {
-		cols := make([]T, ks*size)
-		for i := from; i < to; i++ {
-			im2cols(c, gic, im[i*gic*c.h*c.w:(i+1)*gic*c.h*c.w], cols)
-			dst := out[i*goc*size : (i+1)*goc*size]
-			for o := 0; o < goc; o++ {
-				fill(dst[o*size:(o+1)*size], (i%g)*goc+o)
-			}
-			gemm(false, false, goc, size, ks, 1, filter[(i%g)*goc*ks:(i%g+1)*goc*ks], cols, 1, dst)
+	pointwise := c.kh == 1 && c.kw == 1 && c.stride == [2]int{1, 1} && c.pad == [2]int{0, 0}
+
+	fillChannels := func(dst []T, chOffset int, parallel bool) {
+		if parallel {
+			parallelFor(goc, grainOf(size/4), func(from, to int) {
+				for o := from; o < to; o++ {
+					fill(dst[o*size:(o+1)*size], chOffset+o)
+				}
+			})
+			return
 		}
+		for o := 0; o < goc; o++ {
+			fill(dst[o*size:(o+1)*size], chOffset+o)
+		}
+	}
+
+	var beta T
+	if bias != nil {
+		beta = 1
+	}
+
+	if pointwise {
+		parallelFor(c.n*g, 1, func(from, to int) {
+			parInner := c.n*g == 1
+			for i := from; i < to; i++ {
+				src := im[i*gic*size : (i+1)*gic*size]
+				dst := out[i*goc*size : (i+1)*goc*size]
+				if bias != nil {
+					fillChannels(dst, (i%g)*goc, parInner)
+				}
+				gemm(false, false, goc, size, gic, 1, filter[(i%g)*goc*gic:(i%g+1)*goc*gic], src, beta, dst)
+			}
+		})
+		return
+	}
+
+	parallelFor(c.n*g, 1, func(from, to int) {
+		parInner := c.n*g == 1
+		colsBuf := borrowCols[T](ks * size)
+		cols := (*colsBuf)[:ks*size]
+		for i := from; i < to; i++ {
+			im2cols(c, gic, im[i*gic*c.h*c.w:(i+1)*gic*c.h*c.w], cols, parInner)
+			dst := out[i*goc*size : (i+1)*goc*size]
+			if bias != nil {
+				fillChannels(dst, (i%g)*goc, parInner)
+			}
+			gemm(false, false, goc, size, ks, 1, filter[(i%g)*goc*ks:(i%g+1)*goc*ks], cols, beta, dst)
+		}
+		returnCols(colsBuf)
 	})
 }
 
@@ -365,7 +404,7 @@ func convBackward[T float](op conv2dDiffOp, out []T, in []*tensor.Dense) {
 					clear(out)
 				}
 				for i := p * c.n / parts * g; i < (p+1)*c.n/parts*g; i++ {
-					im2cols(c, gic, other[i*gic*imSize:(i+1)*gic*imSize], cols)
+					im2cols(c, gic, other[i*gic*imSize:(i+1)*gic*imSize], cols, false)
 					gemm(false, true, goc, ks, size, 1, grad[i*goc*size:(i+1)*goc*size], cols, 1, sums[p][(i%g)*goc*ks:(i%g+1)*goc*ks])
 				}
 			}
@@ -379,30 +418,71 @@ func convBackward[T float](op conv2dDiffOp, out []T, in []*tensor.Dense) {
 // chunk returns the i-th slice of the given size.
 func chunk[T float](a []T, i, size int) []T { return a[i*size : (i+1)*size] }
 
+var (
+	colsPool32 sync.Pool // of *[]float32
+	colsPool64 sync.Pool // of *[]float64
+)
+
+func borrowCols[T float](size int) *[]T {
+	var zero T
+	switch any(zero).(type) {
+	case float32:
+		if p, ok := colsPool32.Get().(*[]float32); ok && cap(*p) >= size {
+			return any(p).(*[]T)
+		}
+		s := make([]float32, size)
+		return any(&s).(*[]T)
+	default:
+		if p, ok := colsPool64.Get().(*[]float64); ok && cap(*p) >= size {
+			return any(p).(*[]T)
+		}
+		s := make([]float64, size)
+		return any(&s).(*[]T)
+	}
+}
+
+func returnCols[T float](buf *[]T) {
+	var zero T
+	switch any(zero).(type) {
+	case float32:
+		colsPool32.Put(any(buf).(*[]float32))
+	default:
+		colsPool64.Put(any(buf).(*[]float64))
+	}
+}
+
 // im2cols writes the elements of the image (with ic channels) that each element of the kernel is multiplied with, for all output positions, to a row of cols.
-func im2cols[T float](c convSizes, ic int, im, cols []T) {
+func im2cols[T float](c convSizes, ic int, im, cols []T, parallel bool) {
 	size := c.oh * c.ow
-	for i := 0; i < ic*c.kh*c.kw; i++ {
-		ch, kr, kc := i/(c.kh*c.kw), i/c.kw%c.kh, i%c.kw
-		row := cols[i*size : (i+1)*size]
-		y0, y1, iy := c.inside(0, kr)
-		x0, x1, ix := c.inside(1, kc)
-		clear(row[:y0*c.ow])
-		clear(row[y1*c.ow:])
-		for y := y0; y < y1; y++ {
-			dst := row[y*c.ow : (y+1)*c.ow]
-			src := im[(ch*c.h+iy+(y-y0)*c.stride[0])*c.w:][:c.w]
-			clear(dst[:x0])
-			clear(dst[x1:])
-			if c.stride[1] == 1 {
-				copy(dst[x0:x1], src[ix:])
-				continue
-			}
-			for x, at := x0, ix; x < x1; x, at = x+1, at+c.stride[1] {
-				dst[x] = src[at]
+	total := ic * c.kh * c.kw
+	runRange := func(from, to int) {
+		for i := from; i < to; i++ {
+			ch, kr, kc := i/(c.kh*c.kw), i/c.kw%c.kh, i%c.kw
+			row := cols[i*size : (i+1)*size]
+			y0, y1, iy := c.inside(0, kr)
+			x0, x1, ix := c.inside(1, kc)
+			clear(row[:y0*c.ow])
+			clear(row[y1*c.ow:])
+			for y := y0; y < y1; y++ {
+				dst := row[y*c.ow : (y+1)*c.ow]
+				src := im[(ch*c.h+iy+(y-y0)*c.stride[0])*c.w:][:c.w]
+				clear(dst[:x0])
+				clear(dst[x1:])
+				if c.stride[1] == 1 {
+					copy(dst[x0:x1], src[ix:])
+					continue
+				}
+				for x, at := x0, ix; x < x1; x, at = x+1, at+c.stride[1] {
+					dst[x] = src[at]
+				}
 			}
 		}
 	}
+	if parallel {
+		parallelFor(total, grainOf(size/4), runRange)
+		return
+	}
+	runRange(0, total)
 }
 
 // cols2im is the transpose of im2cols: elements of the image are the sum of all the elements of cols that they would have been copied to.
