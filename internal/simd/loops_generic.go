@@ -1,0 +1,57 @@
+//go:build !arm64 || noasm
+
+package simd
+
+import (
+	"math"
+	"unsafe"
+)
+
+// Available is true if the loops are in assembly.
+const Available = false
+
+func dot(n int, pa, pb *float32) float32 {
+	a, b := unsafe.Slice(pa, n), unsafe.Slice(pb, n)
+	var s0, s1, s2, s3 float32
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		s0 += a[i] * b[i]
+		s1 += a[i+1] * b[i+1]
+		s2 += a[i+2] * b[i+2]
+		s3 += a[i+3] * b[i+3]
+	}
+	for ; i < n; i++ {
+		s0 += a[i] * b[i]
+	}
+	return s0 + s1 + s2 + s3
+}
+
+func correlate(n int, out, in *float32, stride int, w *float32, kh, kw int, init float32) {
+	panic("unreachable")
+}
+
+func gelu(n int, out, x *float32) {
+	dst := unsafe.Slice(out, n)
+	for i, v := range unsafe.Slice(x, n) {
+		v := float64(v)
+		dst[i] = float32(v * math.Erfc(-v/math.Sqrt2) / 2)
+	}
+}
+
+func geluDiff(n int, out, x, g *float32) {
+	dst, grad := unsafe.Slice(out, n), unsafe.Slice(g, n)
+	for i, v := range unsafe.Slice(x, n) {
+		v := float64(v)
+		dst[i] = float32(float64(grad[i]) * (math.Erfc(-v/math.Sqrt2)/2 + v*math.Exp(-v*v/2)/math.Sqrt(2*math.Pi)))
+	}
+}
+
+func dots8(h, n int, pa *float32, strideA int, pb *float32, strideB int, sums *[8]float32) {
+	a, b := unsafe.Slice(pa, (h-1)*strideA+n+7), unsafe.Slice(pb, (h-1)*strideB+n)
+	*sums = [8]float32{}
+	for i := range sums {
+		for y := 0; y < h; y++ {
+			sums[i] += dot(n, &a[y*strideA+i], &b[y*strideB])
+		}
+	}
+}
