@@ -106,3 +106,58 @@ func TestAvgPoolOp(t *testing.T) {
 		})
 	}
 }
+
+// The sizes, strides and paddings differ in both directions, so that none of them can be mistaken for another.
+func TestAveragePool2D_window(t *testing.T) {
+	const h, w = 5, 7
+	kernel, pad, stride := tensor.Shape{2, 3}, []int{1, 1}, []int{2, 1}
+	for _, dt := range []tensor.Dtype{tensor.Float32, tensor.Float64} {
+		t.Run(dt.String(), func(t *testing.T) {
+			g := NewGraph()
+			x := NewTensor(g, dt, 4, WithShape(2, 2, h, w), WithInit(RangedFrom(1)))
+			y, err := AveragePool2D(x, kernel, pad, stride)
+			require.NoError(t, err)
+			require.Equal(t, tensor.Shape{2, 2, 3, 7}, y.Shape())
+			// with the cost Σy², the gradient of y is 2y
+			grads, err := Grad(Must(Sum(Must(Square(y)))), x)
+			require.NoError(t, err)
+
+			m := NewTapeMachine(g)
+			defer m.Close()
+			require.NoError(t, m.RunAll())
+
+			wantY, wantGrad := make([]float64, 2*2*3*7), make([]float64, 2*2*h*w)
+			for i := range wantY {
+				image, row, col := i/(3*7), i/7%3*stride[0]-pad[0], i%7*stride[1]-pad[1]
+				var window []int
+				for r := row; r < row+kernel[0]; r++ {
+					for c := col; c < col+kernel[1]; c++ {
+						if r >= 0 && r < h && c >= 0 && c < w {
+							window = append(window, image*h*w+r*w+c)
+						}
+					}
+				}
+				for _, j := range window {
+					wantY[i] += float64(j+1) / 6
+				}
+				for _, j := range window {
+					wantGrad[j] += 2 * wantY[i] / 6
+				}
+			}
+			require.InDeltaSlice(t, wantY, y.Value().Data(), 1e-3)
+			require.InDeltaSlice(t, wantGrad, grads[0].Value().Data(), 1e-3)
+		})
+	}
+}
+
+func TestAveragePool1D(t *testing.T) {
+	g := NewGraph()
+	x := NodeFromAny(g, tensor.New(tensor.WithShape(1, 1, 1, 6), tensor.WithBacking([]float32{1, 2, 3, 4, 5, 6})))
+	y, err := AveragePool1D(x, 2, 0, 2)
+	require.NoError(t, err)
+
+	m := NewTapeMachine(g)
+	defer m.Close()
+	require.NoError(t, m.RunAll())
+	require.Equal(t, []float32{1.5, 3.5, 5.5}, y.Value().Data())
+}
