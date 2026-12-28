@@ -9,9 +9,21 @@ import (
 	"os"
 	"path"
 	"strings"
+	"unsafe"
 
 	"gorgonia.org/tensor"
 )
+
+var nativeLittleEndian = func() bool {
+	var b [2]byte
+	binary.NativeEndian.PutUint16(b[:], 1)
+	return b[0] == 1
+}()
+
+func isNativeByteOrder(bo binary.ByteOrder) bool {
+	return (nativeLittleEndian && bo == binary.LittleEndian) ||
+		(!nativeLittleEndian && bo == binary.BigEndian)
+}
 
 // StorageType identifies the PyTorch storage element type inside a checkpoint.
 type StorageType string
@@ -150,6 +162,8 @@ type TensorInfo struct {
 // Call Close when done if it was opened with Open.
 type Archive struct {
 	closer         io.Closer
+	ra             io.ReaderAt
+	size           int64
 	zr             *zip.Reader
 	prefix         string
 	byteOrder      binary.ByteOrder
@@ -241,6 +255,8 @@ func OpenReader(r io.ReaderAt, size int64, opts ...Option) (*Archive, error) {
 	}
 
 	return &Archive{
+		ra:             r,
+		size:           size,
 		zr:             zr,
 		prefix:         prefix,
 		byteOrder:      bo,
@@ -517,12 +533,6 @@ func (a *Archive) readTensor(ref tensorRef, cache map[string][]byte) (*tensor.De
 		return nil, fmt.Errorf("negative storage offset %d", ref.offset)
 	}
 
-	raw, err := a.readStorageBytes(ref.storage.key, cache)
-	if err != nil {
-		return nil, err
-	}
-	totalStorageElems := int64(len(raw)) / int64(elemSize)
-
 	numel, err := shapeNumel(ref.shape)
 	if err != nil {
 		return nil, err
@@ -532,36 +542,27 @@ func (a *Archive) readTensor(ref tensorRef, cache map[string][]byte) (*tensor.De
 	}
 
 	contiguous := isContiguous(ref.shape, ref.strides)
-	if numel > 0 {
-		if contiguous {
-			endIdx, err := safeAddInt64(ref.offset, numel)
-			if err != nil {
-				return nil, fmt.Errorf("tensor offset+numel overflow: %w", err)
-			}
-			if endIdx > totalStorageElems {
-				return nil, fmt.Errorf("tensor range [%d:%d] exceeds storage length %d", ref.offset, endIdx, totalStorageElems)
-			}
-			endBytes, err := safeMulInt64(endIdx, int64(elemSize))
-			if err != nil || endBytes > int64(len(raw)) {
-				return nil, fmt.Errorf("tensor byte range exceeds storage size %d", len(raw))
-			}
-		} else {
-			maxIdx, minIdx, err := stridedBounds(ref.offset, ref.shape, ref.strides)
-			if err != nil {
-				return nil, fmt.Errorf("strided tensor bounds overflow: %w", err)
-			}
-			if minIdx < 0 || maxIdx >= totalStorageElems {
-				return nil, fmt.Errorf("strided tensor bounds [%d..%d] out of storage length %d", minIdx, maxIdx, totalStorageElems)
-			}
-			endElem, err := safeAddInt64(maxIdx, 1)
-			if err != nil {
-				return nil, fmt.Errorf("strided tensor end index overflow: %w", err)
-			}
-			endBytes, err := safeMulInt64(endElem, int64(elemSize))
-			if err != nil || endBytes > int64(len(raw)) {
-				return nil, fmt.Errorf("strided tensor byte range exceeds storage size %d", len(raw))
-			}
+
+	// Fast path: uncompressed (zip.Store) contiguous native-endian numeric
+	// storage can be read straight into the destination slice via ReaderAt
+	// without allocating an intermediate byte buffer or hashing CRC32.
+	if contiguous && cache == nil && isNativeByteOrder(a.byteOrder) && supportsDirectByteCopy(ref.storage.storageType) {
+		entryName := a.prefix + "data/" + ref.storage.key
+		zf, ok := a.files[entryName]
+		if !ok {
+			return nil, fmt.Errorf("storage %q not found in archive", entryName)
 		}
+		if zf.Method == zip.Store && a.ra != nil {
+			return a.readStoredDirect(zf, ref, numel, elemSize)
+		}
+	}
+
+	raw, err := a.readStorageBytes(ref.storage.key, cache)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateTensorBounds(int64(len(raw)), elemSize, ref, numel, contiguous); err != nil {
+		return nil, err
 	}
 
 	backing, err := decodeElements(raw, a.byteOrder, ref.storage.storageType, ref.offset, ref.shape, ref.strides, numel, contiguous)
@@ -569,11 +570,178 @@ func (a *Archive) readTensor(ref tensorRef, cache map[string][]byte) (*tensor.De
 		return nil, err
 	}
 
-	if len(ref.shape) == 0 {
-		// 0-D scalar tensor
-		return tensor.New(tensor.WithShape(), tensor.WithBacking(backing)), nil
+	return wrapDense(ref.shape, backing), nil
+}
+
+func wrapDense(shape []int, backing any) *tensor.Dense {
+	if len(shape) == 0 {
+		return tensor.New(tensor.WithShape(), tensor.WithBacking(backing))
 	}
-	return tensor.New(tensor.WithShape(ref.shape...), tensor.WithBacking(backing)), nil
+	return tensor.New(tensor.WithShape(shape...), tensor.WithBacking(backing))
+}
+
+func supportsDirectByteCopy(st StorageType) bool {
+	switch st {
+	case FloatStorage, DoubleStorage,
+		LongStorage, IntStorage, ShortStorage, CharStorage, ByteStorage,
+		ComplexFloatStorage, ComplexDoubleStorage:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateTensorBounds(rawBytes int64, elemSize int, ref tensorRef, numel int64, contiguous bool) error {
+	totalStorageElems := rawBytes / int64(elemSize)
+	if numel == 0 {
+		return nil
+	}
+	if contiguous {
+		endIdx, err := safeAddInt64(ref.offset, numel)
+		if err != nil {
+			return fmt.Errorf("tensor offset+numel overflow: %w", err)
+		}
+		if endIdx > totalStorageElems {
+			return fmt.Errorf("tensor range [%d:%d] exceeds storage length %d", ref.offset, endIdx, totalStorageElems)
+		}
+		endBytes, err := safeMulInt64(endIdx, int64(elemSize))
+		if err != nil || endBytes > rawBytes {
+			return fmt.Errorf("tensor byte range exceeds storage size %d", rawBytes)
+		}
+		return nil
+	}
+	maxIdx, minIdx, err := stridedBounds(ref.offset, ref.shape, ref.strides)
+	if err != nil {
+		return fmt.Errorf("strided tensor bounds overflow: %w", err)
+	}
+	if minIdx < 0 || maxIdx >= totalStorageElems {
+		return fmt.Errorf("strided tensor bounds [%d..%d] out of storage length %d", minIdx, maxIdx, totalStorageElems)
+	}
+	endElem, err := safeAddInt64(maxIdx, 1)
+	if err != nil {
+		return fmt.Errorf("strided tensor end index overflow: %w", err)
+	}
+	endBytes, err := safeMulInt64(endElem, int64(elemSize))
+	if err != nil || endBytes > rawBytes {
+		return fmt.Errorf("strided tensor byte range exceeds storage size %d", rawBytes)
+	}
+	return nil
+}
+
+func (a *Archive) readStoredDirect(zf *zip.File, ref tensorRef, numel int64, elemSize int) (*tensor.Dense, error) {
+	if zf.UncompressedSize64 > uint64(a.maxStorageSize) {
+		return nil, fmt.Errorf("entry %q uncompressed size %d exceeds limit %d", zf.Name, zf.UncompressedSize64, a.maxStorageSize)
+	}
+	if zf.CompressedSize64 != zf.UncompressedSize64 {
+		return nil, fmt.Errorf("entry %q stored size mismatch (%d != %d)", zf.Name, zf.CompressedSize64, zf.UncompressedSize64)
+	}
+	rawBytes := int64(zf.UncompressedSize64)
+	if err := validateTensorBounds(rawBytes, elemSize, ref, numel, true); err != nil {
+		return nil, err
+	}
+	dataOff, err := zf.DataOffset()
+	if err != nil {
+		return nil, fmt.Errorf("locate entry %q: %w", zf.Name, err)
+	}
+	entryEnd, err := safeAddInt64(dataOff, rawBytes)
+	if err != nil || dataOff < 0 || entryEnd > a.size {
+		return nil, fmt.Errorf("entry %q extends past archive end", zf.Name)
+	}
+
+	backing, dstBytes, err := allocBacking(ref.storage.storageType, int(numel))
+	if err != nil {
+		return nil, err
+	}
+	if len(dstBytes) > 0 {
+		byteOff, err := safeMulInt64(ref.offset, int64(elemSize))
+		if err != nil {
+			return nil, fmt.Errorf("tensor byte offset overflow: %w", err)
+		}
+		readOff, err := safeAddInt64(dataOff, byteOff)
+		if err != nil {
+			return nil, fmt.Errorf("tensor file offset overflow: %w", err)
+		}
+		if err := readFullAt(a.ra, dstBytes, readOff); err != nil {
+			return nil, fmt.Errorf("read storage %q: %w", zf.Name, err)
+		}
+	}
+	return wrapDense(ref.shape, backing), nil
+}
+
+func readFullAt(r io.ReaderAt, dst []byte, off int64) error {
+	var total int
+	for total < len(dst) {
+		n, err := r.ReadAt(dst[total:], off+int64(total))
+		total += n
+		if err != nil {
+			if err == io.EOF && total == len(dst) {
+				return nil
+			}
+			return err
+		}
+		if n == 0 {
+			return io.ErrUnexpectedEOF
+		}
+	}
+	return nil
+}
+
+func allocBacking(st StorageType, n int) (backing any, rawView []byte, err error) {
+	switch st {
+	case FloatStorage:
+		s := make([]float32, n)
+		if n > 0 {
+			rawView = unsafe.Slice((*byte)(unsafe.Pointer(&s[0])), n*4)
+		}
+		return s, rawView, nil
+	case DoubleStorage:
+		s := make([]float64, n)
+		if n > 0 {
+			rawView = unsafe.Slice((*byte)(unsafe.Pointer(&s[0])), n*8)
+		}
+		return s, rawView, nil
+	case LongStorage:
+		s := make([]int64, n)
+		if n > 0 {
+			rawView = unsafe.Slice((*byte)(unsafe.Pointer(&s[0])), n*8)
+		}
+		return s, rawView, nil
+	case IntStorage:
+		s := make([]int32, n)
+		if n > 0 {
+			rawView = unsafe.Slice((*byte)(unsafe.Pointer(&s[0])), n*4)
+		}
+		return s, rawView, nil
+	case ShortStorage:
+		s := make([]int16, n)
+		if n > 0 {
+			rawView = unsafe.Slice((*byte)(unsafe.Pointer(&s[0])), n*2)
+		}
+		return s, rawView, nil
+	case CharStorage:
+		s := make([]int8, n)
+		if n > 0 {
+			rawView = unsafe.Slice((*byte)(unsafe.Pointer(&s[0])), n)
+		}
+		return s, rawView, nil
+	case ByteStorage:
+		s := make([]uint8, n)
+		return s, s, nil
+	case ComplexFloatStorage:
+		s := make([]complex64, n)
+		if n > 0 {
+			rawView = unsafe.Slice((*byte)(unsafe.Pointer(&s[0])), n*8)
+		}
+		return s, rawView, nil
+	case ComplexDoubleStorage:
+		s := make([]complex128, n)
+		if n > 0 {
+			rawView = unsafe.Slice((*byte)(unsafe.Pointer(&s[0])), n*16)
+		}
+		return s, rawView, nil
+	default:
+		return nil, nil, fmt.Errorf("unsupported direct-copy storage type %q", st)
+	}
 }
 
 func readZipFile(zf *zip.File, maxBytes int64) ([]byte, error) {
@@ -586,14 +754,43 @@ func readZipFile(zf *zip.File, maxBytes int64) ([]byte, error) {
 	}
 	defer rc.Close()
 
-	data, err := io.ReadAll(io.LimitReader(rc, maxBytes+1))
-	if err != nil {
-		return nil, err
+	// Pre-allocate to the declared uncompressed size (capped to avoid trusting
+	// an inflated header before reading) to avoid repeated io.ReadAll growth.
+	hint := int64(zf.UncompressedSize64)
+	if hint > maxBytes {
+		hint = maxBytes
 	}
-	if int64(len(data)) > maxBytes {
+	if hint > 64<<20 {
+		hint = 64 << 20
+	}
+	buf := make([]byte, 0, hint+1)
+	lr := io.LimitReader(rc, maxBytes+1)
+	for {
+		if len(buf) == cap(buf) {
+			newCap := cap(buf) * 2
+			if newCap < 512 {
+				newCap = 512
+			}
+			if int64(newCap) > maxBytes+1 {
+				newCap = int(maxBytes + 1)
+			}
+			next := make([]byte, len(buf), newCap)
+			copy(next, buf)
+			buf = next
+		}
+		n, err := lr.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if int64(len(buf)) > maxBytes {
 		return nil, fmt.Errorf("entry %q decompressed data exceeds limit %d", zf.Name, maxBytes)
 	}
-	return data, nil
+	return buf, nil
 }
 
 func shapeNumel(shape []int) (int64, error) {
@@ -692,18 +889,104 @@ func decodeElements(
 	n := int(numel)
 	elemSize := st.ElementSize()
 
-	// Helper to iterate logical indices in row-major order, yielding byte offset
-	// into raw for each element.
+	// Fast path for contiguous native-endian slices already in raw: single copy
+	// instead of per-element closure calls.
+	if contiguous && isNativeByteOrder(bo) && supportsDirectByteCopy(st) {
+		backing, dstBytes, err := allocBacking(st, n)
+		if err != nil {
+			return nil, err
+		}
+		if len(dstBytes) > 0 {
+			base := offset * int64(elemSize)
+			copy(dstBytes, raw[base:base+int64(len(dstBytes))])
+		}
+		return backing, nil
+	}
+
+	// Fast contiguous loops for Half/BFloat16/Bool and non-native byte order.
+	if contiguous {
+		base := offset * int64(elemSize)
+		switch st {
+		case FloatStorage:
+			out := make([]float32, n)
+			for i := 0; i < n; i++ {
+				out[i] = math.Float32frombits(bo.Uint32(raw[base+int64(i)*4:]))
+			}
+			return out, nil
+		case DoubleStorage:
+			out := make([]float64, n)
+			for i := 0; i < n; i++ {
+				out[i] = math.Float64frombits(bo.Uint64(raw[base+int64(i)*8:]))
+			}
+			return out, nil
+		case HalfStorage:
+			out := make([]float32, n)
+			for i := 0; i < n; i++ {
+				out[i] = float16ToFloat32(bo.Uint16(raw[base+int64(i)*2:]))
+			}
+			return out, nil
+		case BFloat16Storage:
+			out := make([]float32, n)
+			for i := 0; i < n; i++ {
+				out[i] = math.Float32frombits(uint32(bo.Uint16(raw[base+int64(i)*2:])) << 16)
+			}
+			return out, nil
+		case LongStorage:
+			out := make([]int64, n)
+			for i := 0; i < n; i++ {
+				out[i] = int64(bo.Uint64(raw[base+int64(i)*8:]))
+			}
+			return out, nil
+		case IntStorage:
+			out := make([]int32, n)
+			for i := 0; i < n; i++ {
+				out[i] = int32(bo.Uint32(raw[base+int64(i)*4:]))
+			}
+			return out, nil
+		case ShortStorage:
+			out := make([]int16, n)
+			for i := 0; i < n; i++ {
+				out[i] = int16(bo.Uint16(raw[base+int64(i)*2:]))
+			}
+			return out, nil
+		case CharStorage:
+			out := make([]int8, n)
+			for i := 0; i < n; i++ {
+				out[i] = int8(raw[base+int64(i)])
+			}
+			return out, nil
+		case ByteStorage:
+			out := make([]uint8, n)
+			copy(out, raw[base:base+int64(n)])
+			return out, nil
+		case BoolStorage:
+			out := make([]bool, n)
+			for i := 0; i < n; i++ {
+				out[i] = raw[base+int64(i)] != 0
+			}
+			return out, nil
+		case ComplexFloatStorage:
+			out := make([]complex64, n)
+			for i := 0; i < n; i++ {
+				off := base + int64(i)*8
+				out[i] = complex(math.Float32frombits(bo.Uint32(raw[off:])), math.Float32frombits(bo.Uint32(raw[off+4:])))
+			}
+			return out, nil
+		case ComplexDoubleStorage:
+			out := make([]complex128, n)
+			for i := 0; i < n; i++ {
+				off := base + int64(i)*16
+				out[i] = complex(math.Float64frombits(bo.Uint64(raw[off:])), math.Float64frombits(bo.Uint64(raw[off+8:])))
+			}
+			return out, nil
+		default:
+			return nil, fmt.Errorf("unsupported storage type %q", st)
+		}
+	}
+
+	// Non-contiguous strided fallback.
 	visit := func(fn func(outIdx int, byteOff int64)) {
 		if n == 0 {
-			return
-		}
-		if contiguous {
-			base := offset * int64(elemSize)
-			step := int64(elemSize)
-			for i := 0; i < n; i++ {
-				fn(i, base+int64(i)*step)
-			}
 			return
 		}
 		coords := make([]int, len(shape))

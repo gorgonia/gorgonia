@@ -608,3 +608,72 @@ func TestOpenReader_ErrorsAndBounds(t *testing.T) {
 		assert.Contains(t, err.Error(), "overflow")
 	})
 }
+
+func TestOpenReader_StoredFastPath(t *testing.T) {
+	// PyTorch saves data/<id> entries with zip.Store (uncompressed). Exercise
+	// the direct ReaderAt fast path across dtypes, non-zero offsets, empty
+	// tensors, and WithMaxStorageSize enforcement.
+	var pkl bytes.Buffer
+	pkl.Write([]byte{0x80, 0x02})
+	pkl.WriteByte('}')
+	pkl.WriteByte('(')
+	encodePklString(&pkl, "f32")
+	encodeRebuildTensorV2(&pkl, "FloatStorage", "0", 4, 1, []int{3}, []int{1})
+	encodePklString(&pkl, "f64")
+	encodeRebuildTensorV2(&pkl, "DoubleStorage", "1", 2, 0, []int{2}, []int{1})
+	encodePklString(&pkl, "i64")
+	encodeRebuildTensorV2(&pkl, "LongStorage", "2", 2, 0, []int{2}, []int{1})
+	encodePklString(&pkl, "c64")
+	encodeRebuildTensorV2(&pkl, "ComplexFloatStorage", "3", 1, 0, []int{1}, []int{1})
+	encodePklString(&pkl, "empty")
+	encodeRebuildTensorV2(&pkl, "FloatStorage", "4", 0, 0, []int{0, 2}, []int{2, 1})
+	pkl.WriteByte('u')
+	pkl.WriteByte('.')
+
+	pack := func(vals ...any) []byte {
+		var b bytes.Buffer
+		for _, v := range vals {
+			_ = binary.Write(&b, binary.LittleEndian, v)
+		}
+		return b.Bytes()
+	}
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	writeStored := func(name string, data []byte) {
+		hdr := &zip.FileHeader{Name: name, Method: zip.Store}
+		w, err := zw.CreateHeader(hdr)
+		require.NoError(t, err)
+		_, err = w.Write(data)
+		require.NoError(t, err)
+	}
+	writeStored("archive/data.pkl", pkl.Bytes())
+	writeStored("archive/byteorder", []byte("little"))
+	writeStored("archive/data/0", pack(float32(99), float32(1.5), float32(2.5), float32(-3.5)))
+	writeStored("archive/data/1", pack(float64(4.25), float64(-8.5)))
+	writeStored("archive/data/2", pack(int64(123), int64(-456)))
+	writeStored("archive/data/3", pack(float32(1.0), float32(-2.0)))
+	writeStored("archive/data/4", nil)
+	require.NoError(t, zw.Close())
+
+	zipBytes := buf.Bytes()
+	arch, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	require.NoError(t, err)
+	defer arch.Close()
+
+	got, err := arch.Tensors()
+	require.NoError(t, err)
+	assert.Equal(t, []float32{1.5, 2.5, -3.5}, got["f32"].Float32s())
+	assert.Equal(t, []float64{4.25, -8.5}, got["f64"].Float64s())
+	assert.Equal(t, []int64{123, -456}, got["i64"].Int64s())
+	assert.Equal(t, []complex64{complex(1.0, -2.0)}, got["c64"].Complex64s())
+	assert.Equal(t, tensor.Shape{0, 2}, got["empty"].Shape())
+
+	// Enforce WithMaxStorageSize on stored entries as well.
+	limited, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)), WithMaxStorageSize(8))
+	require.NoError(t, err)
+	defer limited.Close()
+	_, err = limited.Tensor("f32") // 16 bytes > 8 byte limit
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds limit")
+}
