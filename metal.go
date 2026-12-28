@@ -32,6 +32,16 @@ type metalDevice struct {
 
 func (d *metalDevice) sync() error { return d.Sync() }
 
+func (d *metalDevice) reset() {
+	d.recycle()
+	_ = d.Device.Reset()
+}
+
+func (d *metalDevice) close() error {
+	d.recycle()
+	return d.Device.Close()
+}
+
 func (d *metalDevice) recycle() {
 	for i, a := range d.used {
 		d.Free(a)

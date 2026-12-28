@@ -13,6 +13,19 @@ type eagerDevice interface {
 	move(v Value) (Value, error)
 	// recycle is called at the end of Backward, when nothing uses its intermediate results anymore.
 	recycle()
+	// reset releases pooled device memory so it can be reclaimed.
+	reset()
+	// close waits for queued work and releases device resources.
+	close() error
+}
+
+// Sync waits until all queued operations on the machine's device have finished, and returns any error from the device.
+// It is a no-op on the CPU.
+func (m *EagerMachine) Sync() error {
+	if m.device == nil {
+		return nil
+	}
+	return m.device.sync()
 }
 
 // ToDevice moves the values of nodes, for instance the weights of a model, to memory that the device of this machine can access.
@@ -65,11 +78,17 @@ func readsElements(op Op, inputs []Value) bool {
 	return false
 }
 
+// sync waits for the device that computed n, returning any device error.
+func (n *Node) sync() error {
+	if n.isEager() && n.g.eager.device != nil {
+		return n.g.eager.device.sync()
+	}
+	return nil
+}
+
 // wait makes sure that the CPU can access the values of n.
 func (n *Node) wait() {
-	if n.isEager() && n.g.eager.device != nil {
-		if err := n.g.eager.device.sync(); err != nil {
-			panic(err) // there are no values to return
-		}
+	if err := n.sync(); err != nil {
+		panic(err) // Value has no error return
 	}
 }

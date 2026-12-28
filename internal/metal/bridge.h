@@ -25,3 +25,5 @@ void metal_dispatch(void *queue, int pipeline, const metal_ref *refs, int n, con
 void metal_gemm(void *queue, int transA, int transB, size_t m, size_t n, size_t k, metal_ref a, metal_ref b, float beta, metal_ref c);
 void metal_commit(void *queue);
 char *metal_wait(void *queue);
+// Releases cached MPS objects (e.g. matrix multiplication kernels) on the queue.
+void metal_clear_cache(void *queue);

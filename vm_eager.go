@@ -107,11 +107,22 @@ func (m *EagerMachine) Reset() {
 	m.owned = nil
 	m.aliasCount = nil
 	m.hasReleased = false
+	if m.device != nil {
+		m.device.reset()
+	}
 }
 
-// Close does the same as Reset: the machine holds no external resources. It exists to satisfy the VM interface.
+// Close releases pooled memory and any device resources held by the machine.
 func (m *EagerMachine) Close() error {
-	m.Reset()
+	m.free = nil
+	m.freeF32 = nil
+	m.freeF64 = nil
+	m.owned = nil
+	m.aliasCount = nil
+	m.hasReleased = false
+	if m.device != nil {
+		return m.device.close()
+	}
 	return nil
 }
 
@@ -153,11 +164,14 @@ func (m *EagerMachine) Backward(loss *Node) error {
 		if err != nil {
 			return err
 		}
+		if err = m.Sync(); err != nil {
+			return err
+		}
 		for n, grad := range grads {
 			if !n.isArg() {
 				continue
 			}
-			if err = accumulateGrad(n, grad.Value()); err != nil {
+			if err = accumulateGrad(n, grad.value()); err != nil {
 				return errors.Wrapf(err, "Failed to accumulate the gradient of %v", n)
 			}
 		}
@@ -360,6 +374,9 @@ func (m *EagerMachine) exec(n *Node) error {
 	}
 
 	if op, ok := n.op.(readOp); ok {
+		if err := m.Sync(); err != nil {
+			return err
+		}
 		*op.into = inputs[0]
 		return nil
 	}

@@ -30,6 +30,11 @@ func main() {
 		panic(err)
 	}
 	defer workflowArm.Close()
+	workflowMacArm, err := os.OpenFile("runner-github-macos-arm64.yml", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0660)
+	if err != nil {
+		panic(err)
+	}
+	defer workflowMacArm.Close()
 
 	err = generateWorkflow(workflowLinux, "Build and Tests on Linux/amd64", "Linux/amd64", "ubuntu-latest", map[string]bool{
 		"none": false,
@@ -49,6 +54,12 @@ func main() {
 	}
 	err = generateWorkflow(workflowArm, "Build and Tests on Linux/arm64", "Linux/arm64", "ubuntu-24.04-arm", map[string]bool{
 		"none": false,
+	}, false)
+	if err != nil {
+		panic(err)
+	}
+	err = generateWorkflow(workflowMacArm, "Build and Tests on MacOS/arm64", "MacOS/arm64", "macos-latest", map[string]bool{
+		"metal": false,
 	}, false)
 	if err != nil {
 		panic(err)

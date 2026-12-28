@@ -3,6 +3,7 @@
 package gorgonia
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -12,14 +13,17 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"gorgonia.org/gorgonia/internal/metal"
 	"gorgonia.org/tensor"
 )
 
 func newMetalMachine(t testing.TB, opts ...VMOpt) *EagerMachine {
+	t.Helper()
 	m, err := NewMetalMachine(opts...)
-	if err != nil {
+	if errors.Is(err, metal.ErrUnavailable) {
 		t.Skip(err)
 	}
+	require.NoError(t, err)
 	return m
 }
 
@@ -101,6 +105,9 @@ func TestMetal_ops(t *testing.T) {
 				}
 				if move {
 					require.NoError(t, m.ToDevice(in...))
+					for _, n := range in {
+						require.True(t, m.device.(*metalDevice).Has(n.Value().Data().([]float32)))
+					}
 				}
 				y, err := c.fn(in)
 				require.NoError(t, err)
@@ -127,7 +134,7 @@ func TestMetal_ops(t *testing.T) {
 	}
 }
 
-// Both machines skip the same samples, since the random numbers are drawn in the same order.
+// StochasticDepth skips a subset of samples (zeroing both output and gradient) and scales the rest by 1/(1-p).
 func TestMetal_stochasticDepth(t *testing.T) {
 	m := newMetalMachine(t)
 	x := NodeFromAny(m.Graph(), randomF32(1, 64, 3, 5), RequiresGrad())
@@ -275,4 +282,45 @@ func TestMetal_droppedMachines(t *testing.T) {
 			require.InDelta(t, want[i], k[i], 1e-5)
 		}
 	}
+}
+
+func TestMetal_resetAndClose(t *testing.T) {
+	m := newMetalMachine(t)
+	x := NodeFromAny(m.Graph(), randomF32(1, 128, 256), RequiresGrad())
+	w := NodeFromAny(m.Graph(), randomF32(2, 64, 256), RequiresGrad())
+	require.NoError(t, m.ToDevice(x, w))
+
+	y := Must(GELU(Must(Linear(x, w, nil))))
+	require.NoError(t, m.Backward(Must(Sum(y))))
+	require.NoError(t, m.Sync())
+
+	// Keep a copy of a slice from a Metal-backed result to verify it survives Reset and Close.
+	keptSlice := y.Value().Data().([]float32)[:16]
+	want := append([]float32(nil), keptSlice...)
+
+	beforeReset := m.device.(*metalDevice).Allocated
+	require.Greater(t, beforeReset, 0)
+
+	// Reset releases pooled backward buffers while keeping live tensors valid and the machine usable.
+	m.Reset()
+	require.Less(t, m.device.(*metalDevice).Allocated, beforeReset)
+	require.Equal(t, want, keptSlice)
+
+	y2, err := GELU(Must(Linear(x, w, nil)))
+	require.NoError(t, err)
+	var readVal Value
+	Read(y2, &readVal)
+	require.NotNil(t, readVal)
+	require.Equal(t, want, readVal.Data().([]float32)[:16])
+
+	// Close is idempotent, keeps live slices intact, and rejects subsequent GPU allocations cleanly.
+	require.NoError(t, m.Close())
+	require.NoError(t, m.Close())
+	runtime.GC()
+	require.Equal(t, want, keptSlice)
+
+	_, err = GELU(x)
+	require.Error(t, err)
+	err = m.ToDevice(NodeFromAny(m.Graph(), randomF32(3, 8, 8)))
+	require.Error(t, err)
 }

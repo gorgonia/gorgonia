@@ -436,6 +436,9 @@ func (n *Node) Clone() (retVal interface{}) {
 
 // Value returns the values bound to the node. May return nil
 func (n *Node) Value() Value {
+	if n.isConstant() {
+		return n.op.(constant).Value()
+	}
 	n.wait()
 	return n.value()
 }
@@ -453,7 +456,9 @@ func (n *Node) value() Value {
 
 // Grad returns the gradient if there is one.
 func (n *Node) Grad() (Value, error) {
-	n.wait()
+	if err := n.sync(); err != nil {
+		return nil, err
+	}
 	if dv, ok := n.boundTo.(*dualValue); ok {
 		return dv.d, nil
 	}

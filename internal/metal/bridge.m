@@ -34,7 +34,18 @@ char *metal_open(const char *source) {
 		if (!device) return strdup("there is no Metal device");
 		if (![device supportsFamily:MTLGPUFamilyApple7]) return strdup("an Apple GPU (M1 or later) is required");
 		MTLCompileOptions *options = [MTLCompileOptions new];
-		options.mathMode = MTLMathModeSafe; // keeps infinities and NaN
+#if defined(__MAC_15_0)
+		if (@available(macOS 15, *)) {
+			options.mathMode = MTLMathModeSafe; // keeps infinities and NaN
+		} else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+			options.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+		}
+#else
+		options.fastMathEnabled = NO;
+#endif
 		NSError *err = nil;
 		library = [device newLibraryWithSource:@(source) options:options error:&err];
 		if (!library) return describe(err, "cannot compile the shaders");
@@ -121,6 +132,9 @@ void metal_gemm(void *queue, int transA, int transB, size_t m, size_t n, size_t 
 		GorgoniaQueue *q = of(queue);
 		MPSMatrixMultiplication *p = q->products[key];
 		if (!p) {
+			if (q->products.count >= 256) {
+				[q->products removeAllObjects];
+			}
 			p = [[MPSMatrixMultiplication alloc] initWithDevice:device transposeLeft:transA transposeRight:transB
 				resultRows:m resultColumns:n interiorColumns:k alpha:1 beta:beta];
 			q->products[key] = p;
@@ -156,5 +170,11 @@ char *metal_wait(void *queue) {
 		}
 		[committed removeAllObjects];
 		return msg;
+	}
+}
+
+void metal_clear_cache(void *queue) {
+	@autoreleasepool {
+		[of(queue)->products removeAllObjects];
 	}
 }

@@ -47,6 +47,7 @@ type Device struct {
 	err       error  // the first one
 
 	mu      sync.Mutex
+	closed  bool
 	free    map[int][]*buffer
 	buffers map[uintptr]*buffer // by address of the first element. That is not a reference
 
@@ -54,6 +55,12 @@ type Device struct {
 
 	Syncs, Allocated int // statistics
 }
+
+var (
+	// ErrUnavailable is returned by Open when there is no compatible Apple GPU (M1 or later).
+	ErrUnavailable = errors.New("metal: GPU unavailable")
+	errClosed      = errors.New("metal: device is closed")
+)
 
 // Constants are values that a kernel is compiled for.
 type Constants [6]uint32
@@ -81,13 +88,47 @@ type queue struct {
 func (q *queue) wait() error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.ptr == nil {
+		return nil
+	}
 	return goError(C.metal_wait(q.ptr))
+}
+
+func (q *queue) clearCache() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.ptr == nil {
+		return
+	}
+	C.metal_clear_cache(q.ptr)
+}
+
+func (q *queue) close() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.ptr == nil {
+		return nil
+	}
+	err := goError(C.metal_wait(q.ptr))
+	C.metal_queue_free(q.ptr)
+	q.ptr = nil
+	runtime.SetFinalizer(q, nil)
+	return err
 }
 
 var open = sync.OnceValue(func() error {
 	src := C.CString(source)
 	defer C.free(unsafe.Pointer(src))
-	return goError(C.metal_open(src))
+	msg := C.metal_open(src)
+	if msg == nil {
+		return nil
+	}
+	defer C.free(unsafe.Pointer(msg))
+	s := C.GoString(msg)
+	if s == "there is no Metal device" || s == "an Apple GPU (M1 or later) is required" {
+		return fmt.Errorf("%w: %s", ErrUnavailable, s)
+	}
+	return errors.New("metal: " + s)
 })
 
 // Open returns a new Device.
@@ -99,7 +140,11 @@ func Open() (*Device, error) {
 	if q.ptr == nil {
 		return nil, errors.New("metal: cannot make a queue")
 	}
-	runtime.SetFinalizer(q, func(q *queue) { C.metal_queue_free(q.ptr) })
+	runtime.SetFinalizer(q, func(q *queue) {
+		if q.ptr != nil {
+			C.metal_queue_free(q.ptr)
+		}
+	})
 	return &Device{
 		q:         q,
 		pipelines: make(map[pipelineKey]C.int), seq: 1,
@@ -126,6 +171,13 @@ func sizeClass(size int) int {
 
 // Alloc returns n elements with arbitrary values, for the GPU to write to. If cpu is true, the CPU can write to them right away.
 func (d *Device) Alloc(n int, cpu bool) ([]float32, error) {
+	d.mu.Lock()
+	closed := d.closed
+	d.mu.Unlock()
+	if closed {
+		return nil, errClosed
+	}
+
 	size := sizeClass(maxInt(4*n, 1))
 	a := d.reuse(size, n, cpu)
 	if a == nil && d.handedOut > maxInt(minGarbage, d.Allocated/2) {
@@ -144,6 +196,9 @@ func (d *Device) Alloc(n int, cpu bool) ([]float32, error) {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return nil, errClosed
+	}
 	mem := reflect.New(reflect.ArrayOf(size+pageSize, reflect.TypeOf(byte(0)))).UnsafePointer()
 	start := (uintptr(mem) + pageSize - 1) &^ (pageSize - 1)
 	b := &buffer{start: start, size: size, mtl: C.metal_wrap(C.uintptr_t(start), C.size_t(size))}
@@ -163,10 +218,13 @@ func finalizer(device weak.Pointer[Device], q *queue, start uintptr, mtl unsafe.
 	fn = func(mem *byte) {
 		if d := device.Value(); d != nil {
 			d.mu.Lock()
-			defer d.mu.Unlock()
-			d.release(d.buffers[start], unsafe.Pointer(mem))
-			runtime.SetFinalizer(mem, fn) // for the next time
-			return
+			if b := d.buffers[start]; b != nil && !d.closed {
+				d.release(b, unsafe.Pointer(mem))
+				runtime.SetFinalizer(mem, fn) // for the next time
+				d.mu.Unlock()
+				return
+			}
+			d.mu.Unlock()
 		}
 		q.wait() // the GPU may still be using the memory. Nobody is interested in errors anymore
 		C.metal_release(mtl)
@@ -207,6 +265,9 @@ func (d *Device) release(b *buffer, mem unsafe.Pointer) {
 func (d *Device) Free(a []float32) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return
+	}
 	p := unsafe.Pointer(unsafe.SliceData(a))
 	if b := d.buffers[uintptr(p)]; b != nil && b.mem == nil {
 		d.release(b, p) // a pointer to the inside is enough to keep it alive
@@ -264,6 +325,28 @@ func (d *Device) RunRows(kernel string, p Params, n int, bufs ...[]float32) {
 }
 
 func (d *Device) run(kernel pipelineKey, p Params, x, y, z, group int, bufs [][]float32) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		if d.err == nil {
+			d.err = errClosed
+		}
+		return
+	}
+	var refs [8]C.metal_ref
+	for i, b := range bufs {
+		refs[i] = d.ref(b)
+	}
+	d.mu.Unlock()
+
+	d.q.mu.Lock()
+	defer d.q.mu.Unlock()
+	if d.q.ptr == nil {
+		if d.err == nil {
+			d.err = errClosed
+		}
+		return
+	}
 	id, ok := d.pipelines[kernel]
 	if !ok {
 		name := C.CString(kernel.kernel)
@@ -274,14 +357,8 @@ func (d *Device) run(kernel pipelineKey, p Params, x, y, z, group int, bufs [][]
 		}
 		d.pipelines[kernel] = id
 	}
-	d.mu.Lock()
-	var refs [8]C.metal_ref
-	for i, b := range bufs {
-		refs[i] = d.ref(b)
-	}
-	d.mu.Unlock()
 	C.metal_dispatch(d.q.ptr, id, &refs[0], C.int(len(bufs)), unsafe.Pointer(&p), C.size_t(unsafe.Sizeof(p)), C.size_t(x), C.size_t(y), C.size_t(z), C.size_t(group))
-	d.count()
+	d.countLocked()
 }
 
 // Gemm queues c = a·b + beta·c, where a is m×k and b is k×n after they have been transposed.
@@ -293,13 +370,29 @@ func (d *Device) Gemm(transA, transB bool, m, n, k int, a, b []float32, beta flo
 		return 0
 	}
 	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		if d.err == nil {
+			d.err = errClosed
+		}
+		return
+	}
 	ra, rb, rc := d.ref(a), d.ref(b), d.ref(c)
 	d.mu.Unlock()
+
+	d.q.mu.Lock()
+	defer d.q.mu.Unlock()
+	if d.q.ptr == nil {
+		if d.err == nil {
+			d.err = errClosed
+		}
+		return
+	}
 	C.metal_gemm(d.q.ptr, toInt(transA), toInt(transB), C.size_t(m), C.size_t(n), C.size_t(k), ra, rb, C.float(beta), rc)
-	d.count()
+	d.countLocked()
 }
 
-func (d *Device) count() {
+func (d *Device) countLocked() {
 	if d.queued++; d.queued%batchSize == 0 {
 		C.metal_commit(d.q.ptr)
 	}
@@ -319,6 +412,56 @@ func (d *Device) Sync() error {
 		d.queued = 0
 		d.Syncs++
 	}
+	return d.err
+}
+
+// Reset waits for queued work to finish, clears any latched device error, and releases pooled buffers and cached MPS kernels.
+// Buffers still referenced by callers remain valid.
+func (d *Device) Reset() error {
+	err := d.Sync()
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return err
+	}
+	for size, list := range d.free {
+		for _, b := range list {
+			b.mem = nil
+			delete(d.buffers, b.start)
+			d.Allocated -= b.size
+		}
+		delete(d.free, size)
+	}
+	d.mu.Unlock()
+	d.err = nil
+	d.q.clearCache()
+	return err
+}
+
+// Close waits for queued work to finish, frees the command queue, pipelines, and cached MPS kernels,
+// and releases pooled buffers. Buffers still referenced by callers remain valid until garbage collected.
+func (d *Device) Close() error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return d.err
+	}
+	d.closed = true
+	for size, list := range d.free {
+		for _, b := range list {
+			b.mem = nil
+		}
+		delete(d.free, size)
+	}
+	clear(d.buffers)
+	d.Allocated = 0
+	d.mu.Unlock()
+
+	if err := d.q.close(); d.err == nil {
+		d.err = err
+	}
+	d.queued = 0
+	clear(d.pipelines)
 	return d.err
 }
 
