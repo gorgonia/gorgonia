@@ -1,6 +1,7 @@
 package gorgonia
 
 import (
+	"math/bits"
 	"sort"
 
 	"github.com/chewxy/hm"
@@ -51,8 +52,14 @@ type EagerMachine struct {
 
 	// Backward's intermediate results are never seen by the user, so their memory is reused by the next call to Backward.
 	inBackward bool
-	free       map[eagerBufKey][]Value // available for reuse
+	free       map[eagerBufKey][]Value // available for reuse in Backward
 	used       []Value                 // handed out during the current call to Backward
+
+	// Released NoGrad buffers are pooled by power-of-2 capacity bucket so
+	// varying input shapes (e.g. different image aspect ratios) share the
+	// same bounded scratch memory instead of accumulating per-shape pools.
+	freeF32 map[int][][]float32
+	freeF64 map[int][][]float64
 }
 
 // NewEagerMachine creates a VM that executes operations as they are applied. Nodes have to be created in the graph returned by Graph().
@@ -79,8 +86,12 @@ func (m *EagerMachine) Graph() *ExprGraph { return m.g }
 // RunAll is a no-op: by the time it can be called, everything has already been executed. It exists to satisfy the VM interface.
 func (m *EagerMachine) RunAll() error { return nil }
 
-// Reset releases the memory that the machine holds on to in order to speed up the next call to Backward. Calling it is never required.
-func (m *EagerMachine) Reset() { m.free = nil }
+// Reset releases the memory that the machine holds on to in order to speed up the next call to Backward or NoGrad. Calling it is never required.
+func (m *EagerMachine) Reset() {
+	m.free = nil
+	m.freeF32 = nil
+	m.freeF64 = nil
+}
 
 // Close does the same as Reset: the machine holds no external resources. It exists to satisfy the VM interface.
 func (m *EagerMachine) Close() error {
@@ -326,6 +337,15 @@ type eagerBufKey struct {
 	size [4]int
 }
 
+const maxReleasedPerBucket = 4
+
+func sizeBucket(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	return bits.Len(uint(n - 1))
+}
+
 // Release returns the backing tensors of dead intermediate nodes to their
 // EagerMachine's reuse pool during NoGrad inference. It is a no-op for nodes
 // not belonging to an EagerMachine, outside NoGrad, or requiring gradients.
@@ -337,10 +357,11 @@ func Release(nodes ...*Node) {
 	}
 }
 
-// Release returns the backing tensors of dead intermediate nodes to the
-// machine's reuse pool during NoGrad inference so subsequent ops of the same
-// shape and dtype reuse their memory without allocating. Nodes that require
-// gradients, scalars, non-contiguous views, or nil nodes are ignored.
+// Release returns the backing slices of dead intermediate nodes to the
+// machine's capacity-bucketed reuse pool during NoGrad inference so subsequent
+// ops (even with slightly different shapes) reuse their memory without
+// allocating or unboundedly growing RSS. Nodes that require gradients, scalars,
+// non-contiguous views, or nil nodes are ignored.
 // Callers must not read a released node's value afterward.
 func (m *EagerMachine) Release(nodes ...*Node) {
 	if !m.noGrad || m.inBackward {
@@ -354,21 +375,85 @@ func (m *EagerMachine) Release(nodes ...*Node) {
 		if !ok || t.Shape().Dims() > 4 || t.RequiresIterator() || !t.DataOrder().IsRowMajor() || !t.DataOrder().IsContiguous() {
 			continue
 		}
-		shape := t.Shape()
-		key := eagerBufKey{dt: t.Dtype(), dims: shape.Dims()}
-		copy(key.size[:], shape)
-		if m.free == nil {
-			m.free = make(map[eagerBufKey][]Value)
+		switch t.Dtype() {
+		case tensor.Float32:
+			s := t.Float32s()
+			if cap(s) == 0 {
+				continue
+			}
+			b := sizeBucket(cap(s))
+			if m.freeF32 == nil {
+				m.freeF32 = make(map[int][][]float32)
+			}
+			if len(m.freeF32[b]) < maxReleasedPerBucket {
+				m.freeF32[b] = append(m.freeF32[b], s[:cap(s)])
+			}
+			n.boundTo = nil
+		case tensor.Float64:
+			s := t.Float64s()
+			if cap(s) == 0 {
+				continue
+			}
+			b := sizeBucket(cap(s))
+			if m.freeF64 == nil {
+				m.freeF64 = make(map[int][][]float64)
+			}
+			if len(m.freeF64[b]) < maxReleasedPerBucket {
+				m.freeF64[b] = append(m.freeF64[b], s[:cap(s)])
+			}
+			n.boundTo = nil
 		}
-		m.free[key] = append(m.free[key], t)
-		n.boundTo = nil
 	}
 }
 
-// do executes the op of n, reusing memory from m.free when available.
+func (m *EagerMachine) borrowNoGrad(dt tensor.Dtype, shape tensor.Shape) Value {
+	need := shape.TotalSize()
+	if need <= 0 {
+		return nil
+	}
+	b := sizeBucket(need)
+	switch dt {
+	case tensor.Float32:
+		if len(m.freeF32) == 0 {
+			return nil
+		}
+		for k := b; k <= b+1; k++ {
+			list := m.freeF32[k]
+			for i := len(list) - 1; i >= 0; i-- {
+				if cap(list[i]) >= need {
+					s := list[i][:need]
+					list[i] = list[len(list)-1]
+					list[len(list)-1] = nil
+					m.freeF32[k] = list[:len(list)-1]
+					return tensor.New(tensor.WithShape(shape.Clone()...), tensor.WithBacking(s))
+				}
+			}
+		}
+	case tensor.Float64:
+		if len(m.freeF64) == 0 {
+			return nil
+		}
+		for k := b; k <= b+1; k++ {
+			list := m.freeF64[k]
+			for i := len(list) - 1; i >= 0; i-- {
+				if cap(list[i]) >= need {
+					s := list[i][:need]
+					list[i] = list[len(list)-1]
+					list[len(list)-1] = nil
+					m.freeF64[k] = list[:len(list)-1]
+					return tensor.New(tensor.WithShape(shape.Clone()...), tensor.WithBacking(s))
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// do executes the op of n, reusing memory from m.free (in Backward) or from
+// released NoGrad capacity buckets when available.
 func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
-	reusePool := m.inBackward || (m.noGrad && len(m.free) > 0)
-	if !reusePool || n.IsScalar() || n.shape.Dims() > 4 {
+	hasNoGradPool := m.noGrad && (len(m.freeF32) > 0 || len(m.freeF64) > 0)
+	if (!m.inBackward && !hasNoGradPool) || n.IsScalar() || n.shape.Dims() > 4 {
 		return n.op.Do(inputs...)
 	}
 
@@ -391,14 +476,21 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 		return n.op.Do(inputs...)
 	}
 
-	key := eagerBufKey{dt: n.Dtype(), dims: n.shape.Dims()}
-	copy(key.size[:], n.shape)
+	var buf Value
+	if m.inBackward {
+		key := eagerBufKey{dt: n.Dtype(), dims: n.shape.Dims()}
+		copy(key.size[:], n.shape)
+		if bufs := m.free[key]; len(bufs) > 0 {
+			buf = bufs[len(bufs)-1]
+			m.free[key] = bufs[:len(bufs)-1]
+		}
+	} else {
+		buf = m.borrowNoGrad(n.Dtype(), n.shape)
+	}
 
 	var v Value
 	var err error
-	if bufs := m.free[key]; len(bufs) > 0 {
-		buf := bufs[len(bufs)-1]
-		m.free[key] = bufs[:len(bufs)-1]
+	if buf != nil {
 		if v, err = op.UsePreallocDo(buf, inputs...); err != nil {
 			v, err = n.op.Do(inputs...)
 		}
@@ -409,7 +501,7 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 		return nil, err
 	}
 	if m.inBackward {
-		if t, ok := v.(*tensor.Dense); ok && t.Dtype() == key.dt && t.Shape().Eq(n.shape) {
+		if t, ok := v.(*tensor.Dense); ok && t.Dtype() == n.Dtype() && t.Shape().Eq(n.shape) {
 			m.used = append(m.used, v)
 		}
 	}

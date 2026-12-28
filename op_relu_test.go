@@ -151,6 +151,15 @@ func TestEagerRelease(t *testing.T) {
 		secondBuf := b.Value().(*tensor.Dense).Float32s()
 		assert.Equal(t, &firstBuf[0], &secondBuf[0], "expected NoGrad op to reuse released buffer")
 		assert.Equal(t, []float32{0, 2, 0, 4, 5, 0, 7, 0}, secondBuf)
+
+		// Releasing b and running a slightly smaller shape must reuse the same bucketed slice.
+		Release(b)
+		smallX := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(2, 3), tensor.WithBacking([]float32{-1, 2, -3, 4, 5, -6})))
+		c, err := Rectify(smallX)
+		require.NoError(t, err)
+		thirdBuf := c.Value().(*tensor.Dense).Float32s()
+		assert.Equal(t, &firstBuf[0], &thirdBuf[0], "expected slightly smaller shape to reuse bucketed buffer")
+		assert.Equal(t, []float32{0, 2, 0, 4, 5, 0}, thirdBuf)
 		return nil
 	}))
 }
