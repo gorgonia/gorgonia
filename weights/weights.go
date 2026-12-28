@@ -146,6 +146,9 @@ func Apply(params map[string]*G.Node, values map[string]*tensor.Dense, opts ...A
 		if !ok {
 			return fmt.Errorf("weights: parameter %q has non-dense value %T", name, node.Value())
 		}
+		if !isSupportedDtype(dst.Dtype()) {
+			return fmt.Errorf("weights: parameter %q has unsupported dtype %v", name, dst.Dtype())
+		}
 		if dst.Dtype() != src.Dtype() || !dst.Shape().Eq(src.Shape()) {
 			return fmt.Errorf(
 				"weights: parameter %q expects %v %v, got %v %v",
@@ -161,6 +164,17 @@ func Apply(params map[string]*G.Node, values map[string]*tensor.Dense, opts ...A
 		}
 	}
 	return nil
+}
+
+func isSupportedDtype(dt tensor.Dtype) bool {
+	switch dt {
+	case tensor.Float32, tensor.Float64,
+		tensor.Int64, tensor.Int32, tensor.Int16, tensor.Int8, tensor.Uint8,
+		tensor.Bool, tensor.Complex64, tensor.Complex128:
+		return true
+	default:
+		return false
+	}
 }
 
 func copyDense(dst, src *tensor.Dense) error {

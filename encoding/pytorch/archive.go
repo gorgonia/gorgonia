@@ -89,20 +89,48 @@ func (s StorageType) Dtype() tensor.Dtype {
 	}
 }
 
+// Default size limits applied when reading ZIP entries to guard against
+// decompression bombs in untrusted checkpoints.
+const (
+	DefaultMaxPickleSize  int64 = 64 << 20 // 64 MiB
+	DefaultMaxStorageSize int64 = 4 << 30  // 4 GiB per storage entry
+	maxByteOrderFileSize  int64 = 64
+)
+
 // Option configures how a PyTorch archive is parsed.
 type Option func(*openConfig)
 
 type openConfig struct {
 	ignoreUnknownGlobals bool
+	maxPickleSize        int64
+	maxStorageSize       int64
 }
 
 // WithIgnoreUnknownGlobals allows loading checkpoints that contain non-tensor
 // custom Python objects (such as argparse.Namespace or optimizer classes) by
 // replacing them with inert *OpaqueObject values instead of returning an
-// UnsupportedGlobalError.
+// UnsupportedGlobalError. Known dangerous code-execution globals (such as
+// os, subprocess, and builtins.eval/exec) are still rejected.
 func WithIgnoreUnknownGlobals() Option {
 	return func(c *openConfig) {
 		c.ignoreUnknownGlobals = true
+	}
+}
+
+// WithMaxPickleSize sets the maximum allowed decompressed size in bytes for
+// data.pkl (default DefaultMaxPickleSize). Non-positive values use the default.
+func WithMaxPickleSize(maxBytes int64) Option {
+	return func(c *openConfig) {
+		c.maxPickleSize = maxBytes
+	}
+}
+
+// WithMaxStorageSize sets the maximum allowed decompressed size in bytes for
+// any single tensor storage entry (default DefaultMaxStorageSize). Non-positive
+// values use the default.
+func WithMaxStorageSize(maxBytes int64) Option {
+	return func(c *openConfig) {
+		c.maxStorageSize = maxBytes
 	}
 }
 
@@ -121,12 +149,13 @@ type TensorInfo struct {
 // Archive represents an opened PyTorch ZIP checkpoint (.pth, .pt, .bin).
 // Call Close when done if it was opened with Open.
 type Archive struct {
-	closer    io.Closer
-	zr        *zip.Reader
-	prefix    string
-	byteOrder binary.ByteOrder
-	files     map[string]*zip.File
-	root      any
+	closer         io.Closer
+	zr             *zip.Reader
+	prefix         string
+	byteOrder      binary.ByteOrder
+	maxStorageSize int64
+	files          map[string]*zip.File
+	root           any
 }
 
 // Open opens a PyTorch ZIP checkpoint file from disk and parses its data.pkl
@@ -152,11 +181,20 @@ func Open(filepath string, opts ...Option) (*Archive, error) {
 
 // OpenReader opens a PyTorch ZIP checkpoint from r and parses its data.pkl index.
 func OpenReader(r io.ReaderAt, size int64, opts ...Option) (*Archive, error) {
-	var cfg openConfig
+	cfg := openConfig{
+		maxPickleSize:  DefaultMaxPickleSize,
+		maxStorageSize: DefaultMaxStorageSize,
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
+	}
+	if cfg.maxPickleSize <= 0 {
+		cfg.maxPickleSize = DefaultMaxPickleSize
+	}
+	if cfg.maxStorageSize <= 0 {
+		cfg.maxStorageSize = DefaultMaxStorageSize
 	}
 
 	zr, err := zip.NewReader(r, size)
@@ -183,7 +221,7 @@ func OpenReader(r io.ReaderAt, size int64, opts ...Option) (*Archive, error) {
 
 	bo := binary.ByteOrder(binary.LittleEndian)
 	if boFile, ok := files[prefix+"byteorder"]; ok {
-		boBytes, err := readZipFile(boFile)
+		boBytes, err := readZipFile(boFile, maxByteOrderFileSize)
 		if err != nil {
 			return nil, fmt.Errorf("pytorch: read byteorder: %w", err)
 		}
@@ -192,7 +230,7 @@ func OpenReader(r io.ReaderAt, size int64, opts ...Option) (*Archive, error) {
 		}
 	}
 
-	pklBytes, err := readZipFile(pklFile)
+	pklBytes, err := readZipFile(pklFile, cfg.maxPickleSize)
 	if err != nil {
 		return nil, fmt.Errorf("pytorch: read %s: %w", pklFile.Name, err)
 	}
@@ -203,11 +241,12 @@ func OpenReader(r io.ReaderAt, size int64, opts ...Option) (*Archive, error) {
 	}
 
 	return &Archive{
-		zr:        zr,
-		prefix:    prefix,
-		byteOrder: bo,
-		files:     files,
-		root:      root,
+		zr:             zr,
+		prefix:         prefix,
+		byteOrder:      bo,
+		maxStorageSize: cfg.maxStorageSize,
+		files:          files,
+		root:           root,
 	}, nil
 }
 
@@ -459,7 +498,7 @@ func (a *Archive) readStorageBytes(key string, cache map[string][]byte) ([]byte,
 	if !ok {
 		return nil, fmt.Errorf("storage %q not found in archive", entryName)
 	}
-	raw, err := readZipFile(zf)
+	raw, err := readZipFile(zf, a.maxStorageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -488,17 +527,39 @@ func (a *Archive) readTensor(ref tensorRef, cache map[string][]byte) (*tensor.De
 	if err != nil {
 		return nil, err
 	}
+	if numel > int64(math.MaxInt) {
+		return nil, fmt.Errorf("tensor element count %d overflows int", numel)
+	}
 
 	contiguous := isContiguous(ref.shape, ref.strides)
 	if numel > 0 {
 		if contiguous {
-			if ref.offset+numel > totalStorageElems {
-				return nil, fmt.Errorf("tensor range [%d:%d] exceeds storage length %d", ref.offset, ref.offset+numel, totalStorageElems)
+			endIdx, err := safeAddInt64(ref.offset, numel)
+			if err != nil {
+				return nil, fmt.Errorf("tensor offset+numel overflow: %w", err)
+			}
+			if endIdx > totalStorageElems {
+				return nil, fmt.Errorf("tensor range [%d:%d] exceeds storage length %d", ref.offset, endIdx, totalStorageElems)
+			}
+			endBytes, err := safeMulInt64(endIdx, int64(elemSize))
+			if err != nil || endBytes > int64(len(raw)) {
+				return nil, fmt.Errorf("tensor byte range exceeds storage size %d", len(raw))
 			}
 		} else {
-			maxIdx, minIdx := stridedBounds(ref.offset, ref.shape, ref.strides)
+			maxIdx, minIdx, err := stridedBounds(ref.offset, ref.shape, ref.strides)
+			if err != nil {
+				return nil, fmt.Errorf("strided tensor bounds overflow: %w", err)
+			}
 			if minIdx < 0 || maxIdx >= totalStorageElems {
 				return nil, fmt.Errorf("strided tensor bounds [%d..%d] out of storage length %d", minIdx, maxIdx, totalStorageElems)
+			}
+			endElem, err := safeAddInt64(maxIdx, 1)
+			if err != nil {
+				return nil, fmt.Errorf("strided tensor end index overflow: %w", err)
+			}
+			endBytes, err := safeMulInt64(endElem, int64(elemSize))
+			if err != nil || endBytes > int64(len(raw)) {
+				return nil, fmt.Errorf("strided tensor byte range exceeds storage size %d", len(raw))
 			}
 		}
 	}
@@ -515,13 +576,24 @@ func (a *Archive) readTensor(ref tensorRef, cache map[string][]byte) (*tensor.De
 	return tensor.New(tensor.WithShape(ref.shape...), tensor.WithBacking(backing)), nil
 }
 
-func readZipFile(zf *zip.File) ([]byte, error) {
+func readZipFile(zf *zip.File, maxBytes int64) ([]byte, error) {
+	if zf.UncompressedSize64 > uint64(maxBytes) {
+		return nil, fmt.Errorf("entry %q uncompressed size %d exceeds limit %d", zf.Name, zf.UncompressedSize64, maxBytes)
+	}
 	rc, err := zf.Open()
 	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
-	return io.ReadAll(rc)
+
+	data, err := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("entry %q decompressed data exceeds limit %d", zf.Name, maxBytes)
+	}
+	return data, nil
 }
 
 func shapeNumel(shape []int) (int64, error) {
@@ -558,21 +630,54 @@ func isContiguous(shape, strides []int) bool {
 	return true
 }
 
-func stridedBounds(offset int64, shape, strides []int) (maxIdx, minIdx int64) {
+func stridedBounds(offset int64, shape, strides []int) (maxIdx, minIdx int64, err error) {
 	maxIdx = offset
 	minIdx = offset
 	for i, d := range shape {
 		if d <= 1 {
 			continue
 		}
-		delta := int64(d-1) * int64(strides[i])
+		delta, err := safeMulInt64(int64(d-1), int64(strides[i]))
+		if err != nil {
+			return 0, 0, err
+		}
 		if delta >= 0 {
-			maxIdx += delta
+			maxIdx, err = safeAddInt64(maxIdx, delta)
+			if err != nil {
+				return 0, 0, err
+			}
 		} else {
-			minIdx += delta
+			minIdx, err = safeAddInt64(minIdx, delta)
+			if err != nil {
+				return 0, 0, err
+			}
 		}
 	}
-	return maxIdx, minIdx
+	return maxIdx, minIdx, nil
+}
+
+func safeAddInt64(a, b int64) (int64, error) {
+	if b > 0 && a > math.MaxInt64-b {
+		return 0, fmt.Errorf("int64 overflow adding %d + %d", a, b)
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return 0, fmt.Errorf("int64 underflow adding %d + %d", a, b)
+	}
+	return a + b, nil
+}
+
+func safeMulInt64(a, b int64) (int64, error) {
+	if a == 0 || b == 0 {
+		return 0, nil
+	}
+	if a == math.MinInt64 && b == -1 || b == math.MinInt64 && a == -1 {
+		return 0, fmt.Errorf("int64 overflow multiplying %d * %d", a, b)
+	}
+	res := a * b
+	if res/b != a {
+		return 0, fmt.Errorf("int64 overflow multiplying %d * %d", a, b)
+	}
+	return res, nil
 }
 
 func decodeElements(

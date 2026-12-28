@@ -741,10 +741,23 @@ func (vm *pickleVM) checkGlobal(module, name string) error {
 	if isAllowedGlobal(module, name) {
 		return nil
 	}
-	if vm.ignoreUnknownGlobals {
+	if vm.ignoreUnknownGlobals && !isDangerousGlobal(module, name) {
 		return nil
 	}
 	return &UnsupportedGlobalError{Module: module, Name: name}
+}
+
+func isDangerousGlobal(module, name string) bool {
+	switch module {
+	case "os", "posix", "nt", "subprocess", "shutil", "sys", "importlib", "commands", "pty", "socket":
+		return true
+	case "builtins", "__builtin__":
+		switch name {
+		case "eval", "exec", "compile", "__import__", "open", "getattr", "setattr", "delattr", "globals", "locals", "vars":
+			return true
+		}
+	}
+	return false
 }
 
 func isAllowedGlobal(module, name string) bool {
@@ -753,9 +766,9 @@ func isAllowedGlobal(module, name string) bool {
 		return name == "OrderedDict"
 	case "torch":
 		_, ok := parseStorageType(name)
-		return ok || name == "UntypedStorage"
+		return ok
 	case "torch.storage":
-		return name == "_TypedStorage" || name == "_load_from_bytes"
+		return name == "_TypedStorage"
 	case "torch._utils":
 		switch name {
 		case "_rebuild_tensor", "_rebuild_tensor_v2", "_rebuild_tensor_v3", "_rebuild_parameter":
@@ -765,7 +778,7 @@ func isAllowedGlobal(module, name string) bool {
 		return name == "encode"
 	case "builtins", "__builtin__":
 		switch name {
-		case "set", "frozenset", "slice", "bytearray", "complex":
+		case "set", "frozenset", "bytearray", "complex":
 			return true
 		}
 	}

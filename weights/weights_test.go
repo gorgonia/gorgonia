@@ -106,25 +106,56 @@ func TestLoadAndApply(t *testing.T) {
 }
 
 func TestApply_AtomicValidation(t *testing.T) {
-	g := G.NewGraph()
-	wNode := G.NodeFromAny(g, tensor.New(tensor.WithShape(3), tensor.WithBacking([]float32{9, 9, 9})))
-	bNode := G.NodeFromAny(g, tensor.New(tensor.WithShape(4), tensor.WithBacking([]float32{8, 8, 8, 8})))
+	t.Run("shape mismatch leaves all nodes untouched", func(t *testing.T) {
+		g := G.NewGraph()
+		wNode := G.NodeFromAny(g, tensor.New(tensor.WithShape(3), tensor.WithBacking([]float32{9, 9, 9})))
+		bNode := G.NodeFromAny(g, tensor.New(tensor.WithShape(4), tensor.WithBacking([]float32{8, 8, 8, 8})))
 
-	vals := map[string]*tensor.Dense{
-		"weight": tensor.New(tensor.WithShape(3), tensor.WithBacking([]float32{1, 2, 3})),
-		"bias":   tensor.New(tensor.WithShape(2), tensor.WithBacking([]float32{4, 5})), // shape mismatch
-	}
-	err := Apply(map[string]*G.Node{"weight": wNode, "bias": bNode}, vals)
-	require.Error(t, err)
-	// Neither node should have been mutated.
-	assert.Equal(t, []float32{9, 9, 9}, wNode.Value().(*tensor.Dense).Float32s())
-	assert.Equal(t, []float32{8, 8, 8, 8}, bNode.Value().(*tensor.Dense).Float32s())
+		vals := map[string]*tensor.Dense{
+			"weight": tensor.New(tensor.WithShape(3), tensor.WithBacking([]float32{1, 2, 3})),
+			"bias":   tensor.New(tensor.WithShape(2), tensor.WithBacking([]float32{4, 5})),
+		}
+		err := Apply(map[string]*G.Node{"weight": wNode, "bias": bNode}, vals)
+		require.Error(t, err)
+		assert.Equal(t, []float32{9, 9, 9}, wNode.Value().(*tensor.Dense).Float32s())
+		assert.Equal(t, []float32{8, 8, 8, 8}, bNode.Value().(*tensor.Dense).Float32s())
+	})
 
-	// Non-strict allows missing parameters.
-	delete(vals, "bias")
-	require.NoError(t, Apply(map[string]*G.Node{"weight": wNode, "bias": bNode}, vals, WithStrict(false)))
-	assert.Equal(t, []float32{1, 2, 3}, wNode.Value().(*tensor.Dense).Float32s())
-	assert.Equal(t, []float32{8, 8, 8, 8}, bNode.Value().(*tensor.Dense).Float32s())
+	t.Run("strict missing parameter errors and leaves all nodes untouched", func(t *testing.T) {
+		g := G.NewGraph()
+		wNode := G.NodeFromAny(g, tensor.New(tensor.WithShape(3), tensor.WithBacking([]float32{9, 9, 9})))
+		bNode := G.NodeFromAny(g, tensor.New(tensor.WithShape(2), tensor.WithBacking([]float32{8, 8})))
+
+		vals := map[string]*tensor.Dense{
+			"weight": tensor.New(tensor.WithShape(3), tensor.WithBacking([]float32{1, 2, 3})),
+		}
+		err := Apply(map[string]*G.Node{"weight": wNode, "bias": bNode}, vals)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "bias")
+		assert.Equal(t, []float32{9, 9, 9}, wNode.Value().(*tensor.Dense).Float32s())
+		assert.Equal(t, []float32{8, 8}, bNode.Value().(*tensor.Dense).Float32s())
+
+		// Non-strict allows missing parameters and updates the present ones.
+		require.NoError(t, Apply(map[string]*G.Node{"weight": wNode, "bias": bNode}, vals, WithStrict(false)))
+		assert.Equal(t, []float32{1, 2, 3}, wNode.Value().(*tensor.Dense).Float32s())
+		assert.Equal(t, []float32{8, 8}, bNode.Value().(*tensor.Dense).Float32s())
+	})
+
+	t.Run("unsupported dtype rejected before any node is mutated", func(t *testing.T) {
+		g := G.NewGraph()
+		wNode := G.NodeFromAny(g, tensor.New(tensor.WithShape(3), tensor.WithBacking([]float32{9, 9, 9})))
+		iNode := G.NodeFromAny(g, tensor.New(tensor.WithShape(2), tensor.WithBacking([]int{7, 7})))
+
+		vals := map[string]*tensor.Dense{
+			"weight": tensor.New(tensor.WithShape(3), tensor.WithBacking([]float32{1, 2, 3})),
+			"idx":    tensor.New(tensor.WithShape(2), tensor.WithBacking([]int{4, 5})),
+		}
+		err := Apply(map[string]*G.Node{"weight": wNode, "idx": iNode}, vals)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unsupported dtype")
+		assert.Equal(t, []float32{9, 9, 9}, wNode.Value().(*tensor.Dense).Float32s())
+		assert.Equal(t, []int{7, 7}, iNode.Value().(*tensor.Dense).Ints())
+	})
 }
 
 func TestLoad_UnsupportedFormat(t *testing.T) {

@@ -52,15 +52,20 @@ func encodePklString(buf *bytes.Buffer, s string) {
 }
 
 func encodePklInt(buf *bytes.Buffer, v int64) {
-	if v >= 0 && v < 256 {
+	switch {
+	case v >= 0 && v < 256:
 		buf.WriteByte('K') // BININT1
 		buf.WriteByte(byte(v))
-	} else if v >= 0 && v < 65536 {
+	case v >= 0 && v < 65536:
 		buf.WriteByte('M') // BININT2
 		_ = binary.Write(buf, binary.LittleEndian, uint16(v))
-	} else {
+	case v >= math.MinInt32 && v <= math.MaxInt32:
 		buf.WriteByte('J') // BININT
 		_ = binary.Write(buf, binary.LittleEndian, int32(v))
+	default:
+		buf.WriteByte(0x8a) // LONG1 (8-byte signed little-endian)
+		buf.WriteByte(8)
+		_ = binary.Write(buf, binary.LittleEndian, v)
 	}
 }
 
@@ -139,22 +144,9 @@ func TestFloat16ToFloat32(t *testing.T) {
 	assert.True(t, math.IsNaN(float64(float16ToFloat32(0x7e00))))
 }
 
-func TestOpenReader_DtypesStridesAndMetadata(t *testing.T) {
-	// Build a pickle containing:
-	// {
-	//   "model": OrderedDict({
-	//      "w_f32": [2, 3] contiguous float32,
-	//      "w_t":   [3, 2] transposed view sharing storage "0",
-	//      "w_sub": [2, 2] offset slice from storage "0",
-	//      "w_f16": [2] float16 -> float32,
-	//      "w_bf16": [2] bfloat16 -> float32,
-	//      "w_i64": [2] int64,
-	//      "w_bool": [2] bool,
-	//      "scalar": [] 0-D float32,
-	//      "empty": [0, 4] empty float32,
-	//   }),
-	//   "metadata": {"version": "v1", "epoch": 7}
-	// }
+func TestOpenReader_AllStorageDtypesStridesAndMetadata(t *testing.T) {
+	// Exercises all 12 PyTorch storage dtypes, transposed and offset views
+	// sharing a storage, 0-D scalar, empty tensor, and nested metadata.
 	var pkl bytes.Buffer
 	pkl.Write([]byte{0x80, 0x04}) // PROTO 4
 	pkl.WriteByte('}')            // EMPTY_DICT root
@@ -169,18 +161,32 @@ func TestOpenReader_DtypesStridesAndMetadata(t *testing.T) {
 	encodeRebuildTensorV2(&pkl, "FloatStorage", "0", 6, 0, []int{3, 2}, []int{1, 3})
 	encodePklString(&pkl, "w_sub")
 	encodeRebuildTensorV2(&pkl, "FloatStorage", "0", 6, 1, []int{2, 2}, []int{3, 1})
+	encodePklString(&pkl, "w_f64")
+	encodeRebuildTensorV2(&pkl, "DoubleStorage", "1", 2, 0, []int{2}, []int{1})
 	encodePklString(&pkl, "w_f16")
-	encodeRebuildTensorV2(&pkl, "HalfStorage", "1", 2, 0, []int{2}, []int{1})
+	encodeRebuildTensorV2(&pkl, "HalfStorage", "2", 2, 0, []int{2}, []int{1})
 	encodePklString(&pkl, "w_bf16")
-	encodeRebuildTensorV2(&pkl, "BFloat16Storage", "2", 2, 0, []int{2}, []int{1})
+	encodeRebuildTensorV2(&pkl, "BFloat16Storage", "3", 2, 0, []int{2}, []int{1})
 	encodePklString(&pkl, "w_i64")
-	encodeRebuildTensorV2(&pkl, "LongStorage", "3", 2, 0, []int{2}, []int{1})
+	encodeRebuildTensorV2(&pkl, "LongStorage", "4", 2, 0, []int{2}, []int{1})
+	encodePklString(&pkl, "w_i32")
+	encodeRebuildTensorV2(&pkl, "IntStorage", "5", 2, 0, []int{2}, []int{1})
+	encodePklString(&pkl, "w_i16")
+	encodeRebuildTensorV2(&pkl, "ShortStorage", "6", 2, 0, []int{2}, []int{1})
+	encodePklString(&pkl, "w_i8")
+	encodeRebuildTensorV2(&pkl, "CharStorage", "7", 2, 0, []int{2}, []int{1})
+	encodePklString(&pkl, "w_u8")
+	encodeRebuildTensorV2(&pkl, "ByteStorage", "8", 2, 0, []int{2}, []int{1})
 	encodePklString(&pkl, "w_bool")
-	encodeRebuildTensorV2(&pkl, "BoolStorage", "4", 2, 0, []int{2}, []int{1})
+	encodeRebuildTensorV2(&pkl, "BoolStorage", "9", 2, 0, []int{2}, []int{1})
+	encodePklString(&pkl, "w_c64")
+	encodeRebuildTensorV2(&pkl, "ComplexFloatStorage", "10", 2, 0, []int{2}, []int{1})
+	encodePklString(&pkl, "w_c128")
+	encodeRebuildTensorV2(&pkl, "ComplexDoubleStorage", "11", 1, 0, []int{1}, []int{1})
 	encodePklString(&pkl, "scalar")
-	encodeRebuildTensorV2(&pkl, "FloatStorage", "5", 1, 0, []int{}, []int{})
+	encodeRebuildTensorV2(&pkl, "FloatStorage", "12", 1, 0, []int{}, []int{})
 	encodePklString(&pkl, "empty")
-	encodeRebuildTensorV2(&pkl, "FloatStorage", "6", 0, 0, []int{0, 4}, []int{4, 1})
+	encodeRebuildTensorV2(&pkl, "FloatStorage", "13", 0, 0, []int{0, 4}, []int{4, 1})
 	pkl.WriteByte('u') // SETITEMS
 
 	encodePklString(&pkl, "metadata")
@@ -195,21 +201,7 @@ func TestOpenReader_DtypesStridesAndMetadata(t *testing.T) {
 	pkl.WriteByte('u') // SETITEMS root
 	pkl.WriteByte('.') // STOP
 
-	f32Bytes := func(vals ...float32) []byte {
-		var b bytes.Buffer
-		for _, v := range vals {
-			_ = binary.Write(&b, binary.LittleEndian, v)
-		}
-		return b.Bytes()
-	}
-	u16Bytes := func(vals ...uint16) []byte {
-		var b bytes.Buffer
-		for _, v := range vals {
-			_ = binary.Write(&b, binary.LittleEndian, v)
-		}
-		return b.Bytes()
-	}
-	i64Bytes := func(vals ...int64) []byte {
+	pack := func(vals ...any) []byte {
 		var b bytes.Buffer
 		for _, v := range vals {
 			_ = binary.Write(&b, binary.LittleEndian, v)
@@ -218,55 +210,172 @@ func TestOpenReader_DtypesStridesAndMetadata(t *testing.T) {
 	}
 
 	zipBytes := buildSyntheticZip(t, pkl.Bytes(), "little", map[string][]byte{
-		"0": f32Bytes(0, 1, 2, 3, 4, 5),
-		"1": u16Bytes(0x3800, 0xbd00), // 0.5, -1.25
-		"2": u16Bytes(0x3f80, 0x4000), // 1.0, 2.0 in bf16
-		"3": i64Bytes(10, -20),
-		"4": {1, 0},
-		"5": f32Bytes(3.5),
-		"6": {},
+		"0":  pack(float32(0), float32(1), float32(2), float32(3), float32(4), float32(5)),
+		"1":  pack(float64(1.5), float64(-2.25)),
+		"2":  pack(uint16(0x3800), uint16(0xbd00)), // 0.5, -1.25
+		"3":  pack(uint16(0x3f80), uint16(0x4000)), // 1.0, 2.0 in bf16
+		"4":  pack(int64(10), int64(-20)),
+		"5":  pack(int32(100000), int32(-200000)),
+		"6":  pack(int16(-32768), int16(32767)),
+		"7":  pack(int8(-128), int8(127)),
+		"8":  {0, 255},
+		"9":  {1, 0},
+		"10": pack(float32(1.5), float32(-2.0), float32(3.0), float32(0.5)),
+		"11": pack(float64(2.5), float64(-4.25)),
+		"12": pack(float32(3.5)),
+		"13": {},
 	})
 
 	arch, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	require.NoError(t, err)
 	defer arch.Close()
 
-	// Metadata
 	meta := arch.Metadata()
 	require.Contains(t, meta, "metadata")
 	assert.Equal(t, map[string]any{"version": "v1", "epoch": int64(7)}, meta["metadata"])
 	assert.NotContains(t, meta, "model")
 
-	// Lazy List preserves OrderedDict order
 	infos, err := arch.List("model")
 	require.NoError(t, err)
-	require.Len(t, infos, 9)
+	require.Len(t, infos, 16)
 	assert.Equal(t, "w_f32", infos[0].Name)
 	assert.Equal(t, tensor.Shape{2, 3}, infos[0].Shape)
 	assert.Equal(t, FloatStorage, infos[0].StorageType)
 	assert.Equal(t, tensor.Float32, infos[0].Dtype)
 
-	// Single lazy tensor lookup
 	single, err := arch.Tensor("model", "w_sub")
 	require.NoError(t, err)
 	assert.Equal(t, tensor.Shape{2, 2}, single.Shape())
 	assert.Equal(t, []float32{1, 2, 4, 5}, single.Float32s())
 
-	// Full subtree load
 	tensors, err := arch.Tensors("model")
 	require.NoError(t, err)
-	require.Len(t, tensors, 9)
+	require.Len(t, tensors, 16)
 	assert.Equal(t, []float32{0, 1, 2, 3, 4, 5}, tensors["w_f32"].Float32s())
 	assert.Equal(t, tensor.Shape{3, 2}, tensors["w_t"].Shape())
 	assert.Equal(t, []float32{0, 3, 1, 4, 2, 5}, tensors["w_t"].Float32s())
+	assert.Equal(t, []float64{1.5, -2.25}, tensors["w_f64"].Float64s())
 	assert.Equal(t, []float32{0.5, -1.25}, tensors["w_f16"].Float32s())
 	assert.Equal(t, []float32{1.0, 2.0}, tensors["w_bf16"].Float32s())
 	assert.Equal(t, []int64{10, -20}, tensors["w_i64"].Int64s())
+	assert.Equal(t, []int32{100000, -200000}, tensors["w_i32"].Int32s())
+	assert.Equal(t, []int16{-32768, 32767}, tensors["w_i16"].Int16s())
+	assert.Equal(t, []int8{-128, 127}, tensors["w_i8"].Int8s())
+	assert.Equal(t, []uint8{0, 255}, tensors["w_u8"].Uint8s())
 	assert.Equal(t, []bool{true, false}, tensors["w_bool"].Bools())
+	assert.Equal(t, []complex64{complex(1.5, -2.0), complex(3.0, 0.5)}, tensors["w_c64"].Complex64s())
+	assert.Equal(t, []complex128{complex(2.5, -4.25)}, tensors["w_c128"].Complex128s())
 	assert.True(t, tensors["scalar"].IsScalar())
 	assert.Equal(t, float32(3.5), tensors["scalar"].Data())
 	assert.Equal(t, tensor.Shape{0, 4}, tensors["empty"].Shape())
 	assert.Empty(t, tensors["empty"].Float32s())
+}
+
+func TestOpenReader_Protocol4Opcodes(t *testing.T) {
+	// Exercises FRAME (0x95), STACK_GLOBAL (0x93), MEMOIZE (0x94), BINGET (h),
+	// NEWOBJ (0x81), NEWOBJ_EX (0x92), and BUILD (b).
+	var body bytes.Buffer
+
+	// Construct root OrderedDict via STACK_GLOBAL + NEWOBJ + MEMOIZE(idx=0)
+	encodePklString(&body, "collections")
+	body.WriteByte(0x94) // memo 0: "collections"
+	encodePklString(&body, "OrderedDict")
+	body.WriteByte(0x94) // memo 1: "OrderedDict"
+	body.WriteByte(0x93) // STACK_GLOBAL
+	body.WriteByte(0x94) // memo 2: OrderedDict global
+	body.WriteByte(')')  // EMPTY_TUPLE
+	body.WriteByte(0x81) // NEWOBJ -> *OrderedDict
+	body.WriteByte(0x94) // memo 3: root OrderedDict
+
+	// Populate root OrderedDict via BUILD with a state dict {"a": tensor, "b": tensor}
+	body.WriteByte('}') // EMPTY_DICT (state)
+	body.WriteByte('(') // MARK
+
+	// Key "a" built via STACK_GLOBAL _rebuild_tensor_v2 + MEMOIZE
+	encodePklString(&body, "a")
+	encodePklString(&body, "torch._utils")
+	encodePklString(&body, "_rebuild_tensor_v2")
+	body.WriteByte(0x93) // STACK_GLOBAL
+	body.WriteByte(0x94) // memo 4: _rebuild_tensor_v2
+	body.WriteByte('(')  // MARK args
+	body.WriteByte('(')  // MARK pid
+	encodePklString(&body, "storage")
+	encodePklString(&body, "torch")
+	encodePklString(&body, "FloatStorage")
+	body.WriteByte(0x93) // STACK_GLOBAL
+	body.WriteByte(0x94) // memo 5: FloatStorage
+	encodePklString(&body, "0")
+	encodePklString(&body, "cpu")
+	encodePklInt(&body, 2)
+	body.WriteByte('t') // TUPLE pid
+	body.WriteByte('Q') // BINPERSID
+	encodePklInt(&body, 0)
+	encodePklIntTuple(&body, []int{2})
+	encodePklIntTuple(&body, []int{1})
+	body.WriteByte(0x89) // NEWFALSE
+	// Empty hooks OrderedDict via BINGET(2) + NEWOBJ_EX (args=(), kwargs={})
+	body.Write([]byte{'h', 2}) // BINGET memo 2 (OrderedDict global)
+	body.WriteByte(')')        // EMPTY_TUPLE
+	body.WriteByte('}')        // EMPTY_DICT kwargs
+	body.WriteByte(0x92)       // NEWOBJ_EX
+	body.WriteByte('t')        // TUPLE args
+	body.WriteByte('R')        // REDUCE
+
+	// Key "b" reuses memoized _rebuild_tensor_v2 (4) and FloatStorage (5)
+	encodePklString(&body, "b")
+	body.Write([]byte{'h', 4}) // BINGET _rebuild_tensor_v2
+	body.WriteByte('(')
+	body.WriteByte('(')
+	encodePklString(&body, "storage")
+	body.Write([]byte{'h', 5}) // BINGET FloatStorage
+	encodePklString(&body, "1")
+	encodePklString(&body, "cpu")
+	encodePklInt(&body, 2)
+	body.WriteByte('t')
+	body.WriteByte('Q')
+	encodePklInt(&body, 0)
+	encodePklIntTuple(&body, []int{2})
+	encodePklIntTuple(&body, []int{1})
+	body.WriteByte(0x89)
+	body.Write([]byte{'h', 2})
+	body.WriteByte(')')
+	body.WriteByte('R')
+	body.WriteByte('t')
+	body.WriteByte('R')
+
+	body.WriteByte('u') // SETITEMS state dict
+	body.WriteByte('b') // BUILD onto root OrderedDict
+	body.WriteByte('.') // STOP
+
+	// Wrap body in PROTO 4 + FRAME(len(body))
+	var pkl bytes.Buffer
+	pkl.Write([]byte{0x80, 0x04})
+	pkl.WriteByte(0x95) // FRAME
+	_ = binary.Write(&pkl, binary.LittleEndian, uint64(body.Len()))
+	pkl.Write(body.Bytes())
+
+	f32 := func(vals ...float32) []byte {
+		var b bytes.Buffer
+		for _, v := range vals {
+			_ = binary.Write(&b, binary.LittleEndian, v)
+		}
+		return b.Bytes()
+	}
+
+	zipBytes := buildSyntheticZip(t, pkl.Bytes(), "little", map[string][]byte{
+		"0": f32(10, 20),
+		"1": f32(-3.5, 4.5),
+	})
+
+	arch, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	require.NoError(t, err)
+	defer arch.Close()
+
+	tensors, err := arch.Tensors()
+	require.NoError(t, err)
+	require.Len(t, tensors, 2)
+	assert.Equal(t, []float32{10, 20}, tensors["a"].Float32s())
+	assert.Equal(t, []float32{-3.5, 4.5}, tensors["b"].Float32s())
 }
 
 func TestOpenReader_BigEndian(t *testing.T) {
@@ -292,36 +401,72 @@ func TestOpenReader_BigEndian(t *testing.T) {
 	assert.Equal(t, []float32{1.25, -4.5}, got.Float32s())
 }
 
-func TestOpenReader_RejectsUnsafeGlobals(t *testing.T) {
-	// Malicious pickle attempting os.system("echo pwn")
-	var pkl bytes.Buffer
-	pkl.Write([]byte{0x80, 0x02})
-	pkl.WriteString("cos\nsystem\n")
-	encodePklString(&pkl, "echo pwn")
-	pkl.WriteByte(0x85) // TUPLE1
-	pkl.WriteByte('R')  // REDUCE
-	pkl.WriteByte('.')  // STOP
+func TestOpenReader_GlobalAllowlistAndSafety(t *testing.T) {
+	t.Run("dangerous global rejected even with WithIgnoreUnknownGlobals", func(t *testing.T) {
+		var pkl bytes.Buffer
+		pkl.Write([]byte{0x80, 0x02})
+		pkl.WriteString("cos\nsystem\n")
+		encodePklString(&pkl, "echo pwn")
+		pkl.WriteByte(0x85) // TUPLE1
+		pkl.WriteByte('R')  // REDUCE
+		pkl.WriteByte('.')  // STOP
 
-	zipBytes := buildSyntheticZip(t, pkl.Bytes(), "little", nil)
+		zipBytes := buildSyntheticZip(t, pkl.Bytes(), "little", nil)
 
-	_, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
-	require.Error(t, err)
-	var uge *UnsupportedGlobalError
-	require.True(t, errors.As(err, &uge))
-	assert.Equal(t, "os", uge.Module)
-	assert.Equal(t, "system", uge.Name)
+		for _, opts := range [][]Option{nil, {WithIgnoreUnknownGlobals()}} {
+			_, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)), opts...)
+			require.Error(t, err)
+			var uge *UnsupportedGlobalError
+			require.True(t, errors.As(err, &uge))
+			assert.Equal(t, "os", uge.Module)
+			assert.Equal(t, "system", uge.Name)
+		}
+	})
 
-	// WithIgnoreUnknownGlobals produces an inert *OpaqueObject without running anything.
-	arch, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)), WithIgnoreUnknownGlobals())
-	require.NoError(t, err)
-	defer arch.Close()
-	opaque, ok := arch.Root().(*OpaqueObject)
-	require.True(t, ok)
-	assert.Equal(t, "os", opaque.Module)
-	assert.Equal(t, "system", opaque.Name)
+	t.Run("benign unknown metadata global allowed with WithIgnoreUnknownGlobals", func(t *testing.T) {
+		var pkl bytes.Buffer
+		pkl.Write([]byte{0x80, 0x02})
+		pkl.WriteByte('}')
+		pkl.WriteByte('(')
+		encodePklString(&pkl, "args")
+		pkl.WriteString("cargparse\nNamespace\n)R")
+		pkl.WriteByte('}')
+		encodePklString(&pkl, "lr")
+		encodePklInt(&pkl, 1)
+		pkl.WriteByte('s')
+		pkl.WriteByte('b') // BUILD state onto OpaqueObject
+		encodePklString(&pkl, "w")
+		encodeRebuildTensorV2(&pkl, "FloatStorage", "0", 2, 0, []int{2}, []int{1})
+		pkl.WriteByte('u')
+		pkl.WriteByte('.')
+
+		var raw bytes.Buffer
+		_ = binary.Write(&raw, binary.LittleEndian, float32(7))
+		_ = binary.Write(&raw, binary.LittleEndian, float32(8))
+		zipBytes := buildSyntheticZip(t, pkl.Bytes(), "little", map[string][]byte{"0": raw.Bytes()})
+
+		// Strict rejects argparse.Namespace
+		_, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+		require.Error(t, err)
+
+		// Lenient converts argparse.Namespace to *OpaqueObject and loads tensors
+		arch, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)), WithIgnoreUnknownGlobals())
+		require.NoError(t, err)
+		defer arch.Close()
+
+		got, err := arch.Tensor("w")
+		require.NoError(t, err)
+		assert.Equal(t, []float32{7, 8}, got.Float32s())
+		meta := arch.Metadata()
+		opaque, ok := meta["args"].(*OpaqueObject)
+		require.True(t, ok)
+		assert.Equal(t, "argparse", opaque.Module)
+		assert.Equal(t, "Namespace", opaque.Name)
+		assert.Equal(t, map[string]any{"lr": int64(1)}, opaque.State)
+	})
 }
 
-func TestOpenReader_Errors(t *testing.T) {
+func TestOpenReader_ErrorsAndBounds(t *testing.T) {
 	t.Run("not a zip", func(t *testing.T) {
 		bad := []byte("not a zip archive at all")
 		_, err := OpenReader(bytes.NewReader(bad), int64(len(bad)))
@@ -353,5 +498,113 @@ func TestOpenReader_Errors(t *testing.T) {
 		defer arch.Close()
 		_, err = arch.Tensor("x")
 		require.Error(t, err)
+	})
+
+	t.Run("oversized data.pkl rejected", func(t *testing.T) {
+		var pkl bytes.Buffer
+		pkl.Write([]byte{0x80, 0x02})
+		pkl.WriteByte('}')
+		encodePklString(&pkl, "pad")
+		encodePklString(&pkl, string(bytes.Repeat([]byte("a"), 256)))
+		pkl.WriteByte('s')
+		pkl.WriteByte('.')
+
+		zipBytes := buildSyntheticZip(t, pkl.Bytes(), "little", nil)
+		_, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)), WithMaxPickleSize(64))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds limit")
+	})
+
+	t.Run("oversized storage rejected", func(t *testing.T) {
+		var pkl bytes.Buffer
+		pkl.Write([]byte{0x80, 0x02})
+		pkl.WriteByte('}')
+		encodePklString(&pkl, "x")
+		encodeRebuildTensorV2(&pkl, "FloatStorage", "0", 128, 0, []int{128}, []int{1})
+		pkl.WriteByte('s')
+		pkl.WriteByte('.')
+
+		zipBytes := buildSyntheticZip(t, pkl.Bytes(), "little", map[string][]byte{
+			"0": make([]byte, 128*4),
+		})
+		arch, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)), WithMaxStorageSize(64))
+		require.NoError(t, err)
+		defer arch.Close()
+
+		_, err = arch.Tensor("x")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds limit")
+	})
+
+	t.Run("negative storage offset rejected", func(t *testing.T) {
+		var pkl bytes.Buffer
+		pkl.Write([]byte{0x80, 0x02})
+		pkl.WriteByte('}')
+		encodePklString(&pkl, "x")
+		encodeRebuildTensorV2(&pkl, "FloatStorage", "0", 2, -1, []int{2}, []int{1})
+		pkl.WriteByte('s')
+		pkl.WriteByte('.')
+
+		zipBytes := buildSyntheticZip(t, pkl.Bytes(), "little", map[string][]byte{"0": make([]byte, 8)})
+		arch, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+		require.NoError(t, err)
+		defer arch.Close()
+		_, err = arch.Tensor("x")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "negative storage offset")
+	})
+
+	t.Run("contiguous range exceeding storage rejected", func(t *testing.T) {
+		var pkl bytes.Buffer
+		pkl.Write([]byte{0x80, 0x02})
+		pkl.WriteByte('}')
+		encodePklString(&pkl, "x")
+		encodeRebuildTensorV2(&pkl, "FloatStorage", "0", 2, 1, []int{2}, []int{1})
+		pkl.WriteByte('s')
+		pkl.WriteByte('.')
+
+		zipBytes := buildSyntheticZip(t, pkl.Bytes(), "little", map[string][]byte{"0": make([]byte, 8)})
+		arch, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+		require.NoError(t, err)
+		defer arch.Close()
+		_, err = arch.Tensor("x")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds storage length")
+	})
+
+	t.Run("offset plus numel int64 overflow rejected without panic", func(t *testing.T) {
+		var pkl bytes.Buffer
+		pkl.Write([]byte{0x80, 0x02})
+		pkl.WriteByte('}')
+		encodePklString(&pkl, "x")
+		encodeRebuildTensorV2(&pkl, "FloatStorage", "0", 2, math.MaxInt64-1, []int{4}, []int{1})
+		pkl.WriteByte('s')
+		pkl.WriteByte('.')
+
+		zipBytes := buildSyntheticZip(t, pkl.Bytes(), "little", map[string][]byte{"0": make([]byte, 16)})
+		arch, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+		require.NoError(t, err)
+		defer arch.Close()
+		_, err = arch.Tensor("x")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "overflow")
+	})
+
+	t.Run("strided bounds int64 overflow rejected without panic", func(t *testing.T) {
+		var pkl bytes.Buffer
+		pkl.Write([]byte{0x80, 0x02})
+		pkl.WriteByte('}')
+		encodePklString(&pkl, "x")
+		encodeRebuildTensorV2(&pkl, "FloatStorage", "0", 4, 0, []int{3, 2}, []int{math.MaxInt64 / 2, math.MaxInt64 / 2})
+		pkl.WriteByte('s')
+		pkl.WriteByte('.')
+
+		zipBytes := buildSyntheticZip(t, pkl.Bytes(), "little", map[string][]byte{"0": make([]byte, 16)})
+		arch, err := OpenReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+		require.NoError(t, err)
+		defer arch.Close()
+		_, err = arch.Tensor("x")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "overflow")
 	})
 }
