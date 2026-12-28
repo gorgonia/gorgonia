@@ -132,6 +132,10 @@ func Auto(op func(a, b *Node, leftPattern, rightPattern []byte) (*Node, error), 
 /* UNARY STUFF */
 
 func unaryOpNode(op Op, a *Node) (retVal *Node, err error) {
+	// Otherwise a missing kernel would only show up as a panic in the VM.
+	if u, ok := op.(elemUnaryOp); ok && !u.supported() {
+		return nil, errors.Errorf("unary operation is not supported for an operand of type %v", a.t)
+	}
 	stabLogf("Creating node for %v, a: %p %v", op, a, a)
 	enterLogScope()
 	defer leaveLogScope()

@@ -399,12 +399,21 @@ func newElemUnaryOp(op ʘUnaryOperatorType, a *Node) elemUnaryOp {
 		operator = sf32UnaryOperators[op]
 	case Float64:
 		operator = sf64UnaryOperators[op]
+	case Int64:
+		operator = si64UnaryOperators[op]
+	case Int32:
+		operator = si32UnaryOperators[op]
 	}
 
 	return elemUnaryOp{
 		ʘUnaryOperator: operator,
 		argTensor:      isTensor,
 	}
+}
+
+// supported reports whether there is a kernel for the operand's dtype.
+func (op elemUnaryOp) supported() bool {
+	return op.ʘUnaryOperator != nil && op.unaryOpType() < maxʘUnaryOperator
 }
 
 func (op elemUnaryOp) Arity() int { return 1 }
@@ -543,6 +552,12 @@ func (op elemUnaryOp) do(a Value, opts ...tensor.FuncOpt) (retVal Value, err err
 			f := float64(*vs)
 			opFn := op.ʘUnaryOperator.(*sf64UnaryOperator)
 			retVal, _ = anyToScalar((*opFn)(f))
+		case tensor.Int64:
+			opFn := op.ʘUnaryOperator.(*si64UnaryOperator)
+			retVal = NewI64((*opFn)(int64(*v.(*I64))))
+		case tensor.Int32:
+			opFn := op.ʘUnaryOperator.(*si32UnaryOperator)
+			retVal = NewI32((*opFn)(int32(*v.(*I32))))
 		default:
 			return nil, errors.Errorf(nyiFail, "elemUnaryOp.do", vt)
 		}
