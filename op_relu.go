@@ -5,6 +5,7 @@ import (
 	"hash"
 
 	"github.com/chewxy/hm"
+	"gorgonia.org/gorgonia/internal/simd"
 	"gorgonia.org/tensor"
 )
 
@@ -67,7 +68,10 @@ func (op reluOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 		return out, nil
 	}
 	return doKernel(op, prealloc, inputs,
-		func(out []float32, in []*tensor.Dense) { reluForward(out, in[0].Float32s()) },
+		func(out []float32, in []*tensor.Dense) {
+			x := in[0].Float32s()
+			parallelFor(len(x), 65536, func(from, to int) { simd.ReLU(out[from:to], x[from:to]) })
+		},
 		func(out []float64, in []*tensor.Dense) { reluForward(out, in[0].Float64s()) })
 }
 

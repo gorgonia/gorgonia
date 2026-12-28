@@ -55,3 +55,14 @@ func dots8(h, n int, pa *float32, strideA int, pb *float32, strideB int, sums *[
 		}
 	}
 }
+
+func relu(n int, out, x *float32) {
+	dst := unsafe.Slice(out, n)
+	for i, v := range unsafe.Slice(x, n) {
+		if v > 0 {
+			dst[i] = v
+		} else {
+			dst[i] = 0
+		}
+	}
+}

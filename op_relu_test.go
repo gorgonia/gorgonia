@@ -126,3 +126,31 @@ func TestGroupedConv2d_PointwiseFastPath(t *testing.T) {
 		}
 	}
 }
+
+func TestEagerRelease(t *testing.T) {
+	m := NewEagerMachine(EvalMode())
+	x := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(2, 4), tensor.WithBacking([]float32{-1, 2, -3, 4, 5, -6, 7, -8})))
+
+	// Outside NoGrad, Release must be a no-op.
+	outside, err := Rectify(x)
+	require.NoError(t, err)
+	Release(outside)
+	require.NotNil(t, outside.Value())
+
+	// Inside NoGrad, Release returns the backing slice to m.free so the next op
+	// of the same shape reuses it directly.
+	require.NoError(t, m.NoGrad(func() error {
+		a, err := Rectify(x)
+		require.NoError(t, err)
+		firstBuf := a.Value().(*tensor.Dense).Float32s()
+		Release(a)
+		assert.Nil(t, a.Value())
+
+		b, err := Rectify(x)
+		require.NoError(t, err)
+		secondBuf := b.Value().(*tensor.Dense).Float32s()
+		assert.Equal(t, &firstBuf[0], &secondBuf[0], "expected NoGrad op to reuse released buffer")
+		assert.Equal(t, []float32{0, 2, 0, 4, 5, 0, 7, 0}, secondBuf)
+		return nil
+	}))
+}

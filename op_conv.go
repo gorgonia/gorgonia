@@ -302,17 +302,40 @@ func convForward[T float](op conv2dOp, out []T, in []*tensor.Dense) {
 		return
 	}
 
+	// Tile im2cols along output rows (oh) so the scratch buffer stays L3-cache
+	// sized (~8 MB for float32) instead of allocating 140+ MB on large feature maps.
+	const maxColsElems = 2 << 20
+	stripH := c.oh
+	if rowElems := ks * c.ow; rowElems > 0 && ks*size > maxColsElems {
+		stripH = maxColsElems / rowElems
+		if stripH < 1 {
+			stripH = 1
+		}
+		if stripH > c.oh {
+			stripH = c.oh
+		}
+	}
+
 	parallelFor(c.n*g, 1, func(from, to int) {
 		parInner := c.n*g == 1
-		colsBuf := borrowCols[T](ks * size)
-		cols := (*colsBuf)[:ks*size]
+		colsBuf := borrowCols[T](ks * stripH * c.ow)
 		for i := from; i < to; i++ {
-			im2cols(c, gic, im[i*gic*c.h*c.w:(i+1)*gic*c.h*c.w], cols, parInner)
+			imSlice := im[i*gic*c.h*c.w : (i+1)*gic*c.h*c.w]
 			dst := out[i*goc*size : (i+1)*goc*size]
+			filt := filter[(i%g)*goc*ks : (i%g+1)*goc*ks]
 			if bias != nil {
 				fillChannels(dst, (i%g)*goc, parInner)
 			}
-			gemm(false, false, goc, size, ks, 1, filter[(i%g)*goc*ks:(i%g+1)*goc*ks], cols, beta, dst)
+			for yStart := 0; yStart < c.oh; yStart += stripH {
+				yEnd := yStart + stripH
+				if yEnd > c.oh {
+					yEnd = c.oh
+				}
+				stripSize := (yEnd - yStart) * c.ow
+				cols := (*colsBuf)[:ks*stripSize]
+				im2colsStrip(c, gic, imSlice, cols, yStart, yEnd, parInner)
+				gemmStrided(false, false, goc, stripSize, ks, 1, filt, cols, beta, dst[yStart*c.ow:], size)
+			}
 		}
 		returnCols(colsBuf)
 	})
@@ -427,14 +450,20 @@ func borrowCols[T float](size int) *[]T {
 	var zero T
 	switch any(zero).(type) {
 	case float32:
-		if p, ok := colsPool32.Get().(*[]float32); ok && cap(*p) >= size {
-			return any(p).(*[]T)
+		if p, ok := colsPool32.Get().(*[]float32); ok {
+			if cap(*p) >= size {
+				return any(p).(*[]T)
+			}
+			colsPool32.Put(p)
 		}
 		s := make([]float32, size)
 		return any(&s).(*[]T)
 	default:
-		if p, ok := colsPool64.Get().(*[]float64); ok && cap(*p) >= size {
-			return any(p).(*[]T)
+		if p, ok := colsPool64.Get().(*[]float64); ok {
+			if cap(*p) >= size {
+				return any(p).(*[]T)
+			}
+			colsPool64.Put(p)
 		}
 		s := make([]float64, size)
 		return any(&s).(*[]T)
@@ -453,19 +482,39 @@ func returnCols[T float](buf *[]T) {
 
 // im2cols writes the elements of the image (with ic channels) that each element of the kernel is multiplied with, for all output positions, to a row of cols.
 func im2cols[T float](c convSizes, ic int, im, cols []T, parallel bool) {
-	size := c.oh * c.ow
+	im2colsStrip(c, ic, im, cols, 0, c.oh, parallel)
+}
+
+// im2colsStrip fills cols for output rows [yStart, yEnd).
+func im2colsStrip[T float](c convSizes, ic int, im, cols []T, yStart, yEnd int, parallel bool) {
+	stripH := yEnd - yStart
+	stripSize := stripH * c.ow
 	total := ic * c.kh * c.kw
 	runRange := func(from, to int) {
 		for i := from; i < to; i++ {
 			ch, kr, kc := i/(c.kh*c.kw), i/c.kw%c.kh, i%c.kw
-			row := cols[i*size : (i+1)*size]
-			y0, y1, iy := c.inside(0, kr)
+			row := cols[i*stripSize : (i+1)*stripSize]
+			y0, y1, iy0 := c.inside(0, kr)
 			x0, x1, ix := c.inside(1, kc)
-			clear(row[:y0*c.ow])
-			clear(row[y1*c.ow:])
-			for y := y0; y < y1; y++ {
-				dst := row[y*c.ow : (y+1)*c.ow]
-				src := im[(ch*c.h+iy+(y-y0)*c.stride[0])*c.w:][:c.w]
+
+			// Intersect valid output y-range [y0, y1) with strip [yStart, yEnd).
+			sy0 := y0
+			if sy0 < yStart {
+				sy0 = yStart
+			}
+			sy1 := y1
+			if sy1 > yEnd {
+				sy1 = yEnd
+			}
+			if sy0 >= sy1 {
+				clear(row)
+				continue
+			}
+			clear(row[:(sy0-yStart)*c.ow])
+			clear(row[(sy1-yStart)*c.ow:])
+			for y := sy0; y < sy1; y++ {
+				dst := row[(y-yStart)*c.ow : (y-yStart+1)*c.ow]
+				src := im[(ch*c.h+iy0+(y-y0)*c.stride[0])*c.w:][:c.w]
 				clear(dst[:x0])
 				clear(dst[x1:])
 				if c.stride[1] == 1 {
@@ -479,7 +528,7 @@ func im2cols[T float](c convSizes, ic int, im, cols []T, parallel bool) {
 		}
 	}
 	if parallel {
-		parallelFor(total, grainOf(size/4), runRange)
+		parallelFor(total, grainOf(stripSize/4), runRange)
 		return
 	}
 	runRange(0, total)

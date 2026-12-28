@@ -451,6 +451,45 @@ func batchedMatMul(a, b, c tensor.Tensor, transA, transB, incr bool) (retVal ten
 		c = tensor.New(tensor.Of(a.Dtype()), tensor.WithShape(newShape...), tensor.WithEngine(a.Engine()))
 	}
 
+	// Fast path for float32/float64 dense tensors: run GEMM directly per batch
+	// slice in parallel, avoiding per-batch tensor.Slice/Transpose allocations.
+	if cd, ok := c.(*tensor.Dense); ok && !cd.RequiresIterator() && cd.DataOrder().IsRowMajor() && cd.DataOrder().IsContiguous() &&
+		(a.Dtype() == Float32 || a.Dtype() == Float64) && a.Dtype() == b.Dtype() && a.Dtype() == cd.Dtype() {
+		if ad, errA := rowMajor(a); errA == nil {
+			if bd, errB := rowMajor(b); errB == nil {
+				batch := outer.TotalSize()
+				m, k, n := innerA[0], innerA[1], innerB[1]
+				matA, matB, matC := m*k, k*n, m*n
+				switch a.Dtype() {
+				case Float32:
+					var beta float32
+					if incr {
+						beta = 1
+					}
+					aData, bData, cData := ad.Float32s(), bd.Float32s(), cd.Float32s()
+					parallelFor(batch, 1, func(from, to int) {
+						for i := from; i < to; i++ {
+							gemm(transA, transB, m, n, k, 1, aData[i*matA:(i+1)*matA], bData[i*matB:(i+1)*matB], beta, cData[i*matC:(i+1)*matC])
+						}
+					})
+					return c, nil
+				case Float64:
+					var beta float64
+					if incr {
+						beta = 1
+					}
+					aData, bData, cData := ad.Float64s(), bd.Float64s(), cd.Float64s()
+					parallelFor(batch, 1, func(from, to int) {
+						for i := from; i < to; i++ {
+							gemm(transA, transB, m, n, k, 1, aData[i*matA:(i+1)*matA], bData[i*matB:(i+1)*matB], beta, cData[i*matC:(i+1)*matC])
+						}
+					})
+					return c, nil
+				}
+			}
+		}
+	}
+
 	slices := make([]sli, len(outer))
 	ss := make([]tensor.Slice, len(slices))
 	for i := range slices {

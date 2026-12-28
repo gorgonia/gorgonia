@@ -870,6 +870,7 @@ func (op *maxPoolOp) f32s(batches, channels, outH, outW, inH, inW,
 	}
 
 	totalPlanes := batches * channels
+	is3x3 := op.h == 3 && op.w == 3
 	parallelFor(totalPlanes, 1, func(from, to int) {
 		for plane := from; plane < to; plane++ {
 			inPlane := inData[plane*inStride:]
@@ -877,11 +878,68 @@ func (op *maxPoolOp) f32s(batches, channels, outH, outW, inH, inW,
 			maskPlane := maskData[plane*maskStride:]
 
 			for ph := 0; ph < outH; ph++ {
-				hStart := ph*op.strideH - padH
-				hEnd := minInt(hStart+op.h, inH)
-				hStart = maxInt(hStart, 0)
+				hStartRaw := ph*op.strideH - padH
 				outRow := ph * outW
 
+				if is3x3 && hStartRaw >= 0 && hStartRaw+3 <= inH {
+					r0 := hStartRaw * inW
+					r1 := r0 + inW
+					r2 := r1 + inW
+					for pw := 0; pw < outW; pw++ {
+						wStartRaw := pw*op.strideW - padW
+						if wStartRaw >= 0 && wStartRaw+3 <= inW {
+							maxVal := inPlane[r0+wStartRaw]
+							maxIdx := r0 + wStartRaw
+							if v := inPlane[r0+wStartRaw+1]; v > maxVal {
+								maxVal, maxIdx = v, r0+wStartRaw+1
+							}
+							if v := inPlane[r0+wStartRaw+2]; v > maxVal {
+								maxVal, maxIdx = v, r0+wStartRaw+2
+							}
+							if v := inPlane[r1+wStartRaw]; v > maxVal {
+								maxVal, maxIdx = v, r1+wStartRaw
+							}
+							if v := inPlane[r1+wStartRaw+1]; v > maxVal {
+								maxVal, maxIdx = v, r1+wStartRaw+1
+							}
+							if v := inPlane[r1+wStartRaw+2]; v > maxVal {
+								maxVal, maxIdx = v, r1+wStartRaw+2
+							}
+							if v := inPlane[r2+wStartRaw]; v > maxVal {
+								maxVal, maxIdx = v, r2+wStartRaw
+							}
+							if v := inPlane[r2+wStartRaw+1]; v > maxVal {
+								maxVal, maxIdx = v, r2+wStartRaw+1
+							}
+							if v := inPlane[r2+wStartRaw+2]; v > maxVal {
+								maxVal, maxIdx = v, r2+wStartRaw+2
+							}
+							poolIndex := outRow + pw
+							outPlane[poolIndex] = maxVal
+							maskPlane[poolIndex] = maxIdx
+							continue
+						}
+						wStart := maxInt(wStartRaw, 0)
+						wEnd := minInt(wStartRaw+3, inW)
+						maxVal := float32(-maxFloat32)
+						maxIdx := -1
+						for _, rb := range [3]int{r0, r1, r2} {
+							for wi := wStart; wi < wEnd; wi++ {
+								i := rb + wi
+								if v := inPlane[i]; v > maxVal {
+									maxVal, maxIdx = v, i
+								}
+							}
+						}
+						poolIndex := outRow + pw
+						outPlane[poolIndex] = maxVal
+						maskPlane[poolIndex] = maxIdx
+					}
+					continue
+				}
+
+				hEnd := minInt(hStartRaw+op.h, inH)
+				hStart := maxInt(hStartRaw, 0)
 				for pw := 0; pw < outW; pw++ {
 					wStart := pw*op.strideW - padW
 					wEnd := minInt(wStart+op.w, inW)

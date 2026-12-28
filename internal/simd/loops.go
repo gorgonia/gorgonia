@@ -79,3 +79,19 @@ func GELUDiff(out, x, g []float32) {
 		copy(out[n:], tmp[:])
 	}
 }
+
+// ReLU computes out[i] = max(x[i], 0).
+func ReLU(out, x []float32) {
+	out = out[:len(x)]
+	n := len(x) &^ 3
+	if n > 0 {
+		relu(n, &out[0], &x[0])
+	}
+	for i := n; i < len(x); i++ {
+		if x[i] > 0 {
+			out[i] = x[i]
+		} else {
+			out[i] = 0
+		}
+	}
+}

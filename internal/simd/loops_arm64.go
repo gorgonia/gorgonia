@@ -27,3 +27,8 @@ func geluDiff(n int, out, x, grad *float32)
 //
 //go:noescape
 func dots8(h, n int, a *float32, strideA int, b *float32, strideB int, sums *[8]float32)
+
+// relu needs n to be a positive multiple of 4.
+//
+//go:noescape
+func relu(n int, out, x *float32)

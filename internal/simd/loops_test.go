@@ -109,6 +109,32 @@ func TestGELU(t *testing.T) {
 	}
 }
 
+func TestReLU(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	for n := 0; n < 70; n++ {
+		x := random(r, n)
+		out := make([]float32, n+3)
+		for i := range out {
+			out[i] = -99
+		}
+		ReLU(out[:n], x)
+		for i, v := range x {
+			want := v
+			if want < 0 {
+				want = 0
+			}
+			if out[i] != want {
+				t.Fatalf("n=%d i=%d: want %v, got %v", n, i, want, out[i])
+			}
+		}
+		for i := n; i < len(out); i++ {
+			if out[i] != -99 {
+				t.Fatalf("n=%d: wrote past end at %d", n, i)
+			}
+		}
+	}
+}
+
 func BenchmarkLoops(b *testing.B) {
 	r := rand.New(rand.NewSource(1))
 	x, y, out := random(r, 4096), random(r, 4096), make([]float32, 4096)

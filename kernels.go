@@ -183,6 +183,11 @@ func shapesOf(op Op, inputs []DimSizer) ([]tensor.Shape, error) {
 
 // gemm computes c = αab + βc with the BLAS that is in use. The matrices are contiguous: a is m×k (after transposition), b is k×n and c is m×n.
 func gemm[T float](transA, transB bool, m, n, k int, alpha T, a, b []T, beta T, c []T) {
+	gemmStrided(transA, transB, m, n, k, alpha, a, b, beta, c, n)
+}
+
+// gemmStrided is like gemm, with explicit row stride ldc (>= n) for c.
+func gemmStrided[T float](transA, transB bool, m, n, k int, alpha T, a, b []T, beta T, c []T, ldc int) {
 	if m == 0 || n == 0 {
 		return
 	}
@@ -195,9 +200,9 @@ func gemm[T float](transA, transB bool, m, n, k int, alpha T, a, b []T, beta T, 
 	}
 	switch c := any(c).(type) {
 	case []float32:
-		whichblas.Sgemm(tA, tB, m, n, k, float32(alpha), any(a).([]float32), lda, any(b).([]float32), ldb, float32(beta), c, n)
+		whichblas.Sgemm(tA, tB, m, n, k, float32(alpha), any(a).([]float32), lda, any(b).([]float32), ldb, float32(beta), c, ldc)
 	case []float64:
-		whichblas.Dgemm(tA, tB, m, n, k, float64(alpha), any(a).([]float64), lda, any(b).([]float64), ldb, float64(beta), c, n)
+		whichblas.Dgemm(tA, tB, m, n, k, float64(alpha), any(a).([]float64), lda, any(b).([]float64), ldb, float64(beta), c, ldc)
 	}
 }
 

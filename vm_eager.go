@@ -326,9 +326,49 @@ type eagerBufKey struct {
 	size [4]int
 }
 
-// do executes the op of n, reusing memory from the previous call to Backward if it can.
+// Release returns the backing tensors of dead intermediate nodes to their
+// EagerMachine's reuse pool during NoGrad inference. It is a no-op for nodes
+// not belonging to an EagerMachine, outside NoGrad, or requiring gradients.
+func Release(nodes ...*Node) {
+	for _, n := range nodes {
+		if n != nil && n.g != nil && n.g.eager != nil {
+			n.g.eager.Release(n)
+		}
+	}
+}
+
+// Release returns the backing tensors of dead intermediate nodes to the
+// machine's reuse pool during NoGrad inference so subsequent ops of the same
+// shape and dtype reuse their memory without allocating. Nodes that require
+// gradients, scalars, non-contiguous views, or nil nodes are ignored.
+// Callers must not read a released node's value afterward.
+func (m *EagerMachine) Release(nodes ...*Node) {
+	if !m.noGrad || m.inBackward {
+		return
+	}
+	for _, n := range nodes {
+		if n == nil || n.requiresGrad || n.IsScalar() {
+			continue
+		}
+		t, ok := n.boundTo.(*tensor.Dense)
+		if !ok || t.Shape().Dims() > 4 || t.RequiresIterator() || !t.DataOrder().IsRowMajor() || !t.DataOrder().IsContiguous() {
+			continue
+		}
+		shape := t.Shape()
+		key := eagerBufKey{dt: t.Dtype(), dims: shape.Dims()}
+		copy(key.size[:], shape)
+		if m.free == nil {
+			m.free = make(map[eagerBufKey][]Value)
+		}
+		m.free[key] = append(m.free[key], t)
+		n.boundTo = nil
+	}
+}
+
+// do executes the op of n, reusing memory from m.free when available.
 func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
-	if !m.inBackward || n.IsScalar() || n.shape.Dims() > 4 {
+	reusePool := m.inBackward || (m.noGrad && len(m.free) > 0)
+	if !reusePool || n.IsScalar() || n.shape.Dims() > 4 {
 		return n.op.Do(inputs...)
 	}
 
@@ -339,9 +379,11 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 	case elemBinOp:
 		op = o
 	case linAlgBinOp:
-		if o.āBinaryOperator != matMulOperator {
+		if o.āBinaryOperator != matMulOperator && o.āBinaryOperator != batchedMatMulOperator {
 			return n.op.Do(inputs...)
 		}
+		op = o
+	case *softmaxOp:
 		op = o
 	case ownsResult:
 		op = o
@@ -366,8 +408,10 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	if t, ok := v.(*tensor.Dense); ok && t.Dtype() == key.dt && t.Shape().Eq(n.shape) {
-		m.used = append(m.used, v)
+	if m.inBackward {
+		if t, ok := v.(*tensor.Dense); ok && t.Dtype() == key.dt && t.Shape().Eq(n.shape) {
+			m.used = append(m.used, v)
+		}
 	}
 	return v, nil
 }

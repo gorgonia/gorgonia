@@ -382,3 +382,36 @@ columns:
 	FADDP(22, 20, 17)
 	VST1 [V16.S4, V17.S4], (R6)
 	RET
+
+// func relu(n int, out, x *float32)
+TEXT ·relu(SB), NOSPLIT, $0-24
+	MOVD n+0(FP), R0
+	MOVD out+8(FP), R1
+	MOVD x+16(FP), R2
+	VEOR V16.B16, V16.B16, V16.B16
+	SUBS $16, R0
+	BLT  relu_tail4
+
+relu_loop16:
+	VLD1.P 64(R2), [V0.S4, V1.S4, V2.S4, V3.S4]
+	FMAX(0, 16, 0)
+	FMAX(1, 16, 1)
+	FMAX(2, 16, 2)
+	FMAX(3, 16, 3)
+	VST1.P [V0.S4, V1.S4, V2.S4, V3.S4], 64(R1)
+	SUBS $16, R0
+	BGE  relu_loop16
+
+relu_tail4:
+	ADDS $12, R0
+	BLT  relu_done
+
+relu_loop4:
+	VLD1.P 16(R2), [V0.S4]
+	FMAX(0, 16, 0)
+	VST1.P [V0.S4], 16(R1)
+	SUBS $4, R0
+	BGE  relu_loop4
+
+relu_done:
+	RET
