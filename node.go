@@ -57,6 +57,7 @@ type Node struct {
 	unchanged     bool // has this node been modified
 	isStmt        bool // is this a statement node
 	ofInterest    bool // is this node of particular interest? (for debugging)
+	requiresGrad  bool // should gradients flow to this node? (only used by *EagerMachine)
 }
 
 // NodeConsOpt is a function that provides construction options for any Node.
@@ -428,6 +429,7 @@ func (n *Node) Clone() (retVal interface{}) {
 	n2.unchanged = n.unchanged
 	n2.isStmt = n.isStmt
 	n2.ofInterest = n.ofInterest
+	n2.requiresGrad = n.requiresGrad
 	return n2
 }
 
@@ -805,7 +807,7 @@ func (n *Node) fixChildren() {
 }
 
 func (n *Node) fixEdges() {
-	if n.g == nil {
+	if n.g == nil || n.g.eager != nil {
 		return
 	}
 

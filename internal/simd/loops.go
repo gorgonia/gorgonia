@@ -1,0 +1,81 @@
+// Package simd has loops over float32s that use vector instructions on arm64. On other architectures they are written in Go.
+package simd
+
+// Dot returns the inner product of a and b. b has to be at least as long as a.
+func Dot(a, b []float32) float32 {
+	if len(a) == 0 {
+		return 0
+	}
+	b = b[:len(a)]
+	return dot(len(a), &a[0], &b[0])
+}
+
+// Correlate computes out[x] = init + Σ w[r*kw+c]·in[r*stride+x+c] for each x, where r < kh and c < kw.
+// This is a row of the convolution of a single channel, with a kernel of kh×kw.
+func Correlate(out, in []float32, stride int, w []float32, kh, kw int, init float32) {
+	if len(out) == 0 {
+		return
+	}
+	if kh < 1 || kw < 1 || len(w) < kh*kw || len(in) < (kh-1)*stride+len(out)+kw-1 {
+		panic("simd: slices are too short")
+	}
+	if Available && len(out) >= 4 {
+		correlate(len(out), &out[0], &in[0], stride, &w[0], kh, kw, init)
+		return
+	}
+	for x := range out {
+		sum := init
+		for r := 0; r < kh; r++ {
+			row := in[r*stride+x:][:kw]
+			for c, v := range w[r*kw:][:kw] {
+				sum += v * row[c]
+			}
+		}
+		out[x] = sum
+	}
+}
+
+// Dots8 returns Σ a[y*strideA+x+i]·b[y*strideB+x], where y < h and x < n, for each i < 8. n has to be a multiple of 4.
+//
+// The gradient of the kernel of a convolution of a single channel is made up of these sums.
+func Dots8(h, n int, a []float32, strideA int, b []float32, strideB int) (sums [8]float32) {
+	if h < 1 || n < 1 {
+		return sums
+	}
+	if n%4 != 0 || len(a) < (h-1)*strideA+n+7 || len(b) < (h-1)*strideB+n {
+		panic("simd: slices are too short, or n is not a multiple of 4")
+	}
+	dots8(h, n, &a[0], strideA, &b[0], strideB, &sums)
+	return sums
+}
+
+// GELU computes out = x·Φ(x), where Φ is the cumulative distribution function of the normal distribution.
+func GELU(out, x []float32) {
+	out = out[:len(x)]
+	n := len(x) &^ 3
+	if n > 0 {
+		gelu(n, &out[0], &x[0])
+	}
+	if n < len(x) {
+		var in, tmp [4]float32
+		copy(in[:], x[n:])
+		gelu(4, &tmp[0], &in[0])
+		copy(out[n:], tmp[:])
+	}
+}
+
+// GELUDiff computes out = g·(Φ(x) + x·φ(x)), the gradient of the input of GELU, from the gradient g of its output.
+func GELUDiff(out, x, g []float32) {
+	out, g = out[:len(x)], g[:len(x)]
+	n := len(x) &^ 3
+	if n > 0 {
+		geluDiff(n, &out[0], &x[0], &g[0])
+	}
+	if n < len(x) {
+		var in, grad, tmp [4]float32
+		copy(in[:], x[n:])
+		copy(grad[:], g[n:])
+		geluDiff(4, &tmp[0], &in[0], &grad[0])
+		copy(out[n:], tmp[:])
+	}
+}

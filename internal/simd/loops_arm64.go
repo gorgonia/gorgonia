@@ -1,0 +1,29 @@
+//go:build arm64 && !noasm
+
+package simd
+
+// Available is true if the loops are in assembly.
+const Available = true
+
+//go:noescape
+func dot(n int, a, b *float32) float32
+
+// correlate needs n >= 4.
+//
+//go:noescape
+func correlate(n int, out, in *float32, stride int, w *float32, kh, kw int, init float32)
+
+// gelu needs n to be a positive multiple of 4.
+//
+//go:noescape
+func gelu(n int, out, x *float32)
+
+// geluDiff needs n to be a positive multiple of 4.
+//
+//go:noescape
+func geluDiff(n int, out, x, grad *float32)
+
+// dots8 needs h to be positive, and n to be a positive multiple of 4.
+//
+//go:noescape
+func dots8(h, n int, a *float32, strideA int, b *float32, strideB int, sums *[8]float32)

@@ -425,6 +425,8 @@ func (*testBLASImplementation) Dgemm(tA blas.Transpose, tB blas.Transpose, m int
 }
 func TestUse(t *testing.T) {
 	blasI := &testBLASImplementation{}
+	old := WhichBLAS()
+	t.Cleanup(func() { Use(old) }) // the other tests use the default BLAS
 	Use(blasI)
 	g := NewGraph()
 	x := NodeFromAny(g, tensor.New(

@@ -140,6 +140,7 @@ func UniformRandomNode(g *ExprGraph, dt tensor.Dtype, low, high float64, shape .
 	}
 
 	retVal := NewUniqueNode(WithType(t), WithOp(op), In(g), WithShape(shape...))
+	mustExecEager(retVal)
 	return retVal
 }
 
@@ -158,6 +159,7 @@ func GaussianRandomNode(g *ExprGraph, dt tensor.Dtype, mean, stdev float64, shap
 	}
 
 	retVal := NewUniqueNode(WithType(t), WithOp(op), In(g), WithShape(shape...))
+	mustExecEager(retVal)
 	return retVal
 }
 
@@ -179,6 +181,7 @@ func BinomialRandomNode(g *ExprGraph, dt tensor.Dtype, trials, prob float64, sha
 	}
 
 	retVal := NewUniqueNode(WithType(t), WithOp(op), In(g), WithShape(shape...))
+	mustExecEager(retVal)
 	return retVal
 }
 
@@ -212,6 +215,10 @@ func Grad(cost *Node, WRTs ...*Node) (retVal Nodes, err error) {
 	symdiffLogf("Cost:%v", cost)
 	if !cost.IsScalar() {
 		return nil, errors.Errorf("Expected Cost to be a scalar. Got %v instead", cost)
+	}
+
+	if cost.g != nil && cost.g.eager != nil {
+		return cost.g.eager.Grad(cost, WRTs...)
 	}
 
 	for i, n := range WRTs {
@@ -300,6 +307,9 @@ func UnsafeLet(n *Node, be interface{}) error {
 //		a = b
 // where a and b are both variables
 func Set(a, b *Node) (retVal *Node) {
+	if a.g != nil && a.g.eager != nil {
+		panic("Set() is not supported by EagerMachine. Use Let() instead")
+	}
 	op := letOp{}
 	name := fmt.Sprintf("%v %s %v", a, op, b)
 	return NewUniqueNode(WithOp(op), WithChildren(Nodes{a, b}), WithName(name), In(a.g))
@@ -314,5 +324,6 @@ func Read(n *Node, into *Value) (retVal *Node) {
 	retVal = NewUniqueNode(WithOp(op), WithChildren(Nodes{n}), WithName(name), In(n.g))
 	retVal.op = op // this ensures the correct pointer is written
 	retVal.name = name
+	mustExecEager(retVal)
 	return
 }

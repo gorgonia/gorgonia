@@ -42,6 +42,10 @@ func walkGraph(start *Node, ch chan *Node, walked NodeSet) {
 //
 // see https://godoc.org/gonum.org/v1/gonum/graph/topo#SortStabilized for more info
 func Sort(g *ExprGraph) (sorted Nodes, err error) {
+	if g.eager != nil {
+		return nil, errors.New("The graph of an EagerMachine is executed as it is built. It cannot be sorted, compiled, or run by another VM")
+	}
+
 	var sortedNodes []graph.Node
 	// if sortedNodes, err = topo.Sort(g); err != nil {
 	if sortedNodes, err = topo.SortStabilized(g, reverseLexical); err != nil {
