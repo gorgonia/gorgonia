@@ -121,7 +121,13 @@ func TestMetal_ops(t *testing.T) {
 		{"mean", [][]int{{4, 9, 8, 5}}, func(in Nodes) (*Node, error) { return Mean(in[0], 1, 2) }},
 		{"sum, first axis", [][]int{{400, 5}}, func(in Nodes) (*Node, error) { return Sum(in[0], 0) }},
 		{"sum, last axis", [][]int{{7, 50}}, func(in Nodes) (*Node, error) { return Sum(in[0], 1) }},
-		{"on the CPU in between", [][]int{{6, 7}}, func(in Nodes) (*Node, error) { return GELU(Must(SoftMax(Must(GELU(in[0]))))) }},
+		{"softmax", [][]int{{8, 65}}, func(in Nodes) (*Node, error) { return SoftMax(in[0]) }},
+		{"softmax inner axis", [][]int{{3, 7, 5}}, func(in Nodes) (*Node, error) { return SoftMax(in[0], 1) }},
+		{"log softmax", [][]int{{8, 65}}, func(in Nodes) (*Node, error) { return LogSoftMax(in[0]) }},
+		{"log softmax inner axis", [][]int{{3, 7, 5}}, func(in Nodes) (*Node, error) { return LogSoftMax(in[0], 1) }},
+		{"on the CPU in between", [][]int{{2, 3, 6, 6}}, func(in Nodes) (*Node, error) {
+			return GELU(Must(MaxPool2D(Must(GELU(in[0])), tensor.Shape{2, 2}, []int{0, 0}, []int{2, 2})))
+		}},
 		{"reshape", [][]int{{6, 8}}, func(in Nodes) (*Node, error) { return GELU(Must(Reshape(Must(GELU(in[0])), tensor.Shape{4, 12}))) }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -154,7 +160,7 @@ func TestMetal_ops(t *testing.T) {
 					requireNear(t, want, got, fmt.Sprintf("gradient of input %d", i))
 				}
 				for op := range m.device.(*metalDevice).onCPU {
-					require.NotRegexp(t, "conv|layerNorm|linear|linAlg|gelu|elemUnary|transpose", op)
+					require.NotRegexp(t, "conv|layerNorm|linear|linAlg|gelu|elemUnary|softmax|transpose", op)
 				}
 				if c.name == "relu" || c.name == "add, sub, mul, div" {
 					require.Zero(t, m.device.(*metalDevice).onCPU["gorgonia.elemBinOp"])
@@ -183,6 +189,28 @@ func TestMetal_stochasticDepth(t *testing.T) {
 		require.Equal(t, x.Value().Data().([]float32)[i*15]*g, y.Value().Data().([]float32)[i*15])
 	}
 	require.True(t, skipped > 10 && skipped < 54, "%d skipped", skipped)
+}
+
+func TestMetal_powAndScalarLeft(t *testing.T) {
+	base := tensor.New(tensor.WithShape(5), tensor.WithBacking([]float32{-2, -1, 0, 1, 2}))
+	exp := tensor.New(tensor.WithShape(5), tensor.WithBacking([]float32{2, 3, 2, 0, 3}))
+
+	run := func(m *EagerMachine) (Value, Value, Value) {
+		a := NodeFromAny(m.Graph(), base.Clone())
+		b := NodeFromAny(m.Graph(), exp.Clone())
+		p1 := Must(Pow(a, b))
+		p2 := Must(Sub(NewConstant(float32(5)), a))
+		p3 := Must(Pow(NewConstant(float32(2)), b))
+		return p1.Value(), p2.Value(), p3.Value()
+	}
+	w1, w2, w3 := run(NewEagerMachine())
+	m := newMetalMachine(t)
+	defer m.Close()
+	g1, g2, g3 := run(m)
+	requireNear(t, w1, g1, "pow tt")
+	requireNear(t, w2, g2, "sub scalar left")
+	requireNear(t, w3, g3, "pow scalar left")
+	require.Empty(t, m.device.(*metalDevice).onCPU)
 }
 
 func TestMetal_comparisons(t *testing.T) {
@@ -424,4 +452,124 @@ func TestMetal_resetAndClose(t *testing.T) {
 	require.Error(t, err)
 	err = m.ToDevice(NodeFromAny(m.Graph(), randomF32(3, 8, 8)))
 	require.Error(t, err)
+}
+
+func TestMetal_crossEntropy(t *testing.T) {
+	targets := tensor.New(tensor.WithShape(6), tensor.WithBacking([]int{0, 3, 17, 64, 12, 69}))
+	for _, smoothing := range []float64{0, 0.1} {
+		t.Run(fmt.Sprintf("smoothing=%v", smoothing), func(t *testing.T) {
+			run := func(m *EagerMachine, move bool) (Value, Value) {
+				logits := NodeFromAny(m.Graph(), randomF32(42, 6, 70), RequiresGrad())
+				if move {
+					require.NoError(t, m.ToDevice(logits))
+				}
+				tgt := NodeFromAny(m.Graph(), targets.Clone())
+				loss, err := CrossEntropy(logits, tgt, smoothing)
+				require.NoError(t, err)
+				require.NoError(t, m.Backward(loss))
+				g, err := logits.Grad()
+				require.NoError(t, err)
+				return loss.Value(), g
+			}
+			wantLoss, wantGrad := run(NewEagerMachine(), false)
+			for _, move := range []bool{false, true} {
+				m := newMetalMachine(t)
+				defer m.Close()
+				gotLoss, gotGrad := run(m, move)
+				requireNear(t, wantLoss, gotLoss, "loss")
+				requireNear(t, wantGrad, gotGrad, "grad")
+				for op := range m.device.(*metalDevice).onCPU {
+					require.NotRegexp(t, "crossEntropy", op)
+				}
+			}
+		})
+	}
+
+	// Out-of-range target returns a clean error on Metal, just like CPU.
+	m := newMetalMachine(t)
+	defer m.Close()
+	logits := NodeFromAny(m.Graph(), randomF32(1, 2, 4), RequiresGrad())
+	badTargets := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(2), tensor.WithBacking([]int{0, 4})))
+	_, err := CrossEntropy(logits, badTargets, 0)
+	require.Error(t, err)
+}
+
+func TestMetal_adamW(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []SolverOpt
+		move bool
+	}{
+		{"default moved", []SolverOpt{WithLearnRate(0.1), WithWeightDecay(0.05)}, true},
+		{"default cpu weights", []SolverOpt{WithLearnRate(0.1), WithWeightDecay(0.05)}, false},
+		{"all options moved", []SolverOpt{WithLearnRate(0.1), WithWeightDecay(0.05), WithL1Reg(0.3), WithL2Reg(0.2), WithBatchSize(4), WithClip(1.5)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := func(m *EagerMachine, move bool) (Value, Value, int) {
+				p := NodeFromAny(m.Graph(), randomF32(1, 32, 16), RequiresGrad())
+				q := NodeFromAny(m.Graph(), randomF32(2, 32), RequiresGrad())
+				if move {
+					require.NoError(t, m.ToDevice(p, q))
+				}
+				s := NewAdamW(tc.opts...)
+				x := NodeFromAny(m.Graph(), randomF32(3, 8, 16))
+				if move {
+					require.NoError(t, m.ToDevice(x))
+				}
+				var syncsDuringStep int
+				for i := 0; i < 5; i++ {
+					y := Must(GELU(Must(Linear(x, p, q))))
+					loss := Must(Sum(Must(Square(y))))
+					var before int
+					if d, ok := m.device.(*metalDevice); ok {
+						before = d.Syncs
+					}
+					require.NoError(t, m.Backward(loss))
+					require.NoError(t, s.Step(NodesToValueGrads(Nodes{p, q})))
+					if d, ok := m.device.(*metalDevice); ok {
+						syncsDuringStep += d.Syncs - before
+					}
+				}
+				return p.Value(), q.Value(), syncsDuringStep
+			}
+			wantP, wantQ, _ := run(NewEagerMachine(), false)
+			m := newMetalMachine(t)
+			defer m.Close()
+			gotP, gotQ, syncs := run(m, tc.move)
+			requireNear(t, wantP, gotP, "p")
+			requireNear(t, wantQ, gotQ, "q")
+			if tc.move {
+				// Backward + AdamW.Step stay completely asynchronous on GPU when weights are on Metal.
+				require.Zero(t, syncs)
+			}
+		})
+	}
+
+	// Verify GPU gradient accumulation and ZeroGrad on Metal.
+	m := newMetalMachine(t)
+	defer m.Close()
+	w := NodeFromAny(m.Graph(), randomF32(7, 8, 8), RequiresGrad())
+	require.NoError(t, m.ToDevice(w))
+	loss := Must(Sum(Must(Square(w))))
+	require.NoError(t, m.Backward(loss))
+	require.NoError(t, m.Backward(loss))
+	g, err := w.Grad()
+	require.NoError(t, err)
+	wv, gv := w.Value().Data().([]float32), g.Data().([]float32)
+	for i := range wv {
+		require.InDelta(t, 4*wv[i], gv[i], 1e-4)
+	}
+	m.ZeroGrad(w)
+	g, err = w.Grad()
+	require.NoError(t, err)
+	for _, v := range g.Data().([]float32) {
+		require.Zero(t, v)
+	}
+
+	// After Close, AdamW.Step surfaces the closed device error without changing weights.
+	before := append([]float32(nil), w.Value().Data().([]float32)...)
+	require.NoError(t, m.Backward(loss))
+	require.NoError(t, m.Close())
+	require.Error(t, NewAdamW().Step([]ValueGrad{w}))
+	require.Equal(t, before, w.value().Data().([]float32))
 }

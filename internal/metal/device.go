@@ -306,7 +306,7 @@ func (d *Device) ref(a []float32) C.metal_ref {
 // Params are the numbers that are passed to a kernel.
 type Params struct {
 	U [20]uint32
-	F [4]float32
+	F [12]float32
 }
 
 // Run queues a kernel, which is executed for each point of the grid.
@@ -396,6 +396,20 @@ func (d *Device) countLocked() {
 	if d.queued++; d.queued%batchSize == 0 {
 		C.metal_commit(d.q.ptr)
 	}
+}
+
+// Err returns any error already recorded by the device without waiting for queued work.
+func (d *Device) Err() error {
+	if d.err != nil {
+		return d.err
+	}
+	d.mu.Lock()
+	closed := d.closed
+	d.mu.Unlock()
+	if closed {
+		return errClosed
+	}
+	return nil
 }
 
 // Sync waits until everything that was queued is finished. After an error, the values are undefined, and it's returned by all later calls.

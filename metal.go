@@ -4,6 +4,7 @@ package gorgonia
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/pkg/errors"
 	"gorgonia.org/gorgonia/internal/metal"
@@ -30,7 +31,8 @@ type metalDevice struct {
 	onCPU map[string]int // how often each type of op was executed by the CPU instead
 }
 
-func (d *metalDevice) sync() error { return d.Sync() }
+func (d *metalDevice) sync() error    { return d.Sync() }
+func (d *metalDevice) lastErr() error { return d.Device.Err() }
 
 func (d *metalDevice) reset() {
 	d.recycle()
@@ -68,6 +70,22 @@ func (d *metalDevice) move(v Value) (Value, error) {
 }
 
 func (d *metalDevice) do(n *Node, inputs []Value, inBackward bool) (Value, error) {
+	switch op := n.op.(type) {
+	case crossEntropyOp:
+		v, ok, err := d.crossEntropy(op, inputs)
+		if err != nil || ok {
+			return v, err
+		}
+		d.onCPU[fmt.Sprintf("%T", n.op)]++
+		return nil, nil
+	case crossEntropyDiffOp:
+		v, ok, err := d.crossEntropyDiff(op, inputs, inBackward)
+		if err != nil || ok {
+			return v, err
+		}
+		d.onCPU[fmt.Sprintf("%T", n.op)]++
+		return nil, nil
+	}
 	k := metalKernel{d: d.Device, shape: n.shape}
 	defer k.freeTemporary()
 	if !k.accept(inputs) || !k.run(n.op) {
@@ -83,6 +101,223 @@ func (d *metalDevice) do(n *Node, inputs []Value, inBackward bool) (Value, error
 		d.used = append(d.used, k.out)
 	}
 	return tensor.New(tensor.WithShape(n.shape.Clone()...), tensor.WithBacking(k.out)), nil
+}
+
+func (d *metalDevice) crossEntropyInputs(inputs []Value) (logitsBuf, targetsBuf []float32, n, c int, temp [][]float32, ok bool, err error) {
+	if len(inputs) < 2 {
+		return
+	}
+	lt, okL := inputs[0].(*tensor.Dense)
+	tt, okT := inputs[1].(*tensor.Dense)
+	if !okL || !okT || lt.Dtype() != tensor.Float32 || tt.Dtype() != tensor.Int {
+		return
+	}
+	if lt.Shape().Dims() != 2 || tt.Shape().Dims() != 1 || lt.Shape()[0] != tt.Shape()[0] || lt.Size() == 0 {
+		return
+	}
+	if lt.RequiresIterator() || !lt.DataOrder().IsRowMajor() || !lt.DataOrder().IsContiguous() || tt.RequiresIterator() {
+		return
+	}
+	n, c = lt.Shape()[0], lt.Shape()[1]
+	targets := tt.Ints()
+	tBits := make([]float32, n)
+	for i, cls := range targets {
+		if cls < 0 || cls >= c {
+			return nil, nil, 0, 0, nil, false, errors.Errorf("The target of sample %d is class %d, but there are %d classes", i, cls, c)
+		}
+		tBits[i] = math.Float32frombits(uint32(cls))
+	}
+
+	logitsBuf = lt.Float32s()
+	if !d.Has(logitsBuf) {
+		b, aerr := d.Alloc(len(logitsBuf), true)
+		if aerr != nil {
+			return nil, nil, 0, 0, nil, false, aerr
+		}
+		copy(b, logitsBuf)
+		logitsBuf = b
+		temp = append(temp, b)
+	}
+	targetsBuf, err = d.Alloc(n, true)
+	if err != nil {
+		for _, t := range temp {
+			d.Free(t)
+		}
+		return nil, nil, 0, 0, nil, false, err
+	}
+	copy(targetsBuf, tBits)
+	temp = append(temp, targetsBuf)
+	return logitsBuf, targetsBuf, n, c, temp, true, nil
+}
+
+func (d *metalDevice) crossEntropy(op crossEntropyOp, inputs []Value) (Value, bool, error) {
+	logitsBuf, targetsBuf, n, c, temp, ok, err := d.crossEntropyInputs(inputs)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	defer func() {
+		for _, t := range temp {
+			d.Free(t)
+		}
+	}()
+	rowLosses, err := d.Alloc(n, false)
+	if err != nil {
+		return nil, false, err
+	}
+	defer d.Free(rowLosses)
+
+	var p metal.Params
+	p.U[0] = uint32(c)
+	p.F[0] = float32(op.smoothing)
+	d.RunRows("cross_entropy", p, n, logitsBuf, targetsBuf, rowLosses)
+	if err := d.Sync(); err != nil {
+		return nil, false, err
+	}
+	var sum float64
+	for _, v := range rowLosses {
+		sum += float64(v)
+	}
+	return NewF32(float32(sum / float64(n))), true, nil
+}
+
+func (d *metalDevice) crossEntropyDiff(op crossEntropyDiffOp, inputs []Value, inBackward bool) (Value, bool, error) {
+	if len(inputs) != 3 {
+		return nil, false, nil
+	}
+	gradVal, okG := inputs[2].Data().(float32)
+	if !okG {
+		return nil, false, nil
+	}
+	logitsBuf, targetsBuf, n, c, temp, ok, err := d.crossEntropyInputs(inputs)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	defer func() {
+		for _, t := range temp {
+			d.Free(t)
+		}
+	}()
+	out, err := d.Alloc(n*c, false)
+	if err != nil {
+		return nil, false, err
+	}
+	var p metal.Params
+	p.U[0] = uint32(c)
+	p.F[0] = float32(float64(gradVal) / float64(n))
+	p.F[1] = float32(op.of.smoothing)
+	d.RunRows("cross_entropy_diff", p, n, logitsBuf, targetsBuf, out)
+	if err := d.Device.Err(); err != nil {
+		d.Free(out)
+		return nil, false, err
+	}
+	if inBackward {
+		d.used = append(d.used, out)
+	}
+	return tensor.New(tensor.WithShape(n, c), tensor.WithBacking(out)), true, nil
+}
+
+func (d *metalDevice) accumulateGrad(dst, grad Value) (Value, error) {
+	gt, ok := grad.(*tensor.Dense)
+	if !ok || gt.Dtype() != tensor.Float32 || gt.Size() == 0 || gt.RequiresIterator() || !gt.DataOrder().IsRowMajor() || !gt.DataOrder().IsContiguous() {
+		return nil, nil
+	}
+	ga := gt.Float32s()
+	if !d.Has(ga) {
+		return nil, nil
+	}
+	var p metal.Params
+	if dst == nil {
+		out, err := d.Alloc(len(ga), false)
+		if err != nil {
+			return nil, err
+		}
+		d.Run("copy_buf", p, len(ga), 1, 1, ga, out)
+		return tensor.New(tensor.WithShape(gt.Shape().Clone()...), tensor.WithBacking(out)), nil
+	}
+	dt, ok := dst.(*tensor.Dense)
+	if !ok || dt.Dtype() != tensor.Float32 || dt.Size() != gt.Size() || dt.RequiresIterator() || !dt.DataOrder().IsRowMajor() || !dt.DataOrder().IsContiguous() {
+		return nil, nil
+	}
+	da := dt.Float32s()
+	if !d.Has(da) {
+		return nil, nil
+	}
+	d.Run("add_inplace", p, len(da), 1, 1, da, ga)
+	return dt, nil
+}
+
+func (d *metalDevice) zeroGrad(v Value) bool {
+	t, ok := v.(*tensor.Dense)
+	if !ok || t.Dtype() != tensor.Float32 || t.Size() == 0 || t.RequiresIterator() || !t.DataOrder().IsRowMajor() || !t.DataOrder().IsContiguous() {
+		return false
+	}
+	a := t.Float32s()
+	if !d.Has(a) {
+		return false
+	}
+	d.Run("zero_buf", metal.Params{}, len(a), 1, 1, a)
+	return true
+}
+
+func (d *metalDevice) adamwStep(a *AdamW, w, g, m, v *tensor.Dense) (bool, error) {
+	if w.Dtype() != tensor.Float32 || w.Size() == 0 {
+		return false, nil
+	}
+	wa, ga, ma, va := w.Float32s(), g.Float32s(), m.Float32s(), v.Float32s()
+	if !d.Has(wa) || !d.Has(ma) || !d.Has(va) {
+		return false, nil
+	}
+	var flags uint32
+	if a.useL1Reg {
+		flags |= 1
+	}
+	if a.useL2Reg {
+		flags |= 2
+	}
+	if a.batch > 1 {
+		flags |= 4
+	}
+	if a.useClip && a.clip > 0 {
+		flags |= 8
+	}
+
+	gBuf := ga
+	var uploaded []float32
+	if d.Has(ga) {
+		flags |= 16 // zero gradient on GPU
+	} else {
+		var err error
+		uploaded, err = d.Alloc(len(ga), true)
+		if err != nil {
+			return false, err
+		}
+		copy(uploaded, ga)
+		gBuf = uploaded
+		defer d.Free(uploaded)
+	}
+
+	t := float64(a.iter)
+	var p metal.Params
+	p.U[0] = flags
+	p.F = [12]float32{
+		float32(1 - a.η*a.λ),
+		float32(a.β1),
+		float32(1 - a.β1),
+		float32(a.β2),
+		float32(1 - a.β2),
+		float32(a.η / (1 - math.Pow(a.β1, t))),
+		float32(1 / math.Sqrt(1-math.Pow(a.β2, t))),
+		float32(a.ɛ),
+		float32(a.l1reg),
+		float32(a.l2reg),
+		float32(1 / a.batch),
+		float32(a.clip),
+	}
+	d.Run("adamw_step", p, len(wa), 1, 1, wa, gBuf, ma, va)
+	if uploaded != nil {
+		clear(ga)
+	}
+	return true, nil
 }
 
 // metalKernel is the execution of a single op.
@@ -349,9 +584,82 @@ func (k *metalKernel) run(op Op) bool {
 	case linAlgBinOp:
 		return k.linAlg(op)
 
+	case *softmaxOp:
+		return k.softmax(op)
+
+	case *softmaxDiffOp:
+		return k.softmaxDiff(op)
+
 	default:
 		return false
 	}
+	return k.err == nil
+}
+
+func (k *metalKernel) softmax(op *softmaxOp) bool {
+	s := k.in[0].Shape()
+	dims := s.Dims()
+	axis := dims - 1
+	if s.IsColVec() || (s.IsVector() && !s.IsRowVec()) {
+		axis = 0
+	}
+	if op.axis != -1 {
+		axis = op.axis
+		if axis < 0 {
+			axis += dims
+		}
+	}
+	if axis < 0 || axis >= dims || !k.start() {
+		return false
+	}
+	outer, inner := around(s, axis)
+	var p metal.Params
+	if inner == 1 {
+		p.U[0] = uint32(s[axis])
+		name := "softmax"
+		if op.isLog {
+			name = "log_softmax"
+		}
+		k.d.RunRows(name, p, outer, k.a[0], k.out)
+		return k.err == nil
+	}
+	p.U[0], p.U[1] = uint32(inner), uint32(s[axis])
+	if op.isLog {
+		p.U[2] = 1
+	}
+	k.d.Run("softmax_axis", p, inner, outer, 1, k.a[0], k.out)
+	return k.err == nil
+}
+
+func (k *metalKernel) softmaxDiff(op *softmaxDiffOp) bool {
+	if len(k.in) != 3 || k.in[1] == nil || k.in[2] == nil {
+		return false
+	}
+	s := k.in[1].Shape()
+	dims := s.Dims()
+	axis := op.axis
+	if axis < 0 {
+		axis += dims
+	}
+	if axis < 0 || axis >= dims || !s.Eq(k.in[2].Shape()) || !k.start() {
+		return false
+	}
+	outer, inner := around(s, axis)
+	var p metal.Params
+	if inner == 1 {
+		p.U[0] = uint32(s[axis])
+		name := "softmax_diff"
+		if op.isLog {
+			name = "log_softmax_diff"
+		}
+		k.d.RunRows(name, p, outer, k.a[1], k.a[2], k.out)
+		return k.err == nil
+	}
+	p.U[0], p.U[1] = uint32(inner), uint32(s[axis])
+	if op.isLog {
+		p.U[2] = 1
+	}
+	k.d.Run("softmax_diff_axis", p, inner, outer, 1, k.a[1], k.a[2], k.out)
 	return k.err == nil
 }
 
@@ -362,14 +670,21 @@ func (k *metalKernel) linAlg(op linAlgBinOp) bool {
 	aShape, bShape := k.in[0].Shape(), k.in[1].Shape()
 	switch op.āBinaryOperator {
 	case matMulOperator:
-		if aShape.Dims() != 2 || bShape.Dims() != 2 || k.shape.Dims() != 2 || !k.start() {
+		if aShape.Dims() != 2 || bShape.Dims() != 2 || k.shape.Dims() != 2 {
 			return false
 		}
-		ka := aShape[1]
+		ma, ka := aShape[0], aShape[1]
 		if op.transA {
-			ka = aShape[0]
+			ma, ka = ka, ma
 		}
-		k.d.Gemm(op.transA, op.transB, k.shape[0], k.shape[1], ka, k.a[0], k.a[1], 0, k.out)
+		kb, nb := bShape[0], bShape[1]
+		if op.transB {
+			kb, nb = nb, kb
+		}
+		if ka != kb || k.shape[0] != ma || k.shape[1] != nb || !k.start() {
+			return false
+		}
+		k.d.Gemm(op.transA, op.transB, ma, nb, ka, k.a[0], k.a[1], 0, k.out)
 		return k.err == nil
 
 	case matVecMulOperator:
@@ -395,18 +710,28 @@ func (k *metalKernel) linAlg(op linAlgBinOp) bool {
 
 	case batchedMatMulOperator:
 		dims := k.shape.Dims()
-		if dims < 3 || aShape.Dims() != dims || bShape.Dims() != dims || !k.start() {
+		if dims < 3 || aShape.Dims() != dims || bShape.Dims() != dims {
 			return false
 		}
-		batch := tensor.ProdInts(k.shape[:dims-2])
-		m, n := k.shape[dims-2], k.shape[dims-1]
-		ka := aShape[dims-1]
-		if op.transA {
-			ka = aShape[dims-2]
+		outer := k.shape[:dims-2]
+		if !aShape[:dims-2].Eq(outer) || !bShape[:dims-2].Eq(outer) {
+			return false
 		}
-		strideA, strideB, strideOut := m*ka, ka*n, m*n
+		ma, ka := aShape[dims-2], aShape[dims-1]
+		if op.transA {
+			ma, ka = ka, ma
+		}
+		kb, nb := bShape[dims-2], bShape[dims-1]
+		if op.transB {
+			kb, nb = nb, kb
+		}
+		if ka != kb || k.shape[dims-2] != ma || k.shape[dims-1] != nb || !k.start() {
+			return false
+		}
+		batch := tensor.ProdInts(outer)
+		strideA, strideB, strideOut := ma*ka, ka*nb, ma*nb
 		for bi := 0; bi < batch; bi++ {
-			k.d.Gemm(op.transA, op.transB, m, n, ka,
+			k.d.Gemm(op.transA, op.transB, ma, nb, ka,
 				k.a[0][bi*strideA:(bi+1)*strideA],
 				k.a[1][bi*strideB:(bi+1)*strideB],
 				0,
@@ -635,7 +960,11 @@ func (k *metalKernel) convPatchesDiff(c convSizes, wrt int) bool {
 	return true
 }
 
-var _ eagerDevice = &metalDevice{}
+var (
+	_ eagerDevice     = &metalDevice{}
+	_ gradAccumulator = &metalDevice{}
+	_ adamwDevice     = &metalDevice{}
+)
 
 // MetalStats describes what a machine from NewMetalMachine did, to find out why it's slow. It needs the build tag metal.
 func MetalStats(m *EagerMachine) (string, error) {

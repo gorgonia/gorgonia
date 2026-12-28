@@ -1,6 +1,9 @@
 package gorgonia
 
-import "github.com/pkg/errors"
+import (
+	"github.com/pkg/errors"
+	"gorgonia.org/tensor"
+)
 
 // eagerDevice executes operations of an EagerMachine somewhere else than on the CPU. It can do so asynchronously.
 // The values it returns are in memory that the CPU can access after sync.
@@ -9,6 +12,8 @@ type eagerDevice interface {
 	do(n *Node, inputs []Value, inBackward bool) (Value, error)
 	// sync waits until all values are computed.
 	sync() error
+	// lastErr returns any error already recorded by the device without waiting.
+	lastErr() error
 	// move returns a copy of v in the memory of the device.
 	move(v Value) (Value, error)
 	// recycle is called at the end of Backward, when nothing uses its intermediate results anymore.
@@ -17,6 +22,18 @@ type eagerDevice interface {
 	reset()
 	// close waits for queued work and releases device resources.
 	close() error
+}
+
+// gradAccumulator is optionally implemented by an eagerDevice to accumulate and zero parameter gradients on the device.
+type gradAccumulator interface {
+	accumulateGrad(dst, grad Value) (Value, error)
+	zeroGrad(v Value) bool
+}
+
+// adamwDevice is optionally implemented by an eagerDevice to run AdamW updates on the device.
+type adamwDevice interface {
+	eagerDevice
+	adamwStep(a *AdamW, w, g, m, v *tensor.Dense) (bool, error)
 }
 
 // Sync waits until all queued operations on the machine's device have finished, and returns any error from the device.
@@ -84,6 +101,26 @@ func (n *Node) sync() error {
 		return n.g.eager.device.sync()
 	}
 	return nil
+}
+
+// weightGradNoSync returns the node's value and gradient without syncing its device
+// when n belongs to an EagerMachine with an AdamW-capable device.
+func (n *Node) weightGradNoSync() (weights, grad Value, dev adamwDevice, ok bool, err error) {
+	if !n.isEager() {
+		return nil, nil, nil, false, nil
+	}
+	ad, isAdamW := n.g.eager.device.(adamwDevice)
+	if !isAdamW {
+		return nil, nil, nil, false, nil
+	}
+	if err := ad.lastErr(); err != nil {
+		return nil, nil, ad, true, err
+	}
+	weights = n.value()
+	if dv, hasDV := n.boundTo.(*dualValue); hasDV && dv.d != nil {
+		return weights, dv.d, ad, true, nil
+	}
+	return weights, nil, ad, true, errors.Errorf("No Grad found for %v", n.Name())
 }
 
 // wait makes sure that the CPU can access the values of n.

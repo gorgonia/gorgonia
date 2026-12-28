@@ -164,16 +164,44 @@ func (m *EagerMachine) Backward(loss *Node) error {
 		if err != nil {
 			return err
 		}
-		if err = m.Sync(); err != nil {
-			return err
-		}
+		synced := false
+		acc, hasGPUAcc := m.device.(gradAccumulator)
 		for n, grad := range grads {
 			if !n.isArg() {
 				continue
 			}
-			if err = accumulateGrad(n, grad.value()); err != nil {
+			gv := grad.value()
+			if hasGPUAcc {
+				dv, ok := n.boundTo.(*dualValue)
+				var dst Value
+				if ok {
+					dst = dv.d
+				}
+				if newD, err := acc.accumulateGrad(dst, gv); err != nil {
+					return errors.Wrapf(err, "Failed to accumulate the gradient of %v", n)
+				} else if newD != nil {
+					if !ok {
+						dv = &dualValue{Value: n.boundTo}
+						n.boundTo = dv
+					}
+					if err = dv.SetDeriv(newD); err != nil {
+						return errors.Wrapf(err, "Failed to accumulate the gradient of %v", n)
+					}
+					continue
+				}
+			}
+			if !synced {
+				if err = m.Sync(); err != nil {
+					return err
+				}
+				synced = true
+			}
+			if err = accumulateGrad(n, gv); err != nil {
 				return errors.Wrapf(err, "Failed to accumulate the gradient of %v", n)
 			}
+		}
+		if m.device != nil {
+			return m.device.lastErr()
 		}
 		return nil
 	})
@@ -205,8 +233,12 @@ func (m *EagerMachine) Grad(cost *Node, wrt ...*Node) (Nodes, error) {
 
 // ZeroGrad zeroes the accumulated gradients of the given nodes.
 func (m *EagerMachine) ZeroGrad(nodes ...*Node) {
+	acc, hasGPUAcc := m.device.(gradAccumulator)
 	for _, n := range nodes {
 		if dv, ok := n.boundTo.(*dualValue); ok && dv.d != nil {
+			if hasGPUAcc && acc.zeroGrad(dv.d) {
+				continue
+			}
 			dv.d = ZeroValue(dv.d)
 		}
 	}

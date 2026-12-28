@@ -1610,12 +1610,27 @@ func WithWeightDecay(decay float64) SolverOpt {
 	}
 }
 
+// extractWeightGradNoSync extracts weight and gradient without forcing a GPU sync
+// when n belongs to an EagerMachine with an AdamW-capable device.
+func extractWeightGradNoSync(n ValueGrad) (weights, grad Value, dev adamwDevice, err error) {
+	if nd, ok := n.(*Node); ok {
+		if w, g, ad, handled, werr := nd.weightGradNoSync(); handled {
+			return w, g, ad, werr
+		}
+	}
+	weights, grad, err = extractWeightGrad(n)
+	return weights, grad, nil, err
+}
+
 // Step updates the weights in place, and zeroes their gradients. If it returns an error, nothing was changed.
 func (a *AdamW) Step(model []ValueGrad) (err error) {
-	type pair struct{ w, g *tensor.Dense }
+	type pair struct {
+		w, g *tensor.Dense
+		dev  adamwDevice
+	}
 	params := make([]pair, len(model))
 	for i, n := range model {
-		weights, grad, err := extractWeightGrad(n)
+		weights, grad, dev, err := extractWeightGradNoSync(n)
 		if err != nil {
 			return err
 		}
@@ -1633,19 +1648,40 @@ func (a *AdamW) Step(model []ValueGrad) (err error) {
 		if dt := w.Dtype(); dt != tensor.Float64 && dt != tensor.Float32 {
 			return errors.Errorf(nyiFail, "AdamW step", dt)
 		}
-		params[i] = pair{w, g}
+		params[i] = pair{w, g, dev}
 	}
 
 	a.iter++
 	for i, n := range model {
-		w, g := params[i].w, params[i].g
+		w, g, dev := params[i].w, params[i].g, params[i].dev
 		st, ok := a.states[n]
 		if !ok {
 			st = &adamwState{
 				m: tensor.New(tensor.WithShape(w.Shape().Clone()...), tensor.Of(w.Dtype())),
 				v: tensor.New(tensor.WithShape(w.Shape().Clone()...), tensor.Of(w.Dtype())),
 			}
+			if dev != nil && w.Dtype() == tensor.Float32 {
+				if mv, err := dev.move(st.m); err == nil {
+					st.m = mv.(*tensor.Dense)
+				}
+				if vv, err := dev.move(st.v); err == nil {
+					st.v = vv.(*tensor.Dense)
+				}
+			}
 			a.states[n] = st
+		}
+
+		if dev != nil && w.Dtype() == tensor.Float32 {
+			ran, err := dev.adamwStep(a, w, g, st.m, st.v)
+			if err != nil {
+				return err
+			}
+			if ran {
+				continue
+			}
+			if err := dev.sync(); err != nil {
+				return err
+			}
 		}
 
 		switch w.Dtype() {

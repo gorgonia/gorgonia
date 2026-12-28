@@ -3,7 +3,7 @@ using namespace metal;
 
 struct Params {
 	uint u[20];
-	float f[4];
+	float f[12];
 };
 
 // ELEMENT-WISE
@@ -209,6 +209,172 @@ kernel void layer_norm_diff(device const float *grad [[buffer(0)]], device const
 	}
 	float mean = simd_sum(sum) / c, slope = simd_sum(sumZ) * m.y * m.y / c;
 	for (uint j = lane; j < c; j += 32) out[j] = (grad[j] * scale[j] - mean - (x[j] - m.x) * slope) * m.y;
+}
+
+// SOFTMAX & CROSS ENTROPY
+
+kernel void softmax(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant Params &p [[buffer(2)]], ROW) {
+	uint c = p.u[0];
+	x += row * c;
+	out += row * c;
+	float m = -INFINITY;
+	for (uint j = lane; j < c; j += 32) m = max(m, x[j]);
+	m = simd_max(m);
+	float sum = 0;
+	for (uint j = lane; j < c; j += 32) sum += exp(x[j] - m);
+	sum = simd_sum(sum);
+	for (uint j = lane; j < c; j += 32) out[j] = exp(x[j] - m) / sum;
+}
+
+kernel void log_softmax(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant Params &p [[buffer(2)]], ROW) {
+	uint c = p.u[0];
+	x += row * c;
+	out += row * c;
+	float m = -INFINITY;
+	for (uint j = lane; j < c; j += 32) m = max(m, x[j]);
+	m = simd_max(m);
+	float sum = 0;
+	for (uint j = lane; j < c; j += 32) sum += exp(x[j] - m);
+	float logSum = log(simd_sum(sum));
+	for (uint j = lane; j < c; j += 32) out[j] = (x[j] - m) - logSum;
+}
+
+kernel void softmax_diff(device const float *y [[buffer(0)]], device const float *grad [[buffer(1)]],
+		device float *out [[buffer(2)]], constant Params &p [[buffer(3)]], ROW) {
+	uint c = p.u[0];
+	y += row * c;
+	grad += row * c;
+	out += row * c;
+	float dot = 0;
+	for (uint j = lane; j < c; j += 32) dot += y[j] * grad[j];
+	dot = simd_sum(dot);
+	for (uint j = lane; j < c; j += 32) out[j] = y[j] * (grad[j] - dot);
+}
+
+kernel void log_softmax_diff(device const float *y [[buffer(0)]], device const float *grad [[buffer(1)]],
+		device float *out [[buffer(2)]], constant Params &p [[buffer(3)]], ROW) {
+	uint c = p.u[0];
+	y += row * c;
+	grad += row * c;
+	out += row * c;
+	float sum = 0;
+	for (uint j = lane; j < c; j += 32) sum += grad[j];
+	sum = simd_sum(sum);
+	for (uint j = lane; j < c; j += 32) out[j] = grad[j] - exp(y[j]) * sum;
+}
+
+kernel void softmax_axis(device const float *x [[buffer(0)]], device float *out [[buffer(1)]],
+		constant Params &p [[buffer(2)]], uint2 at [[thread_position_in_grid]]) {
+	uint inner = p.u[0], n = p.u[1], base = at.y * n * inner + at.x;
+	float m = -INFINITY;
+	for (uint i = 0; i < n; i++) m = max(m, x[base + i * inner]);
+	float sum = 0;
+	for (uint i = 0; i < n; i++) sum += exp(x[base + i * inner] - m);
+	if (p.u[2]) {
+		float logSum = log(sum);
+		for (uint i = 0; i < n; i++) out[base + i * inner] = (x[base + i * inner] - m) - logSum;
+	} else {
+		for (uint i = 0; i < n; i++) out[base + i * inner] = exp(x[base + i * inner] - m) / sum;
+	}
+}
+
+kernel void softmax_diff_axis(device const float *y [[buffer(0)]], device const float *grad [[buffer(1)]],
+		device float *out [[buffer(2)]], constant Params &p [[buffer(3)]], uint2 at [[thread_position_in_grid]]) {
+	uint inner = p.u[0], n = p.u[1], base = at.y * n * inner + at.x;
+	if (p.u[2]) {
+		float sum = 0;
+		for (uint i = 0; i < n; i++) sum += grad[base + i * inner];
+		for (uint i = 0; i < n; i++) out[base + i * inner] = grad[base + i * inner] - exp(y[base + i * inner]) * sum;
+	} else {
+		float dot = 0;
+		for (uint i = 0; i < n; i++) dot += y[base + i * inner] * grad[base + i * inner];
+		for (uint i = 0; i < n; i++) out[base + i * inner] = y[base + i * inner] * (grad[base + i * inner] - dot);
+	}
+}
+
+kernel void cross_entropy(device const float *logits [[buffer(0)]], device const uint *targets [[buffer(1)]],
+		device float *out [[buffer(2)]], constant Params &p [[buffer(3)]], ROW) {
+	uint c = p.u[0];
+	float smoothing = p.f[0];
+	uint target = targets[row];
+	logits += row * c;
+	float m = -INFINITY;
+	for (uint j = lane; j < c; j += 32) m = max(m, logits[j]);
+	m = simd_max(m);
+	float sum = 0;
+	for (uint j = lane; j < c; j += 32) sum += exp(logits[j] - m);
+	float logSum = log(simd_sum(sum));
+	float smoothSum = 0;
+	if (smoothing > 0) {
+		for (uint j = lane; j < c; j += 32) smoothSum += logits[j] - m - logSum;
+		smoothSum = simd_sum(smoothSum);
+	}
+	if (lane == 0) {
+		float loss = -(1.0f - smoothing) * (logits[target] - m - logSum);
+		if (smoothing > 0) loss -= smoothing * smoothSum / float(c);
+		out[row] = loss;
+	}
+}
+
+kernel void cross_entropy_diff(device const float *logits [[buffer(0)]], device const uint *targets [[buffer(1)]],
+		device float *out [[buffer(2)]], constant Params &p [[buffer(3)]], ROW) {
+	uint c = p.u[0];
+	float scale = p.f[0], smoothing = p.f[1];
+	uint target = targets[row];
+	logits += row * c;
+	out += row * c;
+	float m = -INFINITY;
+	for (uint j = lane; j < c; j += 32) m = max(m, logits[j]);
+	m = simd_max(m);
+	float sum = 0;
+	for (uint j = lane; j < c; j += 32) sum += exp(logits[j] - m);
+	float logSum = log(simd_sum(sum));
+	float smoothOff = smoothing / float(c);
+	for (uint j = lane; j < c; j += 32) {
+		float prob = exp(logits[j] - m - logSum);
+		if (j == target) prob -= 1.0f - smoothing;
+		out[j] = scale * (prob - smoothOff);
+	}
+}
+
+// BUFFER OPS & SOLVERS
+
+kernel void copy_buf(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+		constant Params &p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+	dst[i] = src[i];
+}
+
+kernel void add_inplace(device float *dst [[buffer(0)]], device const float *src [[buffer(1)]],
+		constant Params &p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+	dst[i] += src[i];
+}
+
+kernel void zero_buf(device float *dst [[buffer(0)]], constant Params &p [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+	dst[i] = 0.0f;
+}
+
+// p.u[0] = flags (bit 0: l1, bit 1: l2, bit 2: batch > 1, bit 3: clip, bit 4: zero g)
+// p.f = {decay, beta1, c1, beta2, c2, step, scale, eps, l1, l2, invBatch, clip}
+kernel void adamw_step(device float *w [[buffer(0)]], device float *g [[buffer(1)]],
+		device float *m [[buffer(2)]], device float *v [[buffer(3)]],
+		constant Params &p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+	uint flags = p.u[0];
+	float wi = w[i];
+	float grad = g[i];
+	if (flags & 1u) {
+		if (wi > 0) grad += p.f[8];
+		else if (wi < 0) grad -= p.f[8];
+	}
+	if (flags & 2u) grad += p.f[9] * wi;
+	if (flags & 4u) grad *= p.f[10];
+	if (flags & 8u) grad = clamp(grad, -p.f[11], p.f[11]);
+
+	float mi = p.f[1] * m[i] + p.f[2] * grad;
+	float vi = p.f[3] * v[i] + p.f[4] * grad * grad;
+	m[i] = mi;
+	v[i] = vi;
+	w[i] = wi * p.f[0] - p.f[5] * mi / (sqrt(vi) * p.f[6] + p.f[7]);
+	if (flags & 16u) g[i] = 0.0f;
 }
 
 // CONVOLUTION. The kernels are compiled for the most important sizes, so that the loops can be unrolled.

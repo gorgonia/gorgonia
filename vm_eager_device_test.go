@@ -17,6 +17,7 @@ type brokenDevice struct {
 
 func (d *brokenDevice) do(*Node, []Value, bool) (Value, error) { return nil, nil }
 func (d *brokenDevice) sync() error                            { return d.err }
+func (d *brokenDevice) lastErr() error                         { return d.err }
 func (d *brokenDevice) move(v Value) (Value, error)            { return v, nil }
 func (d *brokenDevice) recycle()                               {}
 func (d *brokenDevice) reset()                                 { d.resets++ }
