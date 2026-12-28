@@ -230,14 +230,10 @@ func (m *tapeMachine) RunAll() (err error) {
 		// Nothing has to run on this thread meanwhile, so the program can. Passing
 		// it on to another goroutine takes long compared to a small graph, and a
 		// panic there could not be recovered from.
-		errChan, doneChan := make(chan error, 1), make(chan struct{}, 1)
-		m.runall(errChan, doneChan)
-		select {
-		case err := <-errChan:
+		if err := m.runall(); err != nil {
 			return err
-		case <-doneChan:
-			return m.finish()
 		}
+		return m.finish()
 	}
 
 	runtime.LockOSThread()
@@ -246,10 +242,9 @@ func (m *tapeMachine) RunAll() (err error) {
 
 	workAvailable := m.ExternMetadata.WorkAvailable()
 	syncChan := m.ExternMetadata.Sync()
-	errChan := make(chan error)
-	doneChan := make(chan struct{})
+	errChan := make(chan error, 1)
 
-	go m.runall(errChan, doneChan)
+	go func() { errChan <- m.runall() }()
 	for {
 		select {
 		case sychronous := <-workAvailable:
@@ -261,8 +256,9 @@ func (m *tapeMachine) RunAll() (err error) {
 				syncChan <- struct{}{}
 			}
 		case err := <-errChan:
-			return err
-		case <-doneChan:
+			if err != nil {
+				return err
+			}
 			return m.finish()
 		}
 	}
@@ -281,7 +277,7 @@ func (m *tapeMachine) finish() error {
 	return nil
 }
 
-func (m *tapeMachine) runall(errChan chan error, doneChan chan struct{}) {
+func (m *tapeMachine) runall() error {
 	var pointers map[int64]string
 
 	if m.watchPointer() {
@@ -297,13 +293,11 @@ func (m *tapeMachine) runall(errChan chan error, doneChan chan struct{}) {
 
 		if err := instr.exec(m); err != nil {
 			errNode := m.nodeFromInstr(instr)
-			err = vmContextualError{
+			return vmContextualError{
 				error: errors.Wrapf(err, "PC %d. Failed to execute instruction %v", m.pc, instr),
 				instr: m.pc,
 				node:  errNode,
 			}
-			errChan <- err
-			return
 		}
 		// only proceed to check NaNs and Infs for execOp
 		if _, ok := instr.(*execOp); !ok {
@@ -316,16 +310,12 @@ func (m *tapeMachine) runall(errChan chan error, doneChan chan struct{}) {
 			if writeTo > 0 && id > 0 {
 				v := m.getValue(instr.writes())
 				if v == nil {
-					err := errors.Errorf(nyiFail, "converting tensor.Memory to Value", "watchNaN")
-					errChan <- err
-					return
+					return errors.Errorf(nyiFail, "converting tensor.Memory to Value", "watchNaN")
 				}
 
 				if hasNaN(v, CPU) {
 					n := m.p.g.Node(id).(*Node)
-					err := errors.Errorf("NaN found in value. Node: %v(%x)", n, n.ID())
-					errChan <- err
-					return
+					return errors.Errorf("NaN found in value. Node: %v(%x)", n, n.ID())
 				}
 			}
 		}
@@ -336,16 +326,12 @@ func (m *tapeMachine) runall(errChan chan error, doneChan chan struct{}) {
 			if writeTo > 0 && id > 0 {
 				v := m.getValue(instr.writes())
 				if v == nil {
-					err := errors.Errorf(nyiFail, "converting tensor.Memory to Value", "watchInf")
-					errChan <- err
-					return
+					return errors.Errorf(nyiFail, "converting tensor.Memory to Value", "watchInf")
 				}
 
 				if hasInf(v, CPU) {
 					n := m.p.g.Node(id).(*Node)
-					err := errors.Errorf("Inf found in value. Node: %v(%x)", n, n.ID())
-					errChan <- err
-					return
+					return errors.Errorf("Inf found in value. Node: %v(%x)", n, n.ID())
 				}
 			}
 		}
@@ -356,9 +342,7 @@ func (m *tapeMachine) runall(errChan chan error, doneChan chan struct{}) {
 			if writeTo > 0 && id > 0 {
 				v := m.getValue(instr.writes())
 				if v == nil {
-					err := errors.Errorf(nyiFail, "converting tensor.Memory to Value", "watchPointer")
-					errChan <- err
-					return
+					return errors.Errorf(nyiFail, "converting tensor.Memory to Value", "watchPointer")
 				}
 
 				pointerID := fmt.Sprintf("%p", v)
@@ -369,9 +353,7 @@ func (m *tapeMachine) runall(errChan chan error, doneChan chan struct{}) {
 						n := m.p.g.Node(id).(*Node)
 						c := m.p.g.Node(cID).(*Node)
 
-						err := errors.Errorf("Pointer clash found in value. Node: %v(%x) %s clashed with %v(%x) %s", n, n.ID(), pointerID, c, c.ID(), pointer)
-						errChan <- err
-						return
+						return errors.Errorf("Pointer clash found in value. Node: %v(%x) %s clashed with %v(%x) %s", n, n.ID(), pointerID, c, c.ID(), pointer)
 					}
 				}
 
@@ -382,7 +364,7 @@ func (m *tapeMachine) runall(errChan chan error, doneChan chan struct{}) {
 	if m.mem != nil {
 		m.mem.after(m)
 	}
-	doneChan <- struct{}{}
+	return nil
 }
 
 func (m *tapeMachine) nodeFromInstr(instr tapeInstr) *Node { return m.p.r[instr.ID()] }
