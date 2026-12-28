@@ -137,6 +137,28 @@ func TestMaxPool2D_asymmetricPadding(t *testing.T) {
 	}
 }
 
+// Two pools of the same input that differ only in which side they pad have the
+// same output shape, so nothing but the op's hash keeps them from being merged.
+func TestMaxPool2D_paddingSideIsHashed(t *testing.T) {
+	g := NewGraph()
+	x := NodeFromAny(g, tensor.New(tensor.WithShape(1, 1, 3, 3), tensor.WithBacking(tensor.Range(tensor.Float32, 0, 9))))
+	a, err := MaxPool2D(x, tensor.Shape{2, 2}, []int{1, 0, 1, 1}, []int{2, 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := MaxPool2D(x, tensor.Shape{2, 2}, []int{1, 0, 1, 0}, []int{2, 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewTapeMachine(g)
+	defer m.Close()
+	if err := m.RunAll(); err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, []float32{3, 5, 6, 8}, a.Value().Data())
+	assert.Equal(t, []float32{4, 5, 7, 8}, b.Value().Data())
+}
+
 func TestMaxPool2D(t *testing.T) {
 	assert := assert.New(t)
 	dts := []tensor.Dtype{tensor.Float64, tensor.Float32}
