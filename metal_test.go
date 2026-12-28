@@ -83,18 +83,45 @@ func TestMetal_ops(t *testing.T) {
 		{"layer norm, many rows", [][]int{{5000, 3}, {3}, {3}}, func(in Nodes) (*Node, error) { return LayerNorm(in[0], in[1], in[2], 1e-6) }},
 		{"linear", [][]int{{6, 7, 33}, {20, 33}, {20}}, func(in Nodes) (*Node, error) { return Linear(in[0], in[1], in[2]) }},
 		{"linear without bias", [][]int{{6, 7}, {5, 7}}, func(in Nodes) (*Node, error) { return Linear(in[0], in[1], nil) }},
+		{"matmul", [][]int{{7, 11}, {11, 5}}, func(in Nodes) (*Node, error) { return Mul(in[0], in[1]) }},
+		{"matvec", [][]int{{7, 11}, {11}}, func(in Nodes) (*Node, error) { return Mul(in[0], in[1]) }},
+		{"outerprod", [][]int{{7}, {11}}, func(in Nodes) (*Node, error) { return OuterProd(in[0], in[1]) }},
+		{"batched matmul 3d", [][]int{{3, 5, 7}, {3, 7, 3}}, func(in Nodes) (*Node, error) { return BatchedMatMul(in[0], in[1]) }},
+		{"batched matmul 4d transposed", [][]int{{2, 3, 7, 5}, {2, 3, 9, 7}}, func(in Nodes) (*Node, error) { return BatchedMatMul(in[0], in[1], true, true) }},
 		{"gelu", [][]int{{50, 40}}, func(in Nodes) (*Node, error) { return GELU(in[0]) }},
+		{"unary activations", [][]int{{32, 17}}, func(in Nodes) (*Node, error) {
+			return Softplus(Must(Tanh(Must(Sigmoid(Must(Neg(Must(Cube(Must(Sin(Must(Cos(in[0])))))))))))))
+		}},
+		{"unary exp log", [][]int{{32, 17}}, func(in Nodes) (*Node, error) {
+			pos := Must(Add(Must(Abs(in[0])), NewConstant(float32(2))))
+			return Expm1(Must(Log1p(Must(Log2(Must(Log(Must(Exp(pos)))))))))
+		}},
+		{"unary sqrt inv", [][]int{{32, 17}}, func(in Nodes) (*Node, error) {
+			pos := Must(Add(Must(Square(in[0])), NewConstant(float32(1))))
+			return InverseSqrt(Must(Inverse(Must(Sqrt(pos)))))
+		}},
+		{"unary abs", [][]int{{32, 17}}, func(in Nodes) (*Node, error) { return Abs(in[0]) }},
+		{"transpose 2d", [][]int{{5, 7}}, func(in Nodes) (*Node, error) { return Transpose(in[0]) }},
+		{"transpose 3d", [][]int{{2, 3, 5}}, func(in Nodes) (*Node, error) { return Transpose(in[0], 2, 0, 1) }},
 		{"transpose", [][]int{{3, 4, 5, 6}}, func(in Nodes) (*Node, error) { return Transpose(in[0], 3, 1, 0, 2) }},
 		{"add, sub, mul, div", [][]int{{5, 6}, {5, 6}}, func(in Nodes) (*Node, error) {
 			return HadamardDiv(Must(Sub(Must(Add(in[0], in[1])), Must(HadamardProd(in[0], in[1])))), NewConstant(float32(3)))
 		}},
+		{"scalar left and pow", [][]int{{5, 6}}, func(in Nodes) (*Node, error) {
+			pos := Must(Add(Must(Abs(in[0])), NewConstant(float32(1))))
+			a := Must(Sub(NewConstant(float32(2)), pos))
+			b := Must(HadamardDiv(NewConstant(float32(3)), pos))
+			c := Must(Pow(pos, NewConstant(float32(2.5))))
+			return Add(Must(Add(a, b)), c)
+		}},
+		{"relu", [][]int{{16, 17}}, func(in Nodes) (*Node, error) { return Rectify(in[0]) }},
 		{"broadcast", [][]int{{4, 5, 6}, {1, 1, 6}}, func(in Nodes) (*Node, error) {
 			return BroadcastHadamardProd(in[0], in[1], nil, []byte{0, 1})
 		}},
 		{"mean", [][]int{{4, 9, 8, 5}}, func(in Nodes) (*Node, error) { return Mean(in[0], 1, 2) }},
 		{"sum, first axis", [][]int{{400, 5}}, func(in Nodes) (*Node, error) { return Sum(in[0], 0) }},
 		{"sum, last axis", [][]int{{7, 50}}, func(in Nodes) (*Node, error) { return Sum(in[0], 1) }},
-		{"on the CPU in between", [][]int{{6, 7}}, func(in Nodes) (*Node, error) { return GELU(Must(Tanh(Must(GELU(in[0]))))) }},
+		{"on the CPU in between", [][]int{{6, 7}}, func(in Nodes) (*Node, error) { return GELU(Must(SoftMax(Must(GELU(in[0]))))) }},
 		{"reshape", [][]int{{6, 8}}, func(in Nodes) (*Node, error) { return GELU(Must(Reshape(Must(GELU(in[0])), tensor.Shape{4, 12}))) }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -127,7 +154,10 @@ func TestMetal_ops(t *testing.T) {
 					requireNear(t, want, got, fmt.Sprintf("gradient of input %d", i))
 				}
 				for op := range m.device.(*metalDevice).onCPU {
-					require.NotRegexp(t, "conv|layerNorm|linear|gelu|transpose", op)
+					require.NotRegexp(t, "conv|layerNorm|linear|linAlg|gelu|elemUnary|transpose", op)
+				}
+				if c.name == "relu" || c.name == "add, sub, mul, div" {
+					require.Zero(t, m.device.(*metalDevice).onCPU["gorgonia.elemBinOp"])
 				}
 			}
 		})
@@ -153,6 +183,77 @@ func TestMetal_stochasticDepth(t *testing.T) {
 		require.Equal(t, x.Value().Data().([]float32)[i*15]*g, y.Value().Data().([]float32)[i*15])
 	}
 	require.True(t, skipped > 10 && skipped < 54, "%d skipped", skipped)
+}
+
+func TestMetal_comparisons(t *testing.T) {
+	a := tensor.New(tensor.WithShape(5), tensor.WithBacking([]float32{-2, 0, 1, 2, 3}))
+	b := tensor.New(tensor.WithShape(5), tensor.WithBacking([]float32{-1, 0, 2, 2, 1}))
+	for _, tc := range []struct {
+		name string
+		fn   func(*Node, *Node, bool) (*Node, error)
+	}{
+		{"lt", Lt},
+		{"gt", Gt},
+		{"lte", Lte},
+		{"gte", Gte},
+		{"eq", Eq},
+		{"ne", Ne},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mode := range []string{"tt", "ts", "st"} {
+				run := func(m *EagerMachine) Value {
+					na, nb := NodeFromAny(m.Graph(), a.Clone()), NodeFromAny(m.Graph(), b.Clone())
+					if mode == "ts" {
+						nb = NewConstant(float32(1))
+					} else if mode == "st" {
+						na = NewConstant(float32(1))
+					}
+					y, err := tc.fn(na, nb, true)
+					require.NoError(t, err)
+					return y.Value()
+				}
+				want := run(NewEagerMachine())
+				m := newMetalMachine(t)
+				defer m.Close()
+				got := run(m)
+				require.Equal(t, want.Data(), got.Data(), mode)
+				require.Empty(t, m.device.(*metalDevice).onCPU, mode)
+			}
+		})
+	}
+}
+
+func TestMetal_unaryNonDiff(t *testing.T) {
+	in := tensor.New(tensor.WithShape(6), tensor.WithBacking([]float32{-2.7, -0.5, 0, 0.5, 2.3, float32(math.NaN())}))
+	for _, tc := range []struct {
+		name string
+		fn   func(*Node) (*Node, error)
+	}{
+		{"sign", Sign},
+		{"ceil", Ceil},
+		{"floor", Floor},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cpu := NewEagerMachine()
+			want, err := tc.fn(NodeFromAny(cpu.Graph(), in.Clone()))
+			require.NoError(t, err)
+
+			m := newMetalMachine(t)
+			defer m.Close()
+			got, err := tc.fn(NodeFromAny(m.Graph(), in.Clone()))
+			require.NoError(t, err)
+			w, g := want.Value().Data().([]float32), got.Value().Data().([]float32)
+			require.Len(t, g, len(w))
+			for i := range w {
+				if math.IsNaN(float64(w[i])) {
+					require.True(t, math.IsNaN(float64(g[i])))
+				} else {
+					require.Equal(t, w[i], g[i])
+				}
+			}
+			require.Empty(t, m.device.(*metalDevice).onCPU)
+		})
+	}
 }
 
 func TestMetal_specialValues(t *testing.T) {

@@ -8,6 +8,19 @@ struct Params {
 
 // ELEMENT-WISE
 
+static float pow_f32(float x, float y) {
+	if (y == 0.0f) return 1.0f;
+	if (x == 0.0f) return y > 0.0f ? 0.0f : INFINITY;
+	if (x < 0.0f) {
+		float r = rint(y);
+		if (r == y) {
+			float p = pow(-x, y);
+			return (fmod(fabs(r), 2.0f) == 1.0f) ? -p : p;
+		}
+	}
+	return pow(x, y);
+}
+
 #define BINARY(name, expr) \
 kernel void name(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]], \
 		constant Params &p [[buffer(3)]], uint i [[thread_position_in_grid]]) { \
@@ -18,11 +31,64 @@ kernel void name##_scalar(device const float *a [[buffer(0)]], device float *out
 		constant Params &p [[buffer(2)]], uint i [[thread_position_in_grid]]) { \
 	float x = a[i], y = p.f[0]; \
 	out[i] = expr; \
+} \
+kernel void name##_scalar_left(device const float *b [[buffer(0)]], device float *out [[buffer(1)]], \
+		constant Params &p [[buffer(2)]], uint i [[thread_position_in_grid]]) { \
+	float x = p.f[0], y = b[i]; \
+	out[i] = expr; \
 }
 BINARY(add, x + y)
 BINARY(sub, x - y)
 BINARY(mul, x * y)
 BINARY(div, x / y)
+BINARY(pow_op, pow_f32(x, y))
+BINARY(lt, x < y ? 1.0f : 0.0f)
+BINARY(gt, x > y ? 1.0f : 0.0f)
+BINARY(lte, x <= y ? 1.0f : 0.0f)
+BINARY(gte, x >= y ? 1.0f : 0.0f)
+BINARY(eq, x == y ? 1.0f : 0.0f)
+BINARY(ne, x != y ? 1.0f : 0.0f)
+
+static float log1p_f32(float x) {
+	float u = 1.0f + x;
+	if (u == 1.0f) return x;
+	if (isinf(u)) return x > 0 ? log(x) : x;
+	return log(u) * (x / (u - 1.0f));
+}
+
+static float expm1_f32(float x) {
+	if (fabs(x) < 0.25f) {
+		return x * (1.0f + x * (0.5f + x * (1.0f / 6.0f + x * (1.0f / 24.0f + x * (1.0f / 120.0f + x * (1.0f / 720.0f))))));
+	}
+	return exp(x) - 1.0f;
+}
+
+#define UNARY(name, expr) \
+kernel void unary_##name(device const float *a [[buffer(0)]], device float *out [[buffer(1)]], \
+		constant Params &p [[buffer(2)]], uint i [[thread_position_in_grid]]) { \
+	float x = a[i]; \
+	out[i] = expr; \
+}
+UNARY(abs, fabs(x))
+UNARY(sign, x > 0 ? 1.0f : (x < 0 ? -1.0f : x))
+UNARY(ceil, ceil(x))
+UNARY(floor, floor(x))
+UNARY(sin, sin(x))
+UNARY(cos, cos(x))
+UNARY(exp, exp(x))
+UNARY(ln, log(x))
+UNARY(log2, log2(x))
+UNARY(neg, -x)
+UNARY(square, x * x)
+UNARY(sqrt, sqrt(x))
+UNARY(inv, 1.0f / x)
+UNARY(inv_sqrt, 1.0f / sqrt(x))
+UNARY(cube, x * x * x)
+UNARY(tanh, isnan(x) ? x : tanh(clamp(x, -20.0f, 20.0f)))
+UNARY(sigmoid, x < -88.0f ? 0.0f : (x > 15.0f ? 1.0f : 1.0f / (1.0f + exp(-x))))
+UNARY(log1p, log1p_f32(x))
+UNARY(expm1, expm1_f32(x))
+UNARY(softplus, x < -103.0f ? 0.0f : (x > 14.0f ? x : log1p_f32(exp(x))))
 
 // erfc has a relative error of about 1e-7 (Numerical Recipes, erfcc).
 static float erfc(float x) {

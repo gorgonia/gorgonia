@@ -103,6 +103,7 @@ func (k *metalKernel) accept(inputs []Value) bool {
 		return false
 	}
 	k.in, k.scalars, k.a = make([]*tensor.Dense, len(inputs)), make([]float32, len(inputs)), make([][]float32, len(inputs))
+	hasTensor := false
 	for i, v := range inputs {
 		switch v := v.(type) {
 		case *tensor.Dense:
@@ -110,6 +111,7 @@ func (k *metalKernel) accept(inputs []Value) bool {
 				return false
 			}
 			k.in[i] = v
+			hasTensor = true
 		case *F32:
 			k.scalars[i] = float32(*v)
 		case *I: // the number of repetitions, which is in the shape of the result too
@@ -117,7 +119,7 @@ func (k *metalKernel) accept(inputs []Value) bool {
 			return false
 		}
 	}
-	return k.in[0] != nil
+	return hasTensor
 }
 
 func (k *metalKernel) alloc(n int) []float32 {
@@ -172,22 +174,50 @@ func (k *metalKernel) start() bool {
 
 // run queues an op. It returns false if the op isn't supported, or if there was an error.
 func (k *metalKernel) run(op Op) bool {
+	if _, isBin := op.(elemBinOp); !isBin && (len(k.in) == 0 || k.in[0] == nil) {
+		return false
+	}
 	size := k.shape.TotalSize()
 	last := k.shape[k.shape.Dims()-1]
 	var p metal.Params
 
 	switch op := op.(type) {
 	case elemBinOp:
-		name, ok := map[ʘBinaryOperatorType]string{addOpType: "add", subOpType: "sub", mulOpType: "mul", divOpType: "div"}[op.binOpType()]
-		if !ok || k.in[1] != nil && !k.in[0].Shape().Eq(k.in[1].Shape()) || !k.start() {
+		if !op.isArith() && !op.retSame {
 			return false
 		}
-		if k.in[1] == nil {
+		name, ok := metalBinaryOps[op.binOpType()]
+		if !ok || len(k.in) != 2 {
+			return false
+		}
+		switch {
+		case k.in[0] != nil && k.in[1] != nil:
+			if !k.in[0].Shape().Eq(k.in[1].Shape()) || !k.start() {
+				return false
+			}
+			k.d.Run(name, p, size, 1, 1, k.a[0], k.a[1], k.out)
+		case k.in[0] != nil:
+			if !k.start() {
+				return false
+			}
 			p.F[0] = k.scalars[1]
 			k.d.Run(name+"_scalar", p, size, 1, 1, k.a[0], k.out)
-		} else {
-			k.d.Run(name, p, size, 1, 1, k.a[0], k.a[1], k.out)
+		case k.in[1] != nil:
+			if !k.start() {
+				return false
+			}
+			p.F[0] = k.scalars[0]
+			k.d.Run(name+"_scalar_left", p, size, 1, 1, k.a[1], k.out)
+		default:
+			return false
 		}
+
+	case elemUnaryOp:
+		name, ok := metalUnaryOps[op.unaryOpType()]
+		if !ok || !k.start() {
+			return false
+		}
+		k.d.Run(name, p, size, 1, 1, k.a[0], k.out)
 
 	case geluOp:
 		if !k.start() {
@@ -215,13 +245,22 @@ func (k *metalKernel) run(op Op) bool {
 		return k.scaleSamples(op.of.scales)
 
 	case transposeOp:
-		if len(op.pattern) != 4 || !k.start() {
+		d := len(op.pattern)
+		from := k.in[0].Shape()
+		if d < 2 || d > 4 || from.Dims() != d || k.shape.Dims() != d || !k.start() {
 			return false
 		}
-		from := k.in[0].Shape()
-		strides := [4]int{from[1] * from[2] * from[3], from[2] * from[3], from[3], 1}
+		var strides [4]int
+		for i, s := d-1, 1; i >= 0; i-- {
+			strides[i] = s
+			s *= from[i]
+		}
+		pad := 4 - d
+		for i := 0; i < pad; i++ {
+			p.U[i], p.U[4+i] = 0, 1
+		}
 		for i, axis := range op.pattern {
-			p.U[i], p.U[4+i] = uint32(strides[axis]), uint32(k.shape[i])
+			p.U[pad+i], p.U[4+pad+i] = uint32(strides[axis]), uint32(k.shape[i])
 		}
 		k.d.Run("transpose", p, size, 1, 1, k.a[0], k.out)
 
@@ -307,10 +346,112 @@ func (k *metalKernel) run(op Op) bool {
 	case conv2dDiffOp:
 		return k.convDiff(op)
 
+	case linAlgBinOp:
+		return k.linAlg(op)
+
 	default:
 		return false
 	}
 	return k.err == nil
+}
+
+func (k *metalKernel) linAlg(op linAlgBinOp) bool {
+	if len(k.in) != 2 || k.in[0] == nil || k.in[1] == nil {
+		return false
+	}
+	aShape, bShape := k.in[0].Shape(), k.in[1].Shape()
+	switch op.āBinaryOperator {
+	case matMulOperator:
+		if aShape.Dims() != 2 || bShape.Dims() != 2 || k.shape.Dims() != 2 || !k.start() {
+			return false
+		}
+		ka := aShape[1]
+		if op.transA {
+			ka = aShape[0]
+		}
+		k.d.Gemm(op.transA, op.transB, k.shape[0], k.shape[1], ka, k.a[0], k.a[1], 0, k.out)
+		return k.err == nil
+
+	case matVecMulOperator:
+		if aShape.Dims() != 2 || bShape.Dims() != 1 || k.shape.Dims() != 1 {
+			return false
+		}
+		rows, cols := aShape[0], aShape[1]
+		if op.transA {
+			rows, cols = cols, rows
+		}
+		if rows != k.shape[0] || cols != bShape[0] || !k.start() {
+			return false
+		}
+		k.d.Gemm(op.transA, false, rows, 1, cols, k.a[0], k.a[1], 0, k.out)
+		return k.err == nil
+
+	case outerProdOperator:
+		if k.shape.Dims() != 2 || k.shape[0] != aShape.TotalSize() || k.shape[1] != bShape.TotalSize() || !k.start() {
+			return false
+		}
+		k.d.Gemm(false, false, k.shape[0], k.shape[1], 1, k.a[0], k.a[1], 0, k.out)
+		return k.err == nil
+
+	case batchedMatMulOperator:
+		dims := k.shape.Dims()
+		if dims < 3 || aShape.Dims() != dims || bShape.Dims() != dims || !k.start() {
+			return false
+		}
+		batch := tensor.ProdInts(k.shape[:dims-2])
+		m, n := k.shape[dims-2], k.shape[dims-1]
+		ka := aShape[dims-1]
+		if op.transA {
+			ka = aShape[dims-2]
+		}
+		strideA, strideB, strideOut := m*ka, ka*n, m*n
+		for bi := 0; bi < batch; bi++ {
+			k.d.Gemm(op.transA, op.transB, m, n, ka,
+				k.a[0][bi*strideA:(bi+1)*strideA],
+				k.a[1][bi*strideB:(bi+1)*strideB],
+				0,
+				k.out[bi*strideOut:(bi+1)*strideOut])
+		}
+		return k.err == nil
+	}
+	return false
+}
+
+var metalBinaryOps = map[ʘBinaryOperatorType]string{
+	addOpType: "add",
+	subOpType: "sub",
+	mulOpType: "mul",
+	divOpType: "div",
+	powOpType: "pow_op",
+	ltOpType:  "lt",
+	gtOpType:  "gt",
+	lteOpType: "lte",
+	gteOpType: "gte",
+	eqOpType:  "eq",
+	neOpType:  "ne",
+}
+
+var metalUnaryOps = map[ʘUnaryOperatorType]string{
+	absOpType:         "unary_abs",
+	signOpType:        "unary_sign",
+	ceilOpType:        "unary_ceil",
+	floorOpType:       "unary_floor",
+	sinOpType:         "unary_sin",
+	cosOpType:         "unary_cos",
+	expOpType:         "unary_exp",
+	lnOpType:          "unary_ln",
+	log2OpType:        "unary_log2",
+	negOpType:         "unary_neg",
+	squareOpType:      "unary_square",
+	sqrtOpType:        "unary_sqrt",
+	inverseOpType:     "unary_inv",
+	inverseSqrtOpType: "unary_inv_sqrt",
+	cubeOpType:        "unary_cube",
+	tanhOpType:        "unary_tanh",
+	sigmoidOpType:     "unary_sigmoid",
+	log1pOpType:       "unary_log1p",
+	expm1OpType:       "unary_expm1",
+	softplusOpType:    "unary_softplus",
 }
 
 // around returns the number of elements before and after an axis.
