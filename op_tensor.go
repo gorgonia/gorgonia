@@ -531,9 +531,17 @@ func (op *sliceOp) InferShape(inputs ...DimSizer) (s tensor.Shape, err error) {
 	slices := make([]tensor.Slice, op.along+1)
 	slices[op.along] = op.Slice
 
-	return input.S(slices...)
+	if s, err = input.S(slices...); err != nil || !s.IsScalar() || op.d == 1 {
+		return s, err
+	}
 
-	// return input.S(op.Slice)
+	// A single element is a scalar to the tensor package, but by the type of this op it's a tensor
+	s = input.Clone()
+	if op.Slice != nil && op.End()-op.Start() == 1 {
+		return append(s[:op.along], s[op.along+1:]...), nil
+	}
+	s[op.along] = 1
+	return s, nil
 }
 
 func (op *sliceOp) DiffWRT(i int) []bool {
