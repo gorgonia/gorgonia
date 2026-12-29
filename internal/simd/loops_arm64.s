@@ -17,6 +17,10 @@
 #define FCVTNS(n, d) WORD $(0x4E21A800 | (n)<<5 | (d))
 #define FADDP(m, n, d) WORD $(0x6E20D400 | (m)<<16 | (n)<<5 | (d))
 #define FMAXP(m, n, d) WORD $(0x6E20F400 | (m)<<16 | (n)<<5 | (d))
+// FCMGT: Vd.4S = (Vn.4S > Vm.4S) ? 0xffffffff : 0 (false for NaN)
+#define FCMGT(m, n, d) WORD $(0x6EA0E400 | (m)<<16 | (n)<<5 | (d))
+// VBIC: Vd.16B = Vn.16B & ~Vm.16B
+#define VBIC(m, n, d) WORD $(0x4E601C00 | (m)<<16 | (n)<<5 | (d))
 // SIGN fills each element with its sign bit
 #define SIGN(n, d) WORD $(0x4F210400 | (n)<<5 | (d))
 
@@ -576,6 +580,9 @@ sm_exp_loop8:
 	VLD1.P 32(R4), [V0.S4, V1.S4]
 	FSUB(16, 0, 0)
 	FSUB(16, 1, 1)
+	// V8/V9 = (-87.0 > z), i.e. lanes that underflow (incl. -Inf); false for NaN.
+	FCMGT(0, 24, 8)
+	FCMGT(1, 24, 9)
 	FMAX(24, 0, 0)
 	FMAX(24, 1, 1)
 	FMUL(25, 0, 2)
@@ -618,6 +625,8 @@ sm_exp_loop8:
 	VSHL $23, V3.S4, V3.S4
 	VADD V2.S4, V4.S4, V4.S4
 	VADD V3.S4, V5.S4, V5.S4
+	VBIC(8, 4, 4)
+	VBIC(9, 5, 5)
 
 	VST1.P [V4.S4, V5.S4], 32(R6)
 	FADD(4, 20, 20)
@@ -631,6 +640,7 @@ sm_exp_tail4:
 
 	VLD1.P 16(R4), [V0.S4]
 	FSUB(16, 0, 0)
+	FCMGT(0, 24, 8)
 	FMAX(24, 0, 0)
 	FMUL(25, 0, 1)
 	FRINTN(1, 1)
@@ -651,6 +661,7 @@ sm_exp_tail4:
 	FCVTNS(1, 1)
 	VSHL $23, V1.S4, V1.S4
 	VADD V1.S4, V3.S4, V3.S4
+	VBIC(8, 3, 3)
 	VST1.P [V3.S4], 16(R6)
 	FADD(3, 20, 20)
 	SUB  $4, R3
@@ -662,6 +673,7 @@ sm_exp_tail1:
 sm_exp_loop1:
 	VLD1R.P 4(R4), [V0.S4]
 	FSUB(16, 0, 0)
+	FCMGT(0, 24, 8)
 	FMAX(24, 0, 0)
 	FMUL(25, 0, 1)
 	FRINTN(1, 1)
@@ -682,6 +694,7 @@ sm_exp_loop1:
 	FCVTNS(1, 1)
 	VSHL $23, V1.S4, V1.S4
 	VADD V1.S4, V3.S4, V3.S4
+	VBIC(8, 3, 3)
 	FMOVS.P F3, 4(R6)
 	FADDS F3, F22, F22
 	SUBS $1, R3

@@ -130,7 +130,7 @@ func (op conv2dOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
 	}
 	if op.relu {
 		var err error
-		if grad, err = ApplyOp(reluDiffOp{}, output, grad); err != nil {
+		if grad, err = ApplyOp(reluDiffOp{strict: true}, output, grad); err != nil {
 			return nil, err
 		}
 	}

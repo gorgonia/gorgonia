@@ -82,7 +82,7 @@ func GELUDiff(out, x, g []float32) {
 	}
 }
 
-// ReLU computes out[i] = max(x[i], 0).
+// ReLU computes out[i] = max(x[i], 0), propagating NaN.
 func ReLU(out, x []float32) {
 	out = out[:len(x)]
 	n := len(x) &^ 3
@@ -90,15 +90,15 @@ func ReLU(out, x []float32) {
 		relu(n, &out[0], &x[0])
 	}
 	for i := n; i < len(x); i++ {
-		if x[i] > 0 {
-			out[i] = x[i]
-		} else {
+		if x[i] < 0 {
 			out[i] = 0
+		} else {
+			out[i] = x[i]
 		}
 	}
 }
 
-// AddReLU computes out[i] = max(a[i] + b[i], 0).
+// AddReLU computes out[i] = max(a[i] + b[i], 0), propagating NaN.
 func AddReLU(out, a, b []float32) {
 	out, b = out[:len(a)], b[:len(a)]
 	n := len(a) &^ 3
@@ -106,10 +106,10 @@ func AddReLU(out, a, b []float32) {
 		addRelu(n, &out[0], &a[0], &b[0])
 	}
 	for i := n; i < len(a); i++ {
-		if v := a[i] + b[i]; v > 0 {
-			out[i] = v
-		} else {
+		if v := a[i] + b[i]; v < 0 {
 			out[i] = 0
+		} else {
+			out[i] = v
 		}
 	}
 }

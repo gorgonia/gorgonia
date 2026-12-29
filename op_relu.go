@@ -48,10 +48,10 @@ func (op addReluOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error
 			a, b := in[0].Float64s(), in[1].Float64s()
 			parallelFor(len(a), 65536, func(from, to int) {
 				for i := from; i < to; i++ {
-					if v := a[i] + b[i]; v > 0 {
-						out[i] = v
-					} else {
+					if v := a[i] + b[i]; v < 0 {
 						out[i] = 0
+					} else {
+						out[i] = v
 					}
 				}
 			})
@@ -79,6 +79,27 @@ func (op addReluOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
 	return Nodes{d, d}, err
 }
 
+func (op addReluOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) error {
+	if err := checkArity(op, len(inputs)); err != nil {
+		return err
+	}
+	adv, bdv := getDV(inputs[0], inputs[1])
+	_, ydv := getDV(inputs[0], output)
+	add := newEBOByType(addOpType, TypeOf(adv.Value), TypeOf(bdv.Value))
+	sum, err := add.Do(adv.Value, bdv.Value)
+	if err != nil {
+		return err
+	}
+	grad, err := (reluDiffOp{}).Do(sum, ydv.d)
+	if err != nil {
+		return err
+	}
+	if err := addDeriv(adv, grad); err != nil {
+		return err
+	}
+	return addDeriv(bdv, grad)
+}
+
 type reluOp struct{}
 
 func (op reluOp) Arity() int { return 1 }
@@ -102,15 +123,15 @@ func (op reluOp) Do(inputs ...Value) (Value, error) {
 	}
 	switch v := inputs[0].(type) {
 	case *F32:
-		if *v > 0 {
-			return NewF32(float32(*v)), nil
+		if *v < 0 {
+			return NewF32(0), nil
 		}
-		return NewF32(0), nil
+		return NewF32(float32(*v)), nil
 	case *F64:
-		if *v > 0 {
-			return NewF64(float64(*v)), nil
+		if *v < 0 {
+			return NewF64(0), nil
 		}
-		return NewF64(0), nil
+		return NewF64(float64(*v)), nil
 	}
 	return doAlloc(op, inputs)
 }
@@ -122,18 +143,18 @@ func (op reluOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	switch v := inputs[0].(type) {
 	case *F32:
 		out := prealloc.(*F32)
-		if *v > 0 {
-			*out = *v
-		} else {
+		if *v < 0 {
 			*out = 0
+		} else {
+			*out = *v
 		}
 		return out, nil
 	case *F64:
 		out := prealloc.(*F64)
-		if *v > 0 {
-			*out = *v
-		} else {
+		if *v < 0 {
 			*out = 0
+		} else {
+			*out = *v
 		}
 		return out, nil
 	}
@@ -162,8 +183,41 @@ func (op reluOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
 	return Nodes{d}, err
 }
 
-// reluDiffOp computes the gradient of Rectify: grad where x >= 0, else 0.
-type reluDiffOp struct{ reluOp }
+func (op reluOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) error {
+	if err := checkArity(op, len(inputs)); err != nil {
+		return err
+	}
+	xdv, ydv := getDV(inputs[0], output)
+	grad, err := (reluDiffOp{}).Do(xdv.Value, ydv.d)
+	if err != nil {
+		return err
+	}
+	return addDeriv(xdv, grad)
+}
+
+func addDeriv(dv *dualValue, grad Value) error {
+	if dv.d == nil {
+		cl, err := CloneValue(grad)
+		if err != nil {
+			return err
+		}
+		return dv.SetDeriv(cl)
+	}
+	add := newEBOByType(addOpType, TypeOf(dv.d), TypeOf(grad))
+	sum, err := add.UnsafeDo(dv.d, grad)
+	if err != nil {
+		return errors.Wrapf(err, unsafeDoFail, add)
+	}
+	return dv.SetDeriv(sum)
+}
+
+// reluDiffOp computes the gradient of Rectify: grad where x >= 0 (or x > 0
+// when strict is true, used when differentiating through a fused post-ReLU
+// output), else 0.
+type reluDiffOp struct {
+	reluOp
+	strict bool
+}
 
 func (op reluDiffOp) Arity() int { return 2 }
 
@@ -187,13 +241,13 @@ func (op reluDiffOp) Do(inputs ...Value) (Value, error) {
 	switch x := inputs[0].(type) {
 	case *F32:
 		g := inputs[1].(*F32)
-		if *x >= 0 {
+		if op.pass(*x) {
 			return NewF32(float32(*g)), nil
 		}
 		return NewF32(0), nil
 	case *F64:
 		g := inputs[1].(*F64)
-		if *x >= 0 {
+		if op.pass(*x) {
 			return NewF64(float64(*g)), nil
 		}
 		return NewF64(0), nil
@@ -209,7 +263,7 @@ func (op reluDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 	case *F32:
 		g := inputs[1].(*F32)
 		out := prealloc.(*F32)
-		if *x >= 0 {
+		if op.pass(*x) {
 			*out = *g
 		} else {
 			*out = 0
@@ -218,7 +272,7 @@ func (op reluDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 	case *F64:
 		g := inputs[1].(*F64)
 		out := prealloc.(*F64)
-		if *x >= 0 {
+		if op.pass(*x) {
 			*out = *g
 		} else {
 			*out = 0
@@ -226,34 +280,85 @@ func (op reluDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 		return out, nil
 	}
 	return doKernel(op, prealloc, inputs,
-		func(out []float32, in []*tensor.Dense) { reluBackward(out, in[0].Float32s(), in[1].Float32s()) },
-		func(out []float64, in []*tensor.Dense) { reluBackward(out, in[0].Float64s(), in[1].Float64s()) })
+		func(out []float32, in []*tensor.Dense) { reluBackward(out, in[0].Float32s(), in[1].Float32s(), op.strict) },
+		func(out []float64, in []*tensor.Dense) { reluBackward(out, in[0].Float64s(), in[1].Float64s(), op.strict) })
 }
 
-func (op reluDiffOp) WriteHash(h hash.Hash)     { fmt.Fprint(h, op.String()) }
-func (op reluDiffOp) Hashcode() uint32          { return simpleHash(op) }
-func (op reluDiffOp) String() string            { return "ReLUDiff" }
-func (op reluDiffOp) DiffWRT(inputs int) []bool { return make([]bool, inputs) }
-func (op reluDiffOp) SymDiff(_ Nodes, _, _ *Node) (Nodes, error) {
-	return nil, nyi("SymDiff", op)
+func (op reluDiffOp) pass(v any) bool {
+	switch x := v.(type) {
+	case F32:
+		if op.strict {
+			return x > 0
+		}
+		return x >= 0
+	case F64:
+		if op.strict {
+			return x > 0
+		}
+		return x >= 0
+	}
+	return false
+}
+
+func (op reluDiffOp) WriteHash(h hash.Hash) { fmt.Fprint(h, op.String()) }
+func (op reluDiffOp) Hashcode() uint32      { return simpleHash(op) }
+func (op reluDiffOp) String() string {
+	if op.strict {
+		return "ReLUDiffStrict"
+	}
+	return "ReLUDiff"
+}
+
+// reluDiffOp is linear in its second input (grad) and piecewise constant in x.
+func (op reluDiffOp) DiffWRT(inputs int) []bool { return []bool{false, true}[:inputs] }
+
+func (op reluDiffOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
+	if err := checkArity(op, len(inputs)); err != nil {
+		return nil, err
+	}
+	d, err := ApplyOp(op, inputs[0], grad)
+	return Nodes{nil, d}, err
+}
+
+func (op reluDiffOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) error {
+	if err := checkArity(op, len(inputs)); err != nil {
+		return err
+	}
+	xdv, gdv := getDV(inputs[0], inputs[1])
+	_, ydv := getDV(inputs[0], output)
+	grad, err := op.Do(xdv.Value, ydv.d)
+	if err != nil {
+		return err
+	}
+	return addDeriv(gdv, grad)
 }
 
 func reluForward[T float](out, x []T) {
 	parallelFor(len(x), 8192, func(from, to int) {
 		o, s := out[from:to], x[from:to]
 		for i, v := range s {
-			if v > 0 {
-				o[i] = v
-			} else {
+			if v < 0 {
 				o[i] = 0
+			} else {
+				o[i] = v
 			}
 		}
 	})
 }
 
-func reluBackward[T float](out, x, g []T) {
+func reluBackward[T float](out, x, g []T, strict bool) {
 	parallelFor(len(x), 8192, func(from, to int) {
 		o, s, grad := out[from:to], x[from:to], g[from:to]
+		if strict {
+			for i, v := range s {
+				if v > 0 {
+					o[i] = grad[i]
+				} else {
+					o[i] = 0
+				}
+			}
+			return
+		}
 		for i, v := range s {
 			if v >= 0 {
 				o[i] = grad[i]

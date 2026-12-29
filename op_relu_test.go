@@ -77,6 +77,36 @@ func TestRectifyOp(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []float32{0, 1, 1, 1}, gx.(*tensor.Dense).Float32s())
 	})
+
+	t.Run("lisp machine forward and backward", func(t *testing.T) {
+		g := NewGraph()
+		x := NodeFromAny(g, tensor.New(tensor.WithShape(4), tensor.WithBacking([]float32{-1, 0, 2, 3})), WithName("x"))
+		y := Must(Rectify(x))
+		Must(Sum(y))
+
+		vm := NewLispMachine(g)
+		defer vm.Close()
+		require.NoError(t, vm.RunAll())
+		assert.Equal(t, []float32{0, 0, 2, 3}, y.Value().(*tensor.Dense).Float32s())
+		gx, err := x.Grad()
+		require.NoError(t, err)
+		assert.Equal(t, []float32{0, 1, 1, 1}, gx.(*tensor.Dense).Float32s())
+	})
+
+	t.Run("second-order gradient", func(t *testing.T) {
+		// f(w) = sum(relu(w^2)^2) = sum(w^4); f'(w) = 4w^3; f''(w) = 12w^2 = [12, 48, 108].
+		m := NewEagerMachine()
+		w := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(3), tensor.WithBacking([]float32{1, 2, 3})), RequiresGrad())
+		sq := Must(HadamardProd(w, w))
+		r := Must(Rectify(sq))
+		loss := Must(Sum(Must(HadamardProd(r, r))))
+		grads, err := m.Grad(loss, w)
+		require.NoError(t, err)
+		require.NoError(t, m.Backward(Must(Sum(grads[0]))))
+		g2, err := w.Grad()
+		require.NoError(t, err)
+		assert.InDeltaSlice(t, []float32{12, 48, 108}, g2.(*tensor.Dense).Float32s(), 1e-4)
+	})
 }
 
 func TestGroupedConv2d_PointwiseFastPath(t *testing.T) {
@@ -179,8 +209,38 @@ func TestEagerRelease(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []float32{9, 9, 9, 9, 9, 9, 9, 9}, other.Value().(*tensor.Dense).Float32s())
 		assert.Equal(t, wantView, view.Value().(*tensor.Dense).Float32s(), "sibling view must not be overwritten after releasing aliased node")
+
+		// Input safety: releasing a caller-owned NodeFromAny input must not recycle it.
+		userData := []float32{1, 2, 3, 4, 5, 6, 7, 8}
+		inNode := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(2, 4), tensor.WithBacking(userData)))
+		Release(inNode)
+		overwrite, err := Rectify(otherX)
+		require.NoError(t, err)
+		assert.Equal(t, []float32{9, 9, 9, 9, 9, 9, 9, 9}, overwrite.Value().(*tensor.Dense).Float32s())
+		assert.Equal(t, []float32{1, 2, 3, 4, 5, 6, 7, 8}, userData, "caller-owned input slice must not be recycled")
 		return nil
 	}))
+
+	// Tracking maps must be cleared on outermost NoGrad exit (no unbounded leak).
+	assert.Empty(t, m.origF32)
+	assert.Empty(t, m.origF64)
+	assert.Empty(t, m.owned)
+	assert.Empty(t, m.aliasCount)
+
+	// Pre-NoGrad view safety: a view created before NoGrad must not be corrupted
+	// if its parent is passed to Release inside NoGrad.
+	preOrig, err := Rectify(x)
+	require.NoError(t, err)
+	preView, err := Reshape(preOrig, tensor.Shape{4, 2})
+	require.NoError(t, err)
+	wantPre := append([]float32(nil), preView.Value().(*tensor.Dense).Float32s()...)
+	require.NoError(t, m.NoGrad(func() error {
+		Release(preOrig)
+		otherX := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(2, 4), tensor.WithBacking([]float32{7, 7, 7, 7, 7, 7, 7, 7})))
+		_, err := Rectify(otherX)
+		return err
+	}))
+	assert.Equal(t, wantPre, preView.Value().(*tensor.Dense).Float32s())
 }
 
 func TestAddReLUAndConv2dReLU(t *testing.T) {
@@ -201,33 +261,80 @@ func TestAddReLUAndConv2dReLU(t *testing.T) {
 		assert.Equal(t, []float32{0, 1, 0, 1, 1, 1, 1, 1, 1, 1}, gb.(*tensor.Dense).Float32s())
 	})
 
-	t.Run("GroupedConv2dReLU matches Conv2d+Rectify", func(t *testing.T) {
-		for _, k := range []int{1, 3} {
-			m := NewEagerMachine()
-			imData := make([]float32, 1*3*6*6)
-			for i := range imData {
-				imData[i] = float32(i%7-3) * 0.3
-			}
-			wData := make([]float32, 4*3*k*k)
-			for i := range wData {
-				wData[i] = float32(i%5-2) * 0.2
-			}
-			bData := []float32{-0.5, 0.2, -0.1, 0.4}
-			im := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(1, 3, 6, 6), tensor.WithBacking(imData)))
-			w := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(4, 3, k, k), tensor.WithBacking(wData)))
-			bias := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(4), tensor.WithBacking(bData)))
-			pad := []int{k / 2, k / 2}
+	t.Run("GroupedConv2dReLU matches Conv2d+Rectify forward and backward", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			ic, oc int
+			k      int
+			groups int
+		}{
+			{"pointwise_1x1", 3, 4, 1, 1},
+			{"standard_3x3", 3, 4, 3, 1},
+			{"depthwise_3x3", 4, 4, 3, 4},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				imData := make([]float32, 1*tc.ic*6*6)
+				for i := range imData {
+					imData[i] = float32(i%7-3) * 0.31
+				}
+				wData := make([]float32, tc.oc*(tc.ic/tc.groups)*tc.k*tc.k)
+				for i := range wData {
+					wData[i] = float32(i%5-2) * 0.23
+				}
+				bData := []float32{-0.5, 0.2, -0.1, 0.4}
+				pad := []int{tc.k / 2, tc.k / 2}
 
-			c, err := GroupedConv2d(im, w, bias, pad, []int{1, 1}, nil, 1)
-			require.NoError(t, err)
-			want, err := Rectify(c)
-			require.NoError(t, err)
+				// Separate Conv2d + Rectify
+				mRef := NewEagerMachine()
+				imRef := NodeFromAny(mRef.Graph(), tensor.New(tensor.WithShape(1, tc.ic, 6, 6), tensor.WithBacking(append([]float32(nil), imData...))), RequiresGrad())
+				wRef := NodeFromAny(mRef.Graph(), tensor.New(tensor.WithShape(tc.oc, tc.ic/tc.groups, tc.k, tc.k), tensor.WithBacking(append([]float32(nil), wData...))), RequiresGrad())
+				bRef := NodeFromAny(mRef.Graph(), tensor.New(tensor.WithShape(tc.oc), tensor.WithBacking(append([]float32(nil), bData...))), RequiresGrad())
+				cRef, err := GroupedConv2d(imRef, wRef, bRef, pad, []int{1, 1}, nil, tc.groups)
+				require.NoError(t, err)
+				want, err := Rectify(cRef)
+				require.NoError(t, err)
+				require.NoError(t, mRef.Backward(Must(Sum(want))))
 
-			got, err := GroupedConv2dReLU(im, w, bias, pad, []int{1, 1}, nil, 1)
-			require.NoError(t, err)
-			assert.InDeltaSlice(t, want.Value().(*tensor.Dense).Float32s(), got.Value().(*tensor.Dense).Float32s(), 1e-6)
+				// Fused GroupedConv2dReLU
+				mGot := NewEagerMachine()
+				imGot := NodeFromAny(mGot.Graph(), tensor.New(tensor.WithShape(1, tc.ic, 6, 6), tensor.WithBacking(imData)), RequiresGrad())
+				wGot := NodeFromAny(mGot.Graph(), tensor.New(tensor.WithShape(tc.oc, tc.ic/tc.groups, tc.k, tc.k), tensor.WithBacking(wData)), RequiresGrad())
+				bGot := NodeFromAny(mGot.Graph(), tensor.New(tensor.WithShape(tc.oc), tensor.WithBacking(bData)), RequiresGrad())
+				got, err := GroupedConv2dReLU(imGot, wGot, bGot, pad, []int{1, 1}, nil, tc.groups)
+				require.NoError(t, err)
+				require.NoError(t, mGot.Backward(Must(Sum(got))))
+
+				assert.InDeltaSlice(t, want.Value().(*tensor.Dense).Float32s(), got.Value().(*tensor.Dense).Float32s(), 1e-5)
+				for _, pair := range [][2]*Node{{imRef, imGot}, {wRef, wGot}, {bRef, bGot}} {
+					gWant, err := pair[0].Grad()
+					require.NoError(t, err)
+					gGot, err := pair[1].Grad()
+					require.NoError(t, err)
+					assert.InDeltaSlice(t, gWant.(*tensor.Dense).Float32s(), gGot.(*tensor.Dense).Float32s(), 1e-4)
+				}
+			})
 		}
 	})
+}
+
+func TestWorkerPoolPanicRecovery(t *testing.T) {
+	func() {
+		defer func() { _ = recover() }()
+		parallelFor(100, 1, func(from, to int) {
+			if from == 0 {
+				panic("simulated caller panic")
+			}
+		})
+	}()
+	// Pool must still be usable after a recovered panic.
+	var sum atomic.Int64
+	parallelFor(200, 10, func(from, to int) {
+		for i := from; i < to; i++ {
+			sum.Add(1)
+		}
+	})
+	assert.Equal(t, int64(200), sum.Load())
 }
 
 func TestParallelForConcurrent(t *testing.T) {

@@ -888,8 +888,11 @@ func (op *maxPoolOp) f32s(batches, channels, outH, outW, inH, inW,
 					for pw := 0; pw < outW; pw++ {
 						wStartRaw := pw*op.strideW - padW
 						if wStartRaw >= 0 && wStartRaw+3 <= inW {
-							maxVal := inPlane[r0+wStartRaw]
-							maxIdx := r0 + wStartRaw
+							maxVal := float32(-maxFloat32)
+							maxIdx := -1
+							if v := inPlane[r0+wStartRaw]; v > maxVal {
+								maxVal, maxIdx = v, r0+wStartRaw
+							}
 							if v := inPlane[r0+wStartRaw+1]; v > maxVal {
 								maxVal, maxIdx = v, r0+wStartRaw+1
 							}

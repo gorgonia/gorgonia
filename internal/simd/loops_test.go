@@ -133,6 +133,46 @@ func TestReLU(t *testing.T) {
 			}
 		}
 	}
+	// NaN and ±Inf at every position for lengths 1..20 (verifies NEON/tail/noasm parity).
+	nan := float32(math.NaN())
+	posInf, negInf := float32(math.Inf(1)), float32(math.Inf(-1))
+	for n := 1; n <= 20; n++ {
+		for pos := 0; pos < n; pos++ {
+			in := make([]float32, n)
+			for i := range in {
+				in[i] = -1
+			}
+			in[pos] = nan
+			out := make([]float32, n)
+			ReLU(out, in)
+			if !math.IsNaN(float64(out[pos])) {
+				t.Fatalf("ReLU NaN at pos %d/%d: got %v", pos, n, out[pos])
+			}
+			for i := range out {
+				if i != pos && out[i] != 0 {
+					t.Fatalf("ReLU non-NaN at %d (n=%d): got %v", i, n, out[i])
+				}
+			}
+		}
+		inInf := make([]float32, n)
+		for i := range inInf {
+			if i%2 == 0 {
+				inInf[i] = posInf
+			} else {
+				inInf[i] = negInf
+			}
+		}
+		outInf := make([]float32, n)
+		ReLU(outInf, inInf)
+		for i, v := range outInf {
+			if i%2 == 0 && !math.IsInf(float64(v), 1) {
+				t.Fatalf("ReLU +Inf at %d/%d: got %v", i, n, v)
+			}
+			if i%2 == 1 && v != 0 {
+				t.Fatalf("ReLU -Inf at %d/%d: got %v", i, n, v)
+			}
+		}
+	}
 }
 
 func TestAddReLU(t *testing.T) {
@@ -156,6 +196,21 @@ func TestAddReLU(t *testing.T) {
 		for i := n; i < len(out); i++ {
 			if out[i] != -99 {
 				t.Fatalf("n=%d: wrote past end at %d", n, i)
+			}
+		}
+	}
+	// NaN propagation at every position for lengths 1..20.
+	nan := float32(math.NaN())
+	for n := 1; n <= 20; n++ {
+		for pos := 0; pos < n; pos++ {
+			a, b, out := make([]float32, n), make([]float32, n), make([]float32, n)
+			for i := range a {
+				a[i], b[i] = -2, 1
+			}
+			a[pos] = nan
+			AddReLU(out, a, b)
+			if !math.IsNaN(float64(out[pos])) {
+				t.Fatalf("AddReLU NaN at pos %d/%d: got %v", pos, n, out[pos])
 			}
 		}
 	}
@@ -233,10 +288,20 @@ func TestSoftmaxRow(t *testing.T) {
 			t.Fatalf("NaN row idx %d: expected NaN, got %v", i, v)
 		}
 	}
-	negInfRow := []float32{float32(math.Inf(-1)), 0, 0, float32(math.Inf(-1)), 0}
+	negInfRow := []float32{float32(math.Inf(-1)), 0, 0, float32(math.Inf(-1)), 0, -100, -200, 0, float32(math.Inf(-1))}
 	SoftmaxRow(negInfRow, negInfRow)
-	if negInfRow[0] > 1e-30 || math.Abs(float64(negInfRow[1])-1.0/3.0) > 1e-6 {
-		t.Fatalf("-Inf row: unexpected %v", negInfRow)
+	for _, idx := range []int{0, 3, 6, 8} {
+		if negInfRow[idx] != 0 {
+			t.Fatalf("-Inf/underflow row idx %d: want exact 0, got %g", idx, negInfRow[idx])
+		}
+	}
+	if negInfRow[5] > 1e-40 {
+		t.Fatalf("-100 underflow idx 5: got %g", negInfRow[5])
+	}
+	for _, idx := range []int{1, 2, 4, 7} {
+		if math.Abs(float64(negInfRow[idx])-0.25) > 1e-6 {
+			t.Fatalf("-Inf row active idx %d: want 0.25, got %g", idx, negInfRow[idx])
+		}
 	}
 	posInfRow := []float32{float32(math.Inf(1)), 0, 1, 2, 3}
 	SoftmaxRow(posInfRow, posInfRow)

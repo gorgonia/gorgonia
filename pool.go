@@ -24,11 +24,12 @@ type workerPool struct {
 	// Job fields written while busy == 1 before waking workers 0..workers-2
 	// via their per-worker gen atomic, and read only by participating workers
 	// before decrementing rem to 0.
-	n    int
-	size int
-	fn   func(from, to int)
-	next atomic.Int64
-	rem  atomic.Int32
+	n        int
+	size     int
+	fn       func(from, to int)
+	next     atomic.Int64
+	rem      atomic.Int32
+	panicVal atomic.Pointer[any]
 
 	waiterSleeping atomic.Bool
 	done           chan struct{}
@@ -92,7 +93,15 @@ func (p *workerPool) workerLoop(id int) {
 			}
 		}
 		lastGen = g
-		p.runChunks()
+		p.runWorkerChunks()
+	}
+}
+
+func (p *workerPool) runWorkerChunks() {
+	defer func() {
+		if r := recover(); r != nil {
+			p.panicVal.CompareAndSwap(nil, &r)
+		}
 		if p.rem.Add(-1) == 0 {
 			if p.waiterSleeping.Load() {
 				select {
@@ -101,7 +110,8 @@ func (p *workerPool) workerLoop(id int) {
 				}
 			}
 		}
-	}
+	}()
+	p.runChunks()
 }
 
 func (p *workerPool) runChunks() {
@@ -134,11 +144,40 @@ func (p *workerPool) run(workers, n, size int, fn func(from, to int)) bool {
 	p.fn = fn
 	p.next.Store(0)
 	p.rem.Store(int32(workers - 1))
+	p.panicVal.Store(nil)
 	p.waiterSleeping.Store(false)
 	select {
 	case <-p.done:
 	default:
 	}
+
+	var workerPanic *any
+	defer func() {
+		if p.rem.Load() != 0 {
+			for s := 0; s < p.spinIters; s++ {
+				if p.rem.Load() == 0 {
+					break
+				}
+			}
+			if p.rem.Load() != 0 {
+				p.waiterSleeping.Store(true)
+				for p.rem.Load() != 0 {
+					<-p.done
+				}
+				p.waiterSleeping.Store(false)
+			}
+		}
+		select {
+		case <-p.done:
+		default:
+		}
+		workerPanic = p.panicVal.Swap(nil)
+		p.fn = nil
+		p.busy.Store(0)
+		if workerPanic != nil {
+			panic(*workerPanic)
+		}
+	}()
 
 	for i := 0; i < workers-1; i++ {
 		w := &p.workers[i]
@@ -152,26 +191,5 @@ func (p *workerPool) run(workers, n, size int, fn func(from, to int)) bool {
 	}
 
 	p.runChunks()
-
-	if p.rem.Load() != 0 {
-		for s := 0; s < p.spinIters; s++ {
-			if p.rem.Load() == 0 {
-				break
-			}
-		}
-		if p.rem.Load() != 0 {
-			p.waiterSleeping.Store(true)
-			for p.rem.Load() != 0 {
-				<-p.done
-			}
-			p.waiterSleeping.Store(false)
-		}
-	}
-	select {
-	case <-p.done:
-	default:
-	}
-	p.fn = nil
-	p.busy.Store(0)
 	return true
 }

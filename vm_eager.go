@@ -61,12 +61,15 @@ type EagerMachine struct {
 	// same bounded scratch memory instead of accumulating per-shape pools.
 	// origF32/origF64 preserve each borrowed slice's full original capacity
 	// across tensor.WithBacking (which views only [:need]).
-	// aliasCount tracks backing pointers shared by view ops (e.g. Reshape)
-	// so Release never recycles a slice still referenced by a sibling node.
+	// owned tracks backing pointers allocated by this machine during the
+	// active NoGrad scope so Release never recycles caller-owned inputs or
+	// weights, and aliasCount tracks shared view pointers so Release never
+	// recycles a slice still referenced by a sibling view node.
 	freeF32    map[int][][]float32
 	freeF64    map[int][][]float64
 	origF32    map[*float32][]float32
 	origF64    map[*float64][]float64
+	owned      map[uintptr]struct{}
 	aliasCount map[uintptr]int
 }
 
@@ -101,6 +104,7 @@ func (m *EagerMachine) Reset() {
 	m.freeF64 = nil
 	m.origF32 = nil
 	m.origF64 = nil
+	m.owned = nil
 	m.aliasCount = nil
 }
 
@@ -122,7 +126,18 @@ func (m *EagerMachine) SetEvalMode(eval bool) { m.evalMode = eval }
 // NoGrad runs fn without recording the operations executed in it. The results can't be differentiated, and
 // intermediate values can be garbage collected immediately. It returns the error that fn returned.
 func (m *EagerMachine) NoGrad(fn func() error) error {
-	defer func(saved bool) { m.noGrad = saved }(m.noGrad)
+	defer func(saved bool) {
+		m.noGrad = saved
+		if !saved && !m.inBackward {
+			// Clear per-scope tracking maps on outermost NoGrad exit so
+			// unreleased returned outputs never pin oversized slices or
+			// grow aliasCount across repeated inference calls.
+			m.origF32 = nil
+			m.origF64 = nil
+			m.owned = nil
+			m.aliasCount = nil
+		}
+	}(m.noGrad)
 	m.noGrad = true
 	return fn()
 }
@@ -334,17 +349,23 @@ func (m *EagerMachine) exec(n *Node) error {
 	}
 	n.boundTo = v
 
-	if m.noGrad && !m.inBackward {
-		if outPtr := denseBasePtr(v); outPtr != 0 {
-			for _, in := range inputs {
-				if denseBasePtr(in) == outPtr {
-					if m.aliasCount == nil {
-						m.aliasCount = make(map[uintptr]int)
-					}
-					m.aliasCount[outPtr]++
-					break
+	if outPtr := denseBasePtr(v); outPtr != 0 {
+		aliased := false
+		for _, in := range inputs {
+			if denseBasePtr(in) == outPtr {
+				aliased = true
+				if m.aliasCount == nil {
+					m.aliasCount = make(map[uintptr]int)
 				}
+				m.aliasCount[outPtr]++
+				break
 			}
+		}
+		if !aliased && m.noGrad && !m.inBackward && !n.isArg() {
+			if m.owned == nil {
+				m.owned = make(map[uintptr]struct{})
+			}
+			m.owned[outPtr] = struct{}{}
 		}
 	}
 
@@ -412,21 +433,33 @@ func (m *EagerMachine) Release(nodes ...*Node) {
 		return
 	}
 	for _, n := range nodes {
-		if n == nil || n.requiresGrad || n.IsScalar() {
+		if n == nil || n.requiresGrad || n.isArg() || n.IsScalar() {
 			continue
 		}
 		t, ok := n.boundTo.(*tensor.Dense)
 		if !ok || t.Shape().Dims() > 4 || t.RequiresIterator() || !t.DataOrder().IsRowMajor() || !t.DataOrder().IsContiguous() {
 			continue
 		}
-		if ptr := denseBasePtr(t); ptr != 0 && m.aliasCount[ptr] > 0 {
+		ptr := denseBasePtr(t)
+		if ptr == 0 {
+			continue
+		}
+		if m.aliasCount[ptr] > 0 {
 			m.aliasCount[ptr]--
 			if m.aliasCount[ptr] == 0 {
 				delete(m.aliasCount, ptr)
 			}
+			delete(m.owned, ptr)
 			n.boundTo = nil
 			continue
 		}
+		if _, ok := m.owned[ptr]; !ok {
+			// Buffer was not allocated by this machine in the active NoGrad
+			// scope (e.g. caller input, weight, or pre-NoGrad tensor).
+			n.boundTo = nil
+			continue
+		}
+		delete(m.owned, ptr)
 		switch t.Dtype() {
 		case tensor.Float32:
 			s := t.Float32s()
