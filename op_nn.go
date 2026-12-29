@@ -2157,66 +2157,28 @@ func (g *globalAveragePoolOp) InferShape(inputs ...DimSizer) (tensor.Shape, erro
 	return tensor.Shape{b, c, 1, 1}, nil
 }
 
-func (g *globalAveragePoolOp) Do(inputs ...Value) (Value, error) {
-	im := inputs[0]
-	switch im.(type) {
-	case tensor.Tensor:
-		v := im.(tensor.Tensor)
-		B, C, H, W := v.Shape()[0], v.Shape()[1], v.Shape()[2], v.Shape()[3]
-		s, err := g.InferShape(v.Shape())
-		if err != nil {
-			return nil, err
-		}
-		output := tensor.New(tensor.Of(v.Dtype()), tensor.WithShape(s...))
-		switch v.Dtype() {
-		case tensor.Float64:
-			for b := 0; b < B; b++ {
-				for c := 0; c < C; c++ {
-					var sum float64
-					for h := 0; h < H; h++ {
-						for w := 0; w < W; w++ {
-							val, err := v.At(b, c, h, w)
-							if err != nil {
-								return nil, err
-							}
-							sum += val.(float64)
-						}
-					}
-					err := output.SetAt(sum/float64(H*W), b, c, 0, 0)
-					if err != nil {
-						return nil, err
-					}
-				}
-			}
-		case tensor.Float32:
-			for b := 0; b < B; b++ {
-				for c := 0; c < C; c++ {
-					var sum float32
-					for h := 0; h < H; h++ {
-						for w := 0; w < W; w++ {
-							val, err := v.At(b, c, h, w)
-							if err != nil {
-								return nil, err
-							}
-							sum += val.(float32)
-						}
-					}
-					err := output.SetAt(sum/float32(H*W), b, c, 0, 0)
-					if err != nil {
-						return nil, err
-					}
-				}
-			}
-		default:
-			return nil, nyi("Global Average Pool", v.Dtype())
-		}
+func (g *globalAveragePoolOp) Do(inputs ...Value) (Value, error) { return doAlloc(g, inputs) }
 
-		return output, nil
-
-	default:
-		return nil, nyi("globalAveragePoolOp", inputs)
-	}
+func (g *globalAveragePoolOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
+	return doKernel(g, prealloc, inputs,
+		func(out []float32, in []*tensor.Dense) { averageChunks(out, in[0].Float32s()) },
+		func(out []float64, in []*tensor.Dense) { averageChunks(out, in[0].Float64s()) })
 }
+
+// averageChunks sets each element of out to the average of a chunk of in. All chunks have the same size.
+func averageChunks[T float](out, in []T) {
+	if len(out) == 0 {
+		return
+	}
+	size := len(in) / len(out)
+	parallelFor(len(out), grainOf(size), func(from, to int) {
+		for i := from; i < to; i++ {
+			out[i] = sumOf(chunk(in, i, size)) / T(size)
+		}
+	})
+}
+
+func (g *globalAveragePoolOp) ownsResult() {}
 
 func (g *globalAveragePoolOp) ReturnsPtr() bool {
 	return false

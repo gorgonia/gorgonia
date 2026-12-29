@@ -3,6 +3,7 @@ package gorgonia
 import (
 	"fmt"
 	"math/rand"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -689,6 +690,50 @@ func TestGlobalAveragePool2D_fwdPass(t *testing.T) {
 			}
 		}
 		assert.InDeltaSlice(expectedOutput.Data(), output.Value().Data(), 1e-6, "the two tensors should be equal.")
+	}
+}
+
+func TestGlobalAveragePoolOp(t *testing.T) {
+	shape := tensor.Shape{2, 3, 4, 5}
+	for _, dt := range []tensor.Dtype{Float32, Float64} {
+		in := tensor.New(tensor.WithShape(shape...), tensor.WithBacking(tensor.Range(dt, 0, shape.TotalSize())))
+		view := tensor.New(tensor.WithShape(2, 4, 5, 3), tensor.WithBacking(tensor.Range(dt, 0, shape.TotalSize())))
+		require.NoError(t, view.T(0, 3, 1, 2)) // its elements are not in the order of its shape
+		for name, x := range map[string]*tensor.Dense{"contiguous": in, "transposed": view} {
+			t.Run(fmt.Sprintf("%v %s", dt, name), func(t *testing.T) {
+				expected := make([]float64, 6)
+				for i := range expected {
+					for j := 0; j < 20; j++ {
+						v, err := x.At(i/3, i%3, j/5, j%5)
+						require.NoError(t, err)
+						expected[i] += reflect.ValueOf(v).Float() / 20
+					}
+				}
+
+				op := &globalAveragePoolOp{}
+				out, err := op.Do(x)
+				require.NoError(t, err)
+				require.Equal(t, tensor.Shape{2, 3, 1, 1}, out.Shape())
+				assert.InDeltaSlice(t, expected, out.Data(), 1e-4)
+
+				prealloc := tensor.New(tensor.WithShape(2, 3, 1, 1), tensor.Of(dt))
+				require.NoError(t, prealloc.Memset(reflect.ValueOf(100).Convert(dt.Type).Interface()))
+				reused, err := op.UsePreallocDo(prealloc, x)
+				require.NoError(t, err)
+				assert.True(t, reused == Value(prealloc))
+				assert.Equal(t, out.Data(), reused.Data())
+			})
+		}
+	}
+}
+
+func BenchmarkGlobalAveragePool2D(b *testing.B) {
+	op, x := &globalAveragePoolOp{}, tensor.New(tensor.WithShape(1, 64, 64, 64), tensor.Of(Float32))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := op.Do(x); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
