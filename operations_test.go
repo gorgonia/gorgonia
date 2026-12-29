@@ -1148,6 +1148,28 @@ func TestAuto(t *testing.T) {
 	}
 }
 
+// Nodes with the same hash are merged, so slices that differ by a multiple of 256 must not have the same one
+func TestSlice_largeOffsets(t *testing.T) {
+	g := NewGraph()
+	x := NodeFromAny(g, tensor.New(tensor.WithBacking(tensor.Range(Float64, 0, 600))), WithName("x"))
+	near, far := Must(Slice(x, S(0, 3))), Must(Slice(x, S(256, 259)))
+	cost := Must(Add(Must(Sum(near)), Must(Mul(Must(Sum(far)), NewConstant(2.0)))))
+	grads, err := Grad(cost, x)
+	require.NoError(t, err)
+
+	m := NewTapeMachine(g)
+	defer m.Close()
+	require.NoError(t, m.RunAll())
+	assert.Equal(t, []float64{0, 1, 2}, near.Value().Data())
+	assert.Equal(t, []float64{256, 257, 258}, far.Value().Data())
+
+	expected := make([]float64, 600)
+	for i := 0; i < 3; i++ {
+		expected[i], expected[256+i] = 1, 2
+	}
+	assert.Equal(t, expected, grads[0].Value().Data())
+}
+
 func TestSliceBNConcat(t *testing.T) {
 	testCases := []struct {
 		XInit             InitWFn
