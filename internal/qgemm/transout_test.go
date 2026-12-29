@@ -54,15 +54,30 @@ func TestGemmPackedTransOutPar(t *testing.T) {
 		ref := make([]float32, tc.m*tc.n)
 		GemmPackedPar(pw, bI8, ldb, tc.transB, bScale, tc.n, ref, tc.n, tc.relu, nil)
 
-		got := make([]float32, tc.n*tc.m)
-		GemmPackedTransOutPar(pw, bI8, ldb, tc.transB, bScale, tc.n, got, tc.m, tc.relu, nil)
-
-		for j := 0; j < tc.n; j++ {
-			for i := 0; i < tc.m; i++ {
-				want := ref[i*tc.n+j]
-				g := got[j*tc.m+i]
-				if math.Abs(float64(g-want)) > 1e-5 {
-					t.Fatalf("case %+v (i=%d,j=%d): want %g, got %g", tc, i, j, want, g)
+		// Test both compact (ldc == m) and padded (ldc == m + 5) output strides
+		// with custom parallel dispatcher.
+		parFn := func(total, grain int, fn func(from, to int)) {
+			runParallel(4, total, grain, fn)
+		}
+		for _, pad := range []int{0, 5} {
+			ldc := tc.m + pad
+			got := make([]float32, tc.n*ldc)
+			for i := range got {
+				got[i] = -999
+			}
+			GemmPackedTransOutPar(pw, bI8, ldb, tc.transB, bScale, tc.n, got, ldc, tc.relu, parFn)
+			for j := 0; j < tc.n; j++ {
+				for i := 0; i < tc.m; i++ {
+					want := ref[i*tc.n+j]
+					g := got[j*ldc+i]
+					if math.Abs(float64(g-want)) > 1e-5 {
+						t.Fatalf("case %+v pad=%d (i=%d,j=%d): want %g, got %g", tc, pad, i, j, want, g)
+					}
+				}
+				for i := tc.m; i < ldc; i++ {
+					if got[j*ldc+i] != -999 {
+						t.Fatalf("case %+v pad=%d: overwrote stride padding at (%d,%d)", tc, pad, j, i)
+					}
 				}
 			}
 		}

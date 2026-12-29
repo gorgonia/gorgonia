@@ -252,6 +252,7 @@ func packBTrans(dst []int8, b []int8, ldb, pc, j, depth, w int) {
 	startG := 0
 	if w == nr && depth >= 16 {
 		k16 := depth / 16
+		_ = b[(j+nr-1)*ldb+pc+k16*16-1]
 		packBTrans12(k16, &dst[0], &b[j*ldb+pc], ldb)
 		startG = k16 * 4
 		if startG == d4 {
@@ -347,6 +348,15 @@ func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale fl
 	m, k := pw.M, pw.K
 	if m <= 0 || n <= 0 {
 		return
+	}
+	if transOut {
+		if ldc < m || len(c) < (n-1)*ldc+m {
+			panic("qgemm: output buffer too small or ldc < m for transposed store")
+		}
+	} else {
+		if ldc < n || len(c) < (m-1)*ldc+n {
+			panic("qgemm: output buffer too small or ldc < n")
+		}
 	}
 	hasRes := res != nil
 	if k <= 0 || bScale == 0 {
@@ -734,6 +744,9 @@ func packA8(dst []int8, a []int8, lda, i0, h, k int) {
 func GemmDynamicSingle(a []int8, lda int, b []int8, ldb int, transB bool, m, n, k int, rowScales []float32, c []float32, ldc int) {
 	if m <= 0 || n <= 0 {
 		return
+	}
+	if ldc < n || len(c) < (m-1)*ldc+n {
+		panic("qgemm: output buffer too small or ldc < n")
 	}
 	if k <= 0 {
 		for i := 0; i < m; i++ {

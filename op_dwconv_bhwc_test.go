@@ -1,12 +1,38 @@
 package gorgonia
 
 import (
+	"hash"
 	"math"
 	"math/rand"
 	"testing"
 
+	"github.com/chewxy/hm"
 	"gorgonia.org/tensor"
 )
+
+type testOffsetViewOp struct{}
+
+func (testOffsetViewOp) Arity() int { return 1 }
+func (testOffsetViewOp) Type() hm.Type {
+	a := hm.TypeVariable('a')
+	return hm.NewFnType(makeTensorType(2, a), makeTensorType(2, a))
+}
+func (testOffsetViewOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
+	sh := inputs[0].(tensor.Shape)
+	return tensor.Shape{sh[0] / 2, sh[1]}, nil
+}
+func (testOffsetViewOp) Do(inputs ...Value) (Value, error) {
+	src := inputs[0].(*tensor.Dense)
+	sh := src.Shape()
+	half := src.Size() / 2
+	return tensor.New(tensor.WithShape(sh[0]/2, sh[1]), tensor.WithBacking(src.Float32s()[half:])), nil
+}
+func (testOffsetViewOp) ReturnsPtr() bool      { return true }
+func (testOffsetViewOp) CallsExtern() bool     { return false }
+func (testOffsetViewOp) OverwritesInput() int  { return -1 }
+func (testOffsetViewOp) WriteHash(h hash.Hash) { _, _ = h.Write([]byte("testOffsetViewOp")) }
+func (testOffsetViewOp) Hashcode() uint32      { return 0x12345678 }
+func (testOffsetViewOp) String() string        { return "testOffsetViewOp" }
 
 func TestDepthwiseConv2dBHWCParity(t *testing.T) {
 	rng := rand.New(rand.NewSource(123))
@@ -118,13 +144,19 @@ func TestQWeightsScaleOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	qwScaled, err := PackQWeights(wT, bT)
+	qwScaled, err := qwRef.WithOutputScale(sT)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := qwScaled.ScaleOutput(sT); err != nil {
-		t.Fatal(err)
-	}
+	// Verify negative folded scale rejects fused ReLU on QLinear.
+	mCheck := NewEagerMachine(EvalMode())
+	_ = mCheck.NoGrad(func() error {
+		x := NodeFromAny(mCheck.Graph(), tensor.New(tensor.WithShape(seq, inDim), tensor.WithBacking(xData)))
+		if _, err := QLinear(x, qwScaled, true); err == nil {
+			t.Fatalf("expected error for QLinear(relu=true) with negative folded scale")
+		}
+		return nil
+	})
 
 	m := NewEagerMachine(EvalMode())
 	err = m.NoGrad(func() error {
@@ -195,6 +227,182 @@ func TestEagerReleaseAliasAndEvalStochasticDepth(t *testing.T) {
 		return nil
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Offset-view aliasing: if an op returns a non-zero offset view into an owned
+	// buffer, EagerMachine must disown the parent buffer so releasing the parent
+	// and a zero-offset alias cannot recycle the backing array while the offset
+	// view is still live.
+	m2 := NewEagerMachine(EvalMode())
+	x2 := tensor.New(tensor.WithShape(4, 64), tensor.WithBacking(make([]float32, 4*64)))
+	if err := m2.NoGrad(func() error {
+		y, err := GELU(NodeFromAny(m2.Graph(), x2))
+		if err != nil {
+			return err
+		}
+		q, err := Reshape(y, tensor.Shape{2, 128})
+		if err != nil {
+			return err
+		}
+		// Apply a custom op returning a non-zero offset view into y's backing slice.
+		k, err := ApplyOp(testOffsetViewOp{}, y)
+		if err != nil {
+			return err
+		}
+		Release(y)
+		Release(q)
+		if len(m2.freeF32) != 0 {
+			t.Fatalf("buffer recycled while offset view k is still live")
+		}
+		_ = k
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Eval StochasticDepth on a caller-owned leaf must NOT recycle the leaf.
+	m3 := NewEagerMachine(EvalMode())
+	if err := m3.NoGrad(func() error {
+		leaf := NodeFromAny(m3.Graph(), xT)
+		sd, err := StochasticDepth(leaf, 0.2)
+		if err != nil {
+			return err
+		}
+		if sd.Value() == leaf.Value() {
+			t.Fatalf("expected ShallowClone header, not identical *tensor.Dense pointer")
+		}
+		Release(sd)
+		if len(m3.freeF32) != 0 {
+			t.Fatalf("caller-owned leaf buffer must not be recycled into pool")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDepthwiseConv2dBHWCSymDiffAndEdgeCases(t *testing.T) {
+	// Reject kernel larger than padded input even with stride > 1.
+	mErr := NewEagerMachine(EvalMode())
+	_ = mErr.NoGrad(func() error {
+		x := NodeFromAny(mErr.Graph(), tensor.New(tensor.WithShape(1, 4, 4, 8), tensor.Of(tensor.Float32)))
+		w := NodeFromAny(mErr.Graph(), tensor.New(tensor.WithShape(8, 1, 5, 5), tensor.Of(tensor.Float32)))
+		if _, err := DepthwiseConv2dBHWC(x, w, nil, []int{0, 0}, []int{2, 2}); err == nil {
+			t.Fatalf("expected error when kernel exceeds padded input with stride > 1")
+		}
+		return nil
+	})
+
+	// Gradient parity against Transpose -> GroupedConv2d -> Transpose (float32 & float64).
+	rng := rand.New(rand.NewSource(55))
+	n, h, w, c, kh, kw := 1, 6, 6, 8, 3, 3
+	xF32 := make([]float32, n*h*w*c)
+	wF32 := make([]float32, c*kh*kw)
+	bF32 := make([]float32, c)
+	for i := range xF32 {
+		xF32[i] = rng.Float32()*2 - 1
+	}
+	for i := range wF32 {
+		wF32[i] = rng.Float32()*2 - 1
+	}
+	for i := range bF32 {
+		bF32[i] = rng.Float32()*2 - 1
+	}
+
+	runGrad := func(useBHWC bool) (gx, gw, gb []float32) {
+		m := NewEagerMachine()
+		xNode := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(n, h, w, c), tensor.WithBacking(append([]float32(nil), xF32...))), RequiresGrad())
+		wNode := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(c, 1, kh, kw), tensor.WithBacking(append([]float32(nil), wF32...))), RequiresGrad())
+		bNode := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(c), tensor.WithBacking(append([]float32(nil), bF32...))), RequiresGrad())
+		var y *Node
+		var err error
+		if useBHWC {
+			y, err = DepthwiseConv2dBHWC(xNode, wNode, bNode, []int{1, 1}, []int{1, 1})
+		} else {
+			bchw, err2 := Transpose(xNode, 0, 3, 1, 2)
+			if err2 != nil {
+				t.Fatal(err2)
+			}
+			conv, err2 := GroupedConv2d(bchw, wNode, bNode, []int{1, 1}, []int{1, 1}, nil, c)
+			if err2 != nil {
+				t.Fatal(err2)
+			}
+			y, err = Transpose(conv, 0, 2, 3, 1)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		loss, err := Sum(y)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Backward(loss); err != nil {
+			t.Fatal(err)
+		}
+		gxV, err := xNode.Grad()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gwV, err := wNode.Grad()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gbV, err := bNode.Grad()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return gxV.(*tensor.Dense).Float32s(),
+			gwV.(*tensor.Dense).Float32s(),
+			gbV.(*tensor.Dense).Float32s()
+	}
+
+	rx, rw, rb := runGrad(false)
+	gx, gw, gb := runGrad(true)
+	for _, pair := range []struct {
+		name string
+		a, b []float32
+	}{{"dX", rx, gx}, {"dW", rw, gw}, {"dB", rb, gb}} {
+		for i := range pair.a {
+			if math.Abs(float64(pair.a[i]-pair.b[i])) > 1e-4 {
+				t.Fatalf("%s[%d]: want %g got %g", pair.name, i, pair.a[i], pair.b[i])
+			}
+		}
+	}
+
+	// Float64 forward parity.
+	m64 := NewEagerMachine(EvalMode())
+	x64 := make([]float64, len(xF32))
+	w64 := make([]float64, len(wF32))
+	b64 := make([]float64, len(bF32))
+	for i := range xF32 {
+		x64[i] = float64(xF32[i])
+	}
+	for i := range wF32 {
+		w64[i] = float64(wF32[i])
+	}
+	for i := range bF32 {
+		b64[i] = float64(bF32[i])
+	}
+	if err := m64.NoGrad(func() error {
+		x := NodeFromAny(m64.Graph(), tensor.New(tensor.WithShape(n, h, w, c), tensor.WithBacking(x64)))
+		wn := NodeFromAny(m64.Graph(), tensor.New(tensor.WithShape(c, 1, kh, kw), tensor.WithBacking(w64)))
+		bn := NodeFromAny(m64.Graph(), tensor.New(tensor.WithShape(c), tensor.WithBacking(b64)))
+		bchw, _ := Transpose(x, 0, 3, 1, 2)
+		conv, _ := GroupedConv2d(bchw, wn, bn, []int{1, 1}, []int{1, 1}, nil, c)
+		ref, _ := Transpose(conv, 0, 2, 3, 1)
+		got, err := DepthwiseConv2dBHWC(x, wn, bn, []int{1, 1}, []int{1, 1})
+		if err != nil {
+			return err
+		}
+		r, g := ref.Value().(*tensor.Dense).Float64s(), got.Value().(*tensor.Dense).Float64s()
+		for i := range r {
+			if math.Abs(r[i]-g[i]) > 1e-12 {
+				t.Fatalf("f64[%d]: want %g got %g", i, r[i], g[i])
+			}
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 }

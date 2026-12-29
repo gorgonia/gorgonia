@@ -49,9 +49,9 @@ func getParPool() *workerPool {
 		if nWorkers < 1 {
 			return
 		}
-		spin := 16000
+		spin := 4000
 		if nWorkers <= 3 {
-			spin = 6000
+			spin = 1500
 		}
 		p := &workerPool{
 			done:      make(chan struct{}, 1),

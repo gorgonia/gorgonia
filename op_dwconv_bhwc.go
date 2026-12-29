@@ -83,6 +83,9 @@ func (op dwConv2dBHWCOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	if op.hasBias && (s[2].Dims() != 1 || s[2][0] != c) {
 		return nil, errors.Errorf("DepthwiseConv2dBHWC bias %v does not match channels %d", s[2], c)
 	}
+	if h+2*op.pad[0] < kh || w+2*op.pad[1] < kw {
+		return nil, errors.Errorf("DepthwiseConv2dBHWC kernel %dx%d exceeds padded input %dx%d (pad %v)", kh, kw, h+2*op.pad[0], w+2*op.pad[1], op.pad)
+	}
 	oh := (h+2*op.pad[0]-kh)/op.stride[0] + 1
 	ow := (w+2*op.pad[1]-kw)/op.stride[1] + 1
 	if oh < 1 || ow < 1 {

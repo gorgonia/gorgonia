@@ -23,7 +23,8 @@ type atOp struct {
 func (op atOp) Arity() int { return 1 }
 
 // atOp has this type
-//		op :: Tensor a → a
+//
+//	op :: Tensor a → a
 func (op atOp) Type() hm.Type {
 	a := hm.TypeVariable('a')
 	tt := makeTensorType(op.d, a)
@@ -75,7 +76,8 @@ type sizeOp struct {
 func (op sizeOp) Arity() int { return 1 }
 
 // sizeOp is a function with this type:
-//		sizeOp :: Tensor d a → a
+//
+//	sizeOp :: Tensor d a → a
 func (op sizeOp) Type() hm.Type {
 	a := hm.TypeVariable('a')
 
@@ -190,8 +192,10 @@ func repeatedApply(along []int, children Nodes) (retVal *Node, err error) {
 func (op repeatOp) Arity() int { return 2 }
 
 // repeat is defined as one of the following:
-//		repeat :: Tensor-n a → a → Tensor-n a
-//		repeat :: a → Vector a
+//
+//	repeat :: Tensor-n a → a → Tensor-n a
+//	repeat :: a → Vector a
+//
 // The end result must have the same dimensions as the input
 func (op repeatOp) Type() hm.Type {
 
@@ -494,8 +498,9 @@ func newSliceOp(s tensor.Slice, along, d int) *sliceOp {
 func (op *sliceOp) Arity() int { return 1 }
 
 // slicing a tensor value T[:] has type
-// 		slice :: Tensor a → Tensor a
-// 		slice :: Tensor a → a
+//
+//	slice :: Tensor a → Tensor a
+//	slice :: Tensor a → a
 //
 // The latter is in the case where the resulting dimensions is 0, returning a scalar
 func (op *sliceOp) Type() hm.Type {
@@ -667,7 +672,8 @@ type sliceIncrOp struct {
 }
 
 // slicing a tensor value T[:] has type
-// 		slice :: Tensor a → b → Tensor a
+//
+//	slice :: Tensor a → b → Tensor a
 //
 // b can be a or Vector a
 func (op sliceIncrOp) Type() hm.Type {
@@ -866,7 +872,8 @@ type transposeOp struct {
 func (op transposeOp) Arity() int { return 1 }
 
 // transposing a tensor has type
-// 		transpose :: Tensor a → Tensor a
+//
+//	transpose :: Tensor a → Tensor a
 func (op transposeOp) Type() hm.Type {
 	a := hm.TypeVariable('a')
 	tt := makeTensorType(op.d, a)
@@ -952,7 +959,14 @@ func (op transposeOp) Do(inputs ...Value) (retVal Value, err error) {
 	return tensor.Transpose(t, throwaway...)
 }
 
-func (op transposeOp) ownsResult() {}
+func (op transposeOp) OwnsResult() bool {
+	pat := op.pattern
+	if len(pat) != 4 {
+		return false
+	}
+	return (pat[0] == 0 && pat[1] == 2 && pat[2] == 3 && pat[3] == 1) ||
+		(pat[0] == 0 && pat[1] == 3 && pat[2] == 1 && pat[3] == 2)
+}
 
 func (op transposeOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	if err := checkArity(op, len(inputs)); err != nil {
@@ -964,50 +978,96 @@ func (op transposeOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, err
 		denseBasePtr(src) == denseBasePtr(dst) ||
 		src.RequiresIterator() || dst.RequiresIterator() ||
 		!src.DataOrder().IsRowMajor() || !src.DataOrder().IsContiguous() ||
-		!dst.DataOrder().IsRowMajor() || !dst.DataOrder().IsContiguous() ||
-		src.Dtype() != tensor.Float32 {
+		!dst.DataOrder().IsRowMajor() || !dst.DataOrder().IsContiguous() {
 		return op.Do(inputs...)
 	}
 	sh := src.Shape()
 	pat := op.pattern
 	if len(sh) == 4 && len(pat) == 4 {
-		sData := src.Float32s()
-		dData := dst.Float32s()
-		// Fast parallel BHWC <-> BCHW paths: [N, C, H, W] <-> [N, H, W, C].
-		if pat[0] == 0 && pat[1] == 2 && pat[2] == 3 && pat[3] == 1 {
-			n, c, h, w := sh[0], sh[1], sh[2], sh[3]
-			hw := h * w
-			parallelFor(n*hw, grainOf(max(1, c/4)), func(from, to int) {
-				for idx := from; idx < to; idx++ {
-					bi := idx / hw
-					p := idx % hw
-					baseS := bi*c*hw + p
-					dRow := dData[idx*c : (idx+1)*c]
-					for ch := 0; ch < c; ch++ {
-						dRow[ch] = sData[baseS+ch*hw]
-					}
-				}
-			})
-			return dst, nil
-		}
-		if pat[0] == 0 && pat[1] == 3 && pat[2] == 1 && pat[3] == 2 {
-			n, h, w, c := sh[0], sh[1], sh[2], sh[3]
-			hw := h * w
-			parallelFor(n*c, grainOf(max(1, hw/4)), func(from, to int) {
-				for idx := from; idx < to; idx++ {
-					bi := idx / c
-					ch := idx % c
-					baseS := bi*hw*c + ch
-					dRow := dData[idx*hw : (idx+1)*hw]
-					for p := 0; p < hw; p++ {
-						dRow[p] = sData[baseS+p*c]
-					}
-				}
-			})
-			return dst, nil
+		switch src.Dtype() {
+		case tensor.Float32:
+			if transpose4DF32(dst.Float32s(), src.Float32s(), sh, pat) {
+				return dst, nil
+			}
+		case tensor.Float64:
+			if transpose4DF64(dst.Float64s(), src.Float64s(), sh, pat) {
+				return dst, nil
+			}
 		}
 	}
 	return op.Do(inputs...)
+}
+
+func transpose4DF32(dData, sData []float32, sh tensor.Shape, pat []int) bool {
+	if pat[0] == 0 && pat[1] == 2 && pat[2] == 3 && pat[3] == 1 {
+		n, c, h, w := sh[0], sh[1], sh[2], sh[3]
+		hw := h * w
+		parallelFor(n*hw, grainOf(max(1, c/4)), func(from, to int) {
+			for idx := from; idx < to; idx++ {
+				bi := idx / hw
+				p := idx % hw
+				baseS := bi*c*hw + p
+				dRow := dData[idx*c : (idx+1)*c]
+				for ch := 0; ch < c; ch++ {
+					dRow[ch] = sData[baseS+ch*hw]
+				}
+			}
+		})
+		return true
+	}
+	if pat[0] == 0 && pat[1] == 3 && pat[2] == 1 && pat[3] == 2 {
+		n, h, w, c := sh[0], sh[1], sh[2], sh[3]
+		hw := h * w
+		parallelFor(n*c, grainOf(max(1, hw/4)), func(from, to int) {
+			for idx := from; idx < to; idx++ {
+				bi := idx / c
+				ch := idx % c
+				baseS := bi*hw*c + ch
+				dRow := dData[idx*hw : (idx+1)*hw]
+				for p := 0; p < hw; p++ {
+					dRow[p] = sData[baseS+p*c]
+				}
+			}
+		})
+		return true
+	}
+	return false
+}
+
+func transpose4DF64(dData, sData []float64, sh tensor.Shape, pat []int) bool {
+	if pat[0] == 0 && pat[1] == 2 && pat[2] == 3 && pat[3] == 1 {
+		n, c, h, w := sh[0], sh[1], sh[2], sh[3]
+		hw := h * w
+		parallelFor(n*hw, grainOf(max(1, c/4)), func(from, to int) {
+			for idx := from; idx < to; idx++ {
+				bi := idx / hw
+				p := idx % hw
+				baseS := bi*c*hw + p
+				dRow := dData[idx*c : (idx+1)*c]
+				for ch := 0; ch < c; ch++ {
+					dRow[ch] = sData[baseS+ch*hw]
+				}
+			}
+		})
+		return true
+	}
+	if pat[0] == 0 && pat[1] == 3 && pat[2] == 1 && pat[3] == 2 {
+		n, h, w, c := sh[0], sh[1], sh[2], sh[3]
+		hw := h * w
+		parallelFor(n*c, grainOf(max(1, hw/4)), func(from, to int) {
+			for idx := from; idx < to; idx++ {
+				bi := idx / c
+				ch := idx % c
+				baseS := bi*hw*c + ch
+				dRow := dData[idx*hw : (idx+1)*hw]
+				for p := 0; p < hw; p++ {
+					dRow[p] = sData[baseS+p*c]
+				}
+			}
+		})
+		return true
+	}
+	return false
 }
 
 func (op transposeOp) ReturnsPtr() bool     { return false }
@@ -1047,7 +1107,8 @@ type concatOp struct {
 func (op concatOp) Arity() int { return -1 }
 
 // concat only works for Tensor types
-//		concat :: Tensor a → Tensor a → ... → Tensor a
+//
+//	concat :: Tensor a → Tensor a → ... → Tensor a
 func (op concatOp) Type() hm.Type {
 	tt := makeTensorType(op.d, hm.TypeVariable('a'))
 	fnt := make([]hm.Type, op.children+1)

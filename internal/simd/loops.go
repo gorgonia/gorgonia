@@ -194,24 +194,32 @@ func DWConvBHWCPixel(dst, inBase, wBase, bias []float32, c, kRows, kCols, inRowS
 	if c <= 0 {
 		return
 	}
+	if bias != nil && len(bias) < c {
+		panic("simd: DWConvBHWCPixel bias shorter than channels")
+	}
 	dst = dst[:c]
 	if kRows <= 0 || kCols <= 0 {
-		if len(bias) >= c {
+		if bias != nil {
 			copy(dst, bias[:c])
 		} else {
 			clear(dst)
 		}
 		return
 	}
+	inNeed := (kRows-1)*inRowStride + (kCols-1)*c + c
+	wNeed := (kRows-1)*wRowStride + (kCols-1)*c + c
+	if len(inBase) < inNeed || len(wBase) < wNeed {
+		panic("simd: DWConvBHWCPixel input or weight slice too short")
+	}
 	var pBias *float32
-	if len(bias) >= c {
+	if bias != nil {
 		pBias = &bias[0]
 	}
 	if Available && c >= 4 {
 		dwConvBHWCPixel(c, &dst[0], &inBase[0], &wBase[0], pBias, kRows, kCols, inRowStride, wRowStride)
 		return
 	}
-	if len(bias) >= c {
+	if bias != nil {
 		copy(dst, bias[:c])
 	} else {
 		clear(dst)
