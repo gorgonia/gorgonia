@@ -66,3 +66,25 @@ func relu(n int, out, x *float32) {
 		}
 	}
 }
+
+func addRelu(n int, out, a, b *float32) {
+	dst, sb := unsafe.Slice(out, n), unsafe.Slice(b, n)
+	for i, va := range unsafe.Slice(a, n) {
+		if v := va + sb[i]; v > 0 {
+			dst[i] = v
+		} else {
+			dst[i] = 0
+		}
+	}
+}
+
+func fill(n int, dst *float32, val float32) {
+	s := unsafe.Slice(dst, n)
+	for i := range s {
+		s[i] = val
+	}
+}
+
+func softmaxRow(n int, out, x *float32) {
+	softmaxRowGeneric(unsafe.Slice(out, n), unsafe.Slice(x, n))
+}

@@ -16,6 +16,7 @@
 #define FRINTN(n, d) WORD $(0x4E218800 | (n)<<5 | (d))
 #define FCVTNS(n, d) WORD $(0x4E21A800 | (n)<<5 | (d))
 #define FADDP(m, n, d) WORD $(0x6E20D400 | (m)<<16 | (n)<<5 | (d))
+#define FMAXP(m, n, d) WORD $(0x6E20F400 | (m)<<16 | (n)<<5 | (d))
 // SIGN fills each element with its sign bit
 #define SIGN(n, d) WORD $(0x4F210400 | (n)<<5 | (d))
 
@@ -414,4 +415,322 @@ relu_loop4:
 	BGE  relu_loop4
 
 relu_done:
+	RET
+
+// func addRelu(n int, out, a, b *float32)
+TEXT ·addRelu(SB), NOSPLIT, $0-32
+	MOVD n+0(FP), R0
+	MOVD out+8(FP), R1
+	MOVD a+16(FP), R2
+	MOVD b+24(FP), R3
+	VEOR V16.B16, V16.B16, V16.B16
+	SUBS $16, R0
+	BLT  addrelu_tail4
+
+addrelu_loop16:
+	VLD1.P 64(R2), [V0.S4, V1.S4, V2.S4, V3.S4]
+	VLD1.P 64(R3), [V4.S4, V5.S4, V6.S4, V7.S4]
+	FADD(4, 0, 0)
+	FADD(5, 1, 1)
+	FADD(6, 2, 2)
+	FADD(7, 3, 3)
+	FMAX(0, 16, 0)
+	FMAX(1, 16, 1)
+	FMAX(2, 16, 2)
+	FMAX(3, 16, 3)
+	VST1.P [V0.S4, V1.S4, V2.S4, V3.S4], 64(R1)
+	SUBS $16, R0
+	BGE  addrelu_loop16
+
+addrelu_tail4:
+	ADDS $12, R0
+	BLT  addrelu_done
+
+addrelu_loop4:
+	VLD1.P 16(R2), [V0.S4]
+	VLD1.P 16(R3), [V4.S4]
+	FADD(4, 0, 0)
+	FMAX(0, 16, 0)
+	VST1.P [V0.S4], 16(R1)
+	SUBS $4, R0
+	BGE  addrelu_loop4
+
+addrelu_done:
+	RET
+
+// func fill(n int, dst *float32, val float32)
+TEXT ·fill(SB), NOSPLIT, $0-20
+	MOVD  n+0(FP), R0
+	MOVD  dst+8(FP), R1
+	FMOVS val+16(FP), F0
+	VDUP  V0.S[0], V0.S4
+	VORR  V0.B16, V0.B16, V1.B16
+	VORR  V0.B16, V0.B16, V2.B16
+	VORR  V0.B16, V0.B16, V3.B16
+	SUBS  $16, R0
+	BLT   fill_tail4
+
+fill_loop16:
+	VST1.P [V0.S4, V1.S4, V2.S4, V3.S4], 64(R1)
+	SUBS $16, R0
+	BGE  fill_loop16
+
+fill_tail4:
+	ADDS $12, R0
+	BLT  fill_done
+
+fill_loop4:
+	VST1.P [V0.S4], 16(R1)
+	SUBS $4, R0
+	BGE  fill_loop4
+
+fill_done:
+	RET
+
+DATA smConst<>+0(SB)/4, $-87.0
+DATA smConst<>+4(SB)/4, $1.44269504088896341
+DATA smConst<>+8(SB)/4, $0.693359375
+DATA smConst<>+12(SB)/4, $-2.12194440e-4
+DATA smConst<>+16(SB)/4, $1.0
+DATA smConst<>+20(SB)/4, $0.5
+DATA smConst<>+24(SB)/4, $0.166666667
+DATA smConst<>+28(SB)/4, $0.0416666667
+DATA smConst<>+32(SB)/4, $0.00833333333
+DATA smConst<>+36(SB)/4, $0.00138888889
+GLOBL smConst<>(SB), RODATA|NOPTR, $40
+
+// func softmaxRow(n int, out, x *float32)
+// Caller guarantees n >= 4. out and x may alias.
+TEXT ·softmaxRow(SB), NOSPLIT, $0-24
+	MOVD n+0(FP), R0
+	MOVD out+8(FP), R1
+	MOVD x+16(FP), R2
+
+	MOVD R0, R3
+	MOVD R2, R4
+	VLD1 (R4), [V16.S4]
+	VORR V16.B16, V16.B16, V17.B16
+	VORR V16.B16, V16.B16, V18.B16
+	VORR V16.B16, V16.B16, V19.B16
+	SUBS $16, R3
+	BLT  sm_max_tail4
+
+sm_max_loop16:
+	VLD1.P 64(R4), [V0.S4, V1.S4, V2.S4, V3.S4]
+	FMAX(0, 16, 16)
+	FMAX(1, 17, 17)
+	FMAX(2, 18, 18)
+	FMAX(3, 19, 19)
+	SUBS $16, R3
+	BGE  sm_max_loop16
+
+sm_max_tail4:
+	ADDS $12, R3
+	BLT  sm_max_reduce
+
+sm_max_loop4:
+	VLD1.P 16(R4), [V0.S4]
+	FMAX(0, 16, 16)
+	SUBS $4, R3
+	BGE  sm_max_loop4
+
+sm_max_reduce:
+	FMAX(17, 16, 16)
+	FMAX(19, 18, 18)
+	FMAX(18, 16, 16)
+	FMAXP(16, 16, 16)
+	FMAXP(16, 16, 16)
+	ADDS $4, R3
+	BEQ  sm_pass2_init
+
+sm_max_loop1:
+	VLD1R.P 4(R4), [V0.S4]
+	FMAX(0, 16, 16)
+	SUBS $1, R3
+	BNE  sm_max_loop1
+
+sm_pass2_init:
+	MOVD    $smConst<>(SB), R5
+	VLD1R.P 4(R5), [V24.S4]
+	VLD1R.P 4(R5), [V25.S4]
+	VLD1R.P 4(R5), [V26.S4]
+	VLD1R.P 4(R5), [V27.S4]
+	VLD1R.P 4(R5), [V28.S4]
+	VLD1R.P 4(R5), [V29.S4]
+	VLD1R.P 4(R5), [V30.S4]
+	VLD1R.P 4(R5), [V31.S4]
+	VLD1R.P 4(R5), [V14.S4]
+	VLD1R.P 4(R5), [V15.S4]
+
+	VEOR V20.B16, V20.B16, V20.B16
+	VEOR V21.B16, V21.B16, V21.B16
+	VEOR V22.B16, V22.B16, V22.B16
+
+	MOVD R0, R3
+	MOVD R1, R6
+	MOVD R2, R4
+	SUBS $8, R3
+	BLT  sm_exp_tail4
+
+sm_exp_loop8:
+	VLD1.P 32(R4), [V0.S4, V1.S4]
+	FSUB(16, 0, 0)
+	FSUB(16, 1, 1)
+	FMAX(24, 0, 0)
+	FMAX(24, 1, 1)
+	FMUL(25, 0, 2)
+	FMUL(25, 1, 3)
+	FRINTN(2, 2)
+	FRINTN(3, 3)
+	FMLS(26, 2, 0)
+	FMLS(26, 3, 1)
+	FMLS(27, 2, 0)
+	FMLS(27, 3, 1)
+
+	VORR V14.B16, V14.B16, V6.B16
+	VORR V14.B16, V14.B16, V7.B16
+	FMLA(0, 15, 6)
+	FMLA(1, 15, 7)
+	VORR V31.B16, V31.B16, V4.B16
+	VORR V31.B16, V31.B16, V5.B16
+	FMLA(0, 6, 4)
+	FMLA(1, 7, 5)
+	VORR V30.B16, V30.B16, V6.B16
+	VORR V30.B16, V30.B16, V7.B16
+	FMLA(0, 4, 6)
+	FMLA(1, 5, 7)
+	VORR V29.B16, V29.B16, V4.B16
+	VORR V29.B16, V29.B16, V5.B16
+	FMLA(0, 6, 4)
+	FMLA(1, 7, 5)
+	VORR V28.B16, V28.B16, V6.B16
+	VORR V28.B16, V28.B16, V7.B16
+	FMLA(0, 4, 6)
+	FMLA(1, 5, 7)
+	VORR V28.B16, V28.B16, V4.B16
+	VORR V28.B16, V28.B16, V5.B16
+	FMLA(0, 6, 4)
+	FMLA(1, 7, 5)
+
+	FCVTNS(2, 2)
+	FCVTNS(3, 3)
+	VSHL $23, V2.S4, V2.S4
+	VSHL $23, V3.S4, V3.S4
+	VADD V2.S4, V4.S4, V4.S4
+	VADD V3.S4, V5.S4, V5.S4
+
+	VST1.P [V4.S4, V5.S4], 32(R6)
+	FADD(4, 20, 20)
+	FADD(5, 21, 21)
+	SUBS $8, R3
+	BGE  sm_exp_loop8
+
+sm_exp_tail4:
+	ADDS $4, R3
+	BLT  sm_exp_tail1
+
+	VLD1.P 16(R4), [V0.S4]
+	FSUB(16, 0, 0)
+	FMAX(24, 0, 0)
+	FMUL(25, 0, 1)
+	FRINTN(1, 1)
+	FMLS(26, 1, 0)
+	FMLS(27, 1, 0)
+	VORR V14.B16, V14.B16, V2.B16
+	FMLA(0, 15, 2)
+	VORR V31.B16, V31.B16, V3.B16
+	FMLA(0, 2, 3)
+	VORR V30.B16, V30.B16, V2.B16
+	FMLA(0, 3, 2)
+	VORR V29.B16, V29.B16, V3.B16
+	FMLA(0, 2, 3)
+	VORR V28.B16, V28.B16, V2.B16
+	FMLA(0, 3, 2)
+	VORR V28.B16, V28.B16, V3.B16
+	FMLA(0, 2, 3)
+	FCVTNS(1, 1)
+	VSHL $23, V1.S4, V1.S4
+	VADD V1.S4, V3.S4, V3.S4
+	VST1.P [V3.S4], 16(R6)
+	FADD(3, 20, 20)
+	SUB  $4, R3
+
+sm_exp_tail1:
+	ADDS $4, R3
+	BEQ  sm_pass3_init
+
+sm_exp_loop1:
+	VLD1R.P 4(R4), [V0.S4]
+	FSUB(16, 0, 0)
+	FMAX(24, 0, 0)
+	FMUL(25, 0, 1)
+	FRINTN(1, 1)
+	FMLS(26, 1, 0)
+	FMLS(27, 1, 0)
+	VORR V14.B16, V14.B16, V2.B16
+	FMLA(0, 15, 2)
+	VORR V31.B16, V31.B16, V3.B16
+	FMLA(0, 2, 3)
+	VORR V30.B16, V30.B16, V2.B16
+	FMLA(0, 3, 2)
+	VORR V29.B16, V29.B16, V3.B16
+	FMLA(0, 2, 3)
+	VORR V28.B16, V28.B16, V2.B16
+	FMLA(0, 3, 2)
+	VORR V28.B16, V28.B16, V3.B16
+	FMLA(0, 2, 3)
+	FCVTNS(1, 1)
+	VSHL $23, V1.S4, V1.S4
+	VADD V1.S4, V3.S4, V3.S4
+	FMOVS.P F3, 4(R6)
+	FADDS F3, F22, F22
+	SUBS $1, R3
+	BNE  sm_exp_loop1
+
+sm_pass3_init:
+	FADD(21, 20, 20)
+	FADDP(20, 20, 20)
+	FADDP(20, 20, 20)
+	FADDS F22, F20, F20
+	FDIVS F20, F28, F20
+	VDUP  V20.S[0], V20.S4
+
+	MOVD R0, R3
+	MOVD R1, R6
+	SUBS $16, R3
+	BLT  sm_scale_tail4
+
+sm_scale_loop16:
+	VLD1 (R6), [V0.S4, V1.S4, V2.S4, V3.S4]
+	FMUL(20, 0, 0)
+	FMUL(20, 1, 1)
+	FMUL(20, 2, 2)
+	FMUL(20, 3, 3)
+	VST1.P [V0.S4, V1.S4, V2.S4, V3.S4], 64(R6)
+	SUBS $16, R3
+	BGE  sm_scale_loop16
+
+sm_scale_tail4:
+	ADDS $12, R3
+	BLT  sm_scale_tail1
+
+sm_scale_loop4:
+	VLD1 (R6), [V0.S4]
+	FMUL(20, 0, 0)
+	VST1.P [V0.S4], 16(R6)
+	SUBS $4, R3
+	BGE  sm_scale_loop4
+
+sm_scale_tail1:
+	ADDS $4, R3
+	BEQ  sm_done
+
+sm_scale_loop1:
+	FMOVS (R6), F0
+	FMULS F20, F0, F0
+	FMOVS.P F0, 4(R6)
+	SUBS $1, R3
+	BNE  sm_scale_loop1
+
+sm_done:
 	RET

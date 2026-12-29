@@ -3,6 +3,7 @@ package gorgonia
 import (
 	"math/bits"
 	"sort"
+	"unsafe"
 
 	"github.com/chewxy/hm"
 	"github.com/pkg/errors"
@@ -58,8 +59,15 @@ type EagerMachine struct {
 	// Released NoGrad buffers are pooled by power-of-2 capacity bucket so
 	// varying input shapes (e.g. different image aspect ratios) share the
 	// same bounded scratch memory instead of accumulating per-shape pools.
-	freeF32 map[int][][]float32
-	freeF64 map[int][][]float64
+	// origF32/origF64 preserve each borrowed slice's full original capacity
+	// across tensor.WithBacking (which views only [:need]).
+	// aliasCount tracks backing pointers shared by view ops (e.g. Reshape)
+	// so Release never recycles a slice still referenced by a sibling node.
+	freeF32    map[int][][]float32
+	freeF64    map[int][][]float64
+	origF32    map[*float32][]float32
+	origF64    map[*float64][]float64
+	aliasCount map[uintptr]int
 }
 
 // NewEagerMachine creates a VM that executes operations as they are applied. Nodes have to be created in the graph returned by Graph().
@@ -91,6 +99,9 @@ func (m *EagerMachine) Reset() {
 	m.free = nil
 	m.freeF32 = nil
 	m.freeF64 = nil
+	m.origF32 = nil
+	m.origF64 = nil
+	m.aliasCount = nil
 }
 
 // Close does the same as Reset: the machine holds no external resources. It exists to satisfy the VM interface.
@@ -323,6 +334,20 @@ func (m *EagerMachine) exec(n *Node) error {
 	}
 	n.boundTo = v
 
+	if m.noGrad && !m.inBackward {
+		if outPtr := denseBasePtr(v); outPtr != 0 {
+			for _, in := range inputs {
+				if denseBasePtr(in) == outPtr {
+					if m.aliasCount == nil {
+						m.aliasCount = make(map[uintptr]int)
+					}
+					m.aliasCount[outPtr]++
+					break
+				}
+			}
+		}
+	}
+
 	n.requiresGrad = !m.noGrad && n.dependsOnGrad()
 	if !n.requiresGrad {
 		n.children = nil // nothing will ever walk through this node, so let go of the history
@@ -357,11 +382,30 @@ func Release(nodes ...*Node) {
 	}
 }
 
+func denseBasePtr(v Value) uintptr {
+	t, ok := v.(*tensor.Dense)
+	if !ok {
+		return 0
+	}
+	switch t.Dtype() {
+	case tensor.Float32:
+		if s := t.Float32s(); len(s) > 0 {
+			return uintptr(unsafe.Pointer(&s[0]))
+		}
+	case tensor.Float64:
+		if s := t.Float64s(); len(s) > 0 {
+			return uintptr(unsafe.Pointer(&s[0]))
+		}
+	}
+	return 0
+}
+
 // Release returns the backing slices of dead intermediate nodes to the
 // machine's capacity-bucketed reuse pool during NoGrad inference so subsequent
 // ops (even with slightly different shapes) reuse their memory without
 // allocating or unboundedly growing RSS. Nodes that require gradients, scalars,
-// non-contiguous views, or nil nodes are ignored.
+// non-contiguous views, aliased views still referenced by sibling nodes, or
+// nil nodes are detached without recycling their backing slice.
 // Callers must not read a released node's value afterward.
 func (m *EagerMachine) Release(nodes ...*Node) {
 	if !m.noGrad || m.inBackward {
@@ -375,11 +419,23 @@ func (m *EagerMachine) Release(nodes ...*Node) {
 		if !ok || t.Shape().Dims() > 4 || t.RequiresIterator() || !t.DataOrder().IsRowMajor() || !t.DataOrder().IsContiguous() {
 			continue
 		}
+		if ptr := denseBasePtr(t); ptr != 0 && m.aliasCount[ptr] > 0 {
+			m.aliasCount[ptr]--
+			if m.aliasCount[ptr] == 0 {
+				delete(m.aliasCount, ptr)
+			}
+			n.boundTo = nil
+			continue
+		}
 		switch t.Dtype() {
 		case tensor.Float32:
 			s := t.Float32s()
-			if cap(s) == 0 {
+			if len(s) == 0 {
 				continue
+			}
+			if orig, ok := m.origF32[&s[0]]; ok {
+				delete(m.origF32, &s[0])
+				s = orig
 			}
 			b := sizeBucket(cap(s))
 			if m.freeF32 == nil {
@@ -391,8 +447,12 @@ func (m *EagerMachine) Release(nodes ...*Node) {
 			n.boundTo = nil
 		case tensor.Float64:
 			s := t.Float64s()
-			if cap(s) == 0 {
+			if len(s) == 0 {
 				continue
+			}
+			if orig, ok := m.origF64[&s[0]]; ok {
+				delete(m.origF64, &s[0])
+				s = orig
 			}
 			b := sizeBucket(cap(s))
 			if m.freeF64 == nil {
@@ -421,10 +481,17 @@ func (m *EagerMachine) borrowNoGrad(dt tensor.Dtype, shape tensor.Shape) Value {
 			list := m.freeF32[k]
 			for i := len(list) - 1; i >= 0; i-- {
 				if cap(list[i]) >= need {
-					s := list[i][:need]
+					orig := list[i]
 					list[i] = list[len(list)-1]
 					list[len(list)-1] = nil
 					m.freeF32[k] = list[:len(list)-1]
+					s := orig[:need]
+					if cap(orig) > need {
+						if m.origF32 == nil {
+							m.origF32 = make(map[*float32][]float32)
+						}
+						m.origF32[&orig[0]] = orig
+					}
 					return tensor.New(tensor.WithShape(shape.Clone()...), tensor.WithBacking(s))
 				}
 			}
@@ -437,10 +504,17 @@ func (m *EagerMachine) borrowNoGrad(dt tensor.Dtype, shape tensor.Shape) Value {
 			list := m.freeF64[k]
 			for i := len(list) - 1; i >= 0; i-- {
 				if cap(list[i]) >= need {
-					s := list[i][:need]
+					orig := list[i]
 					list[i] = list[len(list)-1]
 					list[len(list)-1] = nil
 					m.freeF64[k] = list[:len(list)-1]
+					s := orig[:need]
+					if cap(orig) > need {
+						if m.origF64 == nil {
+							m.origF64 = make(map[*float64][]float64)
+						}
+						m.origF64[&orig[0]] = orig
+					}
 					return tensor.New(tensor.WithShape(shape.Clone()...), tensor.WithBacking(s))
 				}
 			}

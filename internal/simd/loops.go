@@ -1,6 +1,8 @@
 // Package simd has loops over float32s that use vector instructions on arm64. On other architectures they are written in Go.
 package simd
 
+import "math"
+
 // Dot returns the inner product of a and b. b has to be at least as long as a.
 func Dot(a, b []float32) float32 {
 	if len(a) == 0 {
@@ -93,5 +95,65 @@ func ReLU(out, x []float32) {
 		} else {
 			out[i] = 0
 		}
+	}
+}
+
+// AddReLU computes out[i] = max(a[i] + b[i], 0).
+func AddReLU(out, a, b []float32) {
+	out, b = out[:len(a)], b[:len(a)]
+	n := len(a) &^ 3
+	if n > 0 {
+		addRelu(n, &out[0], &a[0], &b[0])
+	}
+	for i := n; i < len(a); i++ {
+		if v := a[i] + b[i]; v > 0 {
+			out[i] = v
+		} else {
+			out[i] = 0
+		}
+	}
+}
+
+// Fill sets every element of dst to val.
+func Fill(dst []float32, val float32) {
+	n := len(dst) &^ 3
+	if n > 0 {
+		fill(n, &dst[0], val)
+	}
+	for i := n; i < len(dst); i++ {
+		dst[i] = val
+	}
+}
+
+// SoftmaxRow computes out[i] = exp(x[i] - max(x)) / sum(exp(x - max(x))).
+// out and x may alias for in-place execution.
+func SoftmaxRow(out, x []float32) {
+	if len(x) == 0 {
+		return
+	}
+	out = out[:len(x)]
+	if Available && len(x) >= 4 {
+		softmaxRow(len(x), &out[0], &x[0])
+		return
+	}
+	softmaxRowGeneric(out, x)
+}
+
+func softmaxRowGeneric(out, x []float32) {
+	maxVal := x[0]
+	for _, v := range x[1:] {
+		if v > maxVal || math.IsNaN(float64(v)) {
+			maxVal = v
+		}
+	}
+	var sum float32
+	for i, v := range x {
+		e := float32(math.Exp(float64(v - maxVal)))
+		out[i] = e
+		sum += e
+	}
+	inv := 1 / sum
+	for i := range out {
+		out[i] *= inv
 	}
 }

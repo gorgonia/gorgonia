@@ -48,6 +48,9 @@ func parallelFor(n, grain int, fn func(from, to int)) {
 	if workers > procs {
 		workers = procs
 	}
+	if getParPool().run(workers, n, size, fn) {
+		return
+	}
 
 	var next int64
 	work := func() {
@@ -188,15 +191,27 @@ func gemm[T float](transA, transB bool, m, n, k int, alpha T, a, b []T, beta T, 
 
 // gemmStrided is like gemm, with explicit row stride ldc (>= n) for c.
 func gemmStrided[T float](transA, transB bool, m, n, k int, alpha T, a, b []T, beta T, c []T, ldc int) {
+	lda, ldb := k, n
+	if transA {
+		lda = m
+	}
+	if transB {
+		ldb = k
+	}
+	gemmStridedAll(transA, transB, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+}
+
+// gemmStridedAll computes c = alpha·op(a)·op(b) + beta·c with explicit row strides lda, ldb, ldc.
+func gemmStridedAll[T float](transA, transB bool, m, n, k int, alpha T, a []T, lda int, b []T, ldb int, beta T, c []T, ldc int) {
 	if m == 0 || n == 0 {
 		return
 	}
-	tA, tB, lda, ldb := blas.NoTrans, blas.NoTrans, k, n
+	tA, tB := blas.NoTrans, blas.NoTrans
 	if transA {
-		tA, lda = blas.Trans, m
+		tA = blas.Trans
 	}
 	if transB {
-		tB, ldb = blas.Trans, k
+		tB = blas.Trans
 	}
 	switch c := any(c).(type) {
 	case []float32:

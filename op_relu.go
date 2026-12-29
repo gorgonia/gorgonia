@@ -5,9 +5,79 @@ import (
 	"hash"
 
 	"github.com/chewxy/hm"
+	"github.com/pkg/errors"
 	"gorgonia.org/gorgonia/internal/simd"
 	"gorgonia.org/tensor"
 )
+
+// AddReLU computes max(a + b, 0) elementwise in a single fused pass for
+// same-shape tensors.
+func AddReLU(a, b *Node) (*Node, error) {
+	return ApplyOp(addReluOp{}, a, b)
+}
+
+type addReluOp struct{}
+
+func (op addReluOp) Arity() int { return 2 }
+
+func (op addReluOp) Type() hm.Type {
+	a := hm.TypeVariable('a')
+	return hm.NewFnType(a, a, a)
+}
+
+func (op addReluOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
+	s, err := shapesOf(op, inputs)
+	if err != nil {
+		return nil, err
+	}
+	if !s[0].Eq(s[1]) {
+		return nil, errors.Errorf("AddReLU requires equal shapes. Got %v and %v", s[0], s[1])
+	}
+	return s[0].Clone(), nil
+}
+
+func (op addReluOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
+
+func (op addReluOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
+	return doKernel(op, prealloc, inputs,
+		func(out []float32, in []*tensor.Dense) {
+			a, b := in[0].Float32s(), in[1].Float32s()
+			parallelFor(len(a), 65536, func(from, to int) { simd.AddReLU(out[from:to], a[from:to], b[from:to]) })
+		},
+		func(out []float64, in []*tensor.Dense) {
+			a, b := in[0].Float64s(), in[1].Float64s()
+			parallelFor(len(a), 65536, func(from, to int) {
+				for i := from; i < to; i++ {
+					if v := a[i] + b[i]; v > 0 {
+						out[i] = v
+					} else {
+						out[i] = 0
+					}
+				}
+			})
+		})
+}
+
+func (op addReluOp) ownsResult()               {}
+func (op addReluOp) ReturnsPtr() bool          { return false }
+func (op addReluOp) CallsExtern() bool         { return false }
+func (op addReluOp) OverwritesInput() int      { return -1 }
+func (op addReluOp) WriteHash(h hash.Hash)     { fmt.Fprint(h, op.String()) }
+func (op addReluOp) Hashcode() uint32          { return simpleHash(op) }
+func (op addReluOp) String() string            { return "AddReLU" }
+func (op addReluOp) DiffWRT(inputs int) []bool { return []bool{true, true} }
+
+func (op addReluOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
+	if err := checkArity(op, len(inputs)); err != nil {
+		return nil, err
+	}
+	sum, err := Add(inputs[0], inputs[1])
+	if err != nil {
+		return nil, err
+	}
+	d, err := ApplyOp(reluDiffOp{}, sum, grad)
+	return Nodes{d, d}, err
+}
 
 type reluOp struct{}
 

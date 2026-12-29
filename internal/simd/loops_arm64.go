@@ -32,3 +32,18 @@ func dots8(h, n int, a *float32, strideA int, b *float32, strideB int, sums *[8]
 //
 //go:noescape
 func relu(n int, out, x *float32)
+
+// addRelu needs n to be a positive multiple of 4.
+//
+//go:noescape
+func addRelu(n int, out, a, b *float32)
+
+// fill needs n to be a positive multiple of 4.
+//
+//go:noescape
+func fill(n int, dst *float32, val float32)
+
+// softmaxRow needs n >= 4.
+//
+//go:noescape
+func softmaxRow(n int, out, x *float32)
