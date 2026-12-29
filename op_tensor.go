@@ -612,6 +612,33 @@ func (op *sliceOp) Do(inputs ...Value) (retVal Value, err error) {
 	return
 }
 
+// UsePreallocDo copies the slice to the memory that the VM allocates because of CallsExtern
+func (op *sliceOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
+	if err := checkArity(op, len(inputs)); err != nil {
+		return nil, err
+	}
+	in, ok := inputs[0].(*tensor.Dense)
+	out, isDense := prealloc.(*tensor.Dense)
+	if !ok || !isDense || in.Dtype() != out.Dtype() || out.RequiresIterator() || in.IsMasked() {
+		return op.Do(inputs...)
+	}
+	slices := make([]tensor.Slice, in.Dims())
+	if !op.all() {
+		slices[op.along] = op
+	}
+	v, err := in.Slice(slices...)
+	if err != nil {
+		return nil, errors.Wrapf(err, sliceFail, slices)
+	}
+	if v.IsScalar() || !v.Shape().Eq(out.Shape()) || !v.DataOrder().HasSameOrder(out.DataOrder()) {
+		return op.Do(inputs...)
+	}
+	if err = tensor.Copy(out, v); err != nil {
+		return nil, errors.Wrapf(err, doFail, op)
+	}
+	return out, nil
+}
+
 func (op *sliceOp) ReturnsPtr() bool     { return true }
 func (op *sliceOp) CallsExtern() bool    { return true }
 func (op *sliceOp) OverwritesInput() int { return -1 }
@@ -935,6 +962,17 @@ func (op transposeOp) Do(inputs ...Value) (retVal Value, err error) {
 
 	t := inputs[0].(tensor.Tensor)
 
+	if d, ok := t.(*tensor.Dense); ok && op.OwnsResult() && (d.Dtype() == Float32 || d.Dtype() == Float64) {
+		var shp tensor.Shape
+		if shp, err = op.InferShape(d.Shape()); err != nil {
+			return nil, err
+		}
+		out := tensor.New(tensor.Of(d.Dtype()), tensor.WithShape(shp...))
+		if op.direct(out, d) {
+			return out, nil
+		}
+	}
+
 	throwaway := tensor.BorrowInts(len(op.pattern))
 	copy(throwaway, op.pattern)
 	// return tensor.T(t, throwaway...)
@@ -957,28 +995,33 @@ func (op transposeOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, err
 	}
 	src, ok1 := inputs[0].(*tensor.Dense)
 	dst, ok2 := prealloc.(*tensor.Dense)
-	if !ok1 || !ok2 || src.Dtype() != dst.Dtype() || src.Size() != dst.Size() ||
+	if ok1 && ok2 && op.direct(dst, src) {
+		return dst, nil
+	}
+	return op.Do(inputs...)
+}
+
+// direct transposes src into dst in one pass. It returns false if it can't, which leaves dst as it was.
+func (op transposeOp) direct(dst, src *tensor.Dense) bool {
+	if src.Dtype() != dst.Dtype() || src.Size() != dst.Size() ||
 		denseBasePtr(src) == denseBasePtr(dst) ||
 		src.RequiresIterator() || dst.RequiresIterator() ||
 		!src.DataOrder().IsRowMajor() || !src.DataOrder().IsContiguous() ||
 		!dst.DataOrder().IsRowMajor() || !dst.DataOrder().IsContiguous() {
-		return op.Do(inputs...)
+		return false
 	}
 	sh := src.Shape()
 	pat := op.pattern
-	if len(sh) == 4 && len(pat) == 4 {
-		switch src.Dtype() {
-		case tensor.Float32:
-			if transpose4DF32(dst.Float32s(), src.Float32s(), sh, pat) {
-				return dst, nil
-			}
-		case tensor.Float64:
-			if transpose4DF64(dst.Float64s(), src.Float64s(), sh, pat) {
-				return dst, nil
-			}
-		}
+	if len(sh) != 4 || len(pat) != 4 {
+		return false
 	}
-	return op.Do(inputs...)
+	switch src.Dtype() {
+	case tensor.Float32:
+		return transpose4DF32(dst.Float32s(), src.Float32s(), sh, pat)
+	case tensor.Float64:
+		return transpose4DF64(dst.Float64s(), src.Float64s(), sh, pat)
+	}
+	return false
 }
 
 func transpose4DF32(dData, sData []float32, sh tensor.Shape, pat []int) bool {
