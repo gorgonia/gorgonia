@@ -1,0 +1,84 @@
+package qgemm
+
+import "unsafe"
+
+func kernI8(k4 int, a, b *int8, c *int32, ldc int) {
+	if HasSDOT {
+		kernelI8(k4, a, b, c, ldc)
+		return
+	}
+	kernelI8Generic(k4, a, b, c, ldc)
+}
+
+func kernI8Dequant(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias *float32, relu int) {
+	if HasSDOT {
+		kernelI8Dequant(k4, a, b, c, ldc, rowScale, rowBias, relu)
+		return
+	}
+	kernelI8DequantGeneric(k4, a, b, c, ldc, rowScale, rowBias, relu)
+}
+
+func kernI8DequantAddReLU(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias, res *float32, ldres int) {
+	if HasSDOT {
+		kernelI8DequantAddReLU(k4, a, b, c, ldc, rowScale, rowBias, res, ldres)
+		return
+	}
+	kernelI8DequantAddReLUGeneric(k4, a, b, c, ldc, rowScale, rowBias, res, ldres)
+}
+
+func kernelI8Generic(k4 int, pa, pb *int8, pc *int32, ldc int) {
+	a := unsafe.Slice(pa, k4*mr*4)
+	b := unsafe.Slice(pb, k4*nr*4)
+	c := unsafe.Slice(pc, (mr-1)*ldc+nr)
+	for l := 0; l < k4; l++ {
+		ab := a[l*mr*4:]
+		bb := b[l*nr*4:]
+		for y := 0; y < mr; y++ {
+			a0, a1, a2, a3 := int32(ab[y*4]), int32(ab[y*4+1]), int32(ab[y*4+2]), int32(ab[y*4+3])
+			row := c[y*ldc : y*ldc+nr]
+			for x := 0; x < nr; x++ {
+				row[x] += a0*int32(bb[x*4]) + a1*int32(bb[x*4+1]) + a2*int32(bb[x*4+2]) + a3*int32(bb[x*4+3])
+			}
+		}
+	}
+}
+
+func kernelI8DequantGeneric(k4 int, pa, pb *int8, pc *float32, ldc int, pScale, pBias *float32, relu int) {
+	var acc [mr * nr]int32
+	kernelI8Generic(k4, pa, pb, &acc[0], nr)
+	scales := unsafe.Slice(pScale, mr)
+	biases := unsafe.Slice(pBias, mr)
+	c := unsafe.Slice(pc, (mr-1)*ldc+nr)
+	for y := 0; y < mr; y++ {
+		sc, bi := scales[y], biases[y]
+		row := c[y*ldc : y*ldc+nr]
+		for x := 0; x < nr; x++ {
+			v := float32(acc[y*nr+x])*sc + bi
+			if relu != 0 && v < 0 {
+				v = 0
+			}
+			row[x] = v
+		}
+	}
+}
+
+func kernelI8DequantAddReLUGeneric(k4 int, pa, pb *int8, pc *float32, ldc int, pScale, pBias, pRes *float32, ldres int) {
+	var acc [mr * nr]int32
+	kernelI8Generic(k4, pa, pb, &acc[0], nr)
+	scales := unsafe.Slice(pScale, mr)
+	biases := unsafe.Slice(pBias, mr)
+	c := unsafe.Slice(pc, (mr-1)*ldc+nr)
+	res := unsafe.Slice(pRes, (mr-1)*ldres+nr)
+	for y := 0; y < mr; y++ {
+		sc, bi := scales[y], biases[y]
+		row := c[y*ldc : y*ldc+nr]
+		rRow := res[y*ldres : y*ldres+nr]
+		for x := 0; x < nr; x++ {
+			v := float32(acc[y*nr+x])*sc + bi + rRow[x]
+			if v < 0 {
+				v = 0
+			}
+			row[x] = v
+		}
+	}
+}

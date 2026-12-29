@@ -139,6 +139,71 @@ func SoftmaxRow(out, x []float32) {
 	softmaxRowGeneric(out, x)
 }
 
+// MaxPool3x3S2Row computes dst[i] = max(r0[2i..2i+2], r1[2i..2i+2], r2[2i..2i+2])
+// for 0 <= i < len(dst), propagating NaN. Callers must ensure r0, r1, r2 each
+// have length >= 2*len(dst) + 1.
+func MaxPool3x3S2Row(dst, r0, r1, r2 []float32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	need := 2*n + 1
+	if len(r0) < need || len(r1) < need || len(r2) < need {
+		panic("simd: MaxPool3x3S2Row input rows too short")
+	}
+	n4 := n &^ 3
+	if n4 > 0 {
+		maxPool3x3S2Row(n4, &dst[0], &r0[0], &r1[0], &r2[0])
+	}
+	for i := n4; i < n; i++ {
+		j := 2 * i
+		m := r0[j]
+		for _, v := range [8]float32{
+			r0[j+1], r0[j+2],
+			r1[j], r1[j+1], r1[j+2],
+			r2[j], r2[j+1], r2[j+2],
+		} {
+			if v > m || math.IsNaN(float64(v)) {
+				m = v
+			}
+		}
+		dst[i] = m
+	}
+}
+
+// LayerNormRow computes dst[i] = (x[i] - mean) / sqrt(var + eps) * scale[i] + bias[i]
+// for float32 slices of equal length. dst and x may alias.
+func LayerNormRow(dst, x, scale, bias []float32, eps float32) {
+	n := len(x)
+	if n == 0 {
+		return
+	}
+	dst, scale, bias = dst[:n], scale[:n], bias[:n]
+	if Available && n >= 4 {
+		layerNormRow(n, &dst[0], &x[0], &scale[0], &bias[0], eps)
+		return
+	}
+	layerNormRowGeneric(dst, x, scale, bias, eps)
+}
+
+func layerNormRowGeneric(dst, x, scale, bias []float32, eps float32) {
+	n := float32(len(x))
+	var sum float32
+	for _, v := range x {
+		sum += v
+	}
+	mean := sum / n
+	var sq float32
+	for _, v := range x {
+		d := v - mean
+		sq += d * d
+	}
+	rstd := float32(1.0 / math.Sqrt(float64(sq/n)+float64(eps)))
+	for i, v := range x {
+		dst[i] = (v-mean)*rstd*scale[i] + bias[i]
+	}
+}
+
 func softmaxRowGeneric(out, x []float32) {
 	maxVal := x[0]
 	for _, v := range x[1:] {

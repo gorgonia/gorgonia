@@ -7,6 +7,7 @@ import (
 
 	"github.com/chewxy/hm"
 	"github.com/pkg/errors"
+	"gorgonia.org/gorgonia/internal/simd"
 	"gorgonia.org/tensor"
 )
 
@@ -141,6 +142,19 @@ func layerNorm[T float](op layerNormOp, out []T, in []*tensor.Dense) {
 	x, scale, bias := elemsOf[T](in[0]), elemsOf[T](in[1]), elemsOf[T](in[2])
 	c := len(scale)
 	if len(x) == 0 {
+		return
+	}
+	if x32, ok := any(x).([]float32); ok {
+		out32 := any(out).([]float32)
+		sc32 := any(scale).([]float32)
+		bi32 := any(bias).([]float32)
+		eps32 := float32(op.epsilon)
+		parallelFor(len(x32)/c, grainOf(2*c), func(from, to int) {
+			for i := from; i < to; i++ {
+				off := i * c
+				simd.LayerNormRow(out32[off:off+c], x32[off:off+c], sc32, bi32, eps32)
+			}
+		})
 		return
 	}
 	parallelFor(len(x)/c, grainOf(2*c), func(from, to int) {

@@ -31,6 +31,9 @@ jobs:
             pkg: .
             target: EagerRelease
           - runner: ubuntu-24.04-arm
+            pkg: .
+            target: QOps
+          - runner: ubuntu-24.04-arm
             pkg: ./internal/simd
             target: ReLU
           - runner: ubuntu-24.04-arm
@@ -39,6 +42,21 @@ jobs:
           - runner: ubuntu-24.04-arm
             pkg: ./internal/simd
             target: SoftmaxRow
+          - runner: ubuntu-24.04-arm
+            pkg: ./internal/simd
+            target: MaxPool3x3S2Row
+          - runner: ubuntu-24.04-arm
+            pkg: ./internal/simd
+            target: LayerNormRow
+          - runner: ubuntu-24.04-arm
+            pkg: ./internal/qgemm
+            target: QuantizeSym
+          - runner: ubuntu-24.04-arm
+            pkg: ./internal/qgemm
+            target: QGemmPacked
+          - runner: ubuntu-24.04-arm
+            pkg: ./internal/qgemm
+            target: QGemmDynamicSingle
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:

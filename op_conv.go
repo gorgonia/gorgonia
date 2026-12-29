@@ -566,7 +566,7 @@ func im2colsStrip[T float](c convSizes, ic int, im, cols []T, yStart, yEnd int, 
 			if sy1 > yEnd {
 				sy1 = yEnd
 			}
-			if sy0 >= sy1 {
+			if sy0 >= sy1 || x0 >= x1 {
 				clear(row)
 				continue
 			}
