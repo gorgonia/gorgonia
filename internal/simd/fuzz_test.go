@@ -165,3 +165,108 @@ func FuzzSoftmaxRow(f *testing.F) {
 		}
 	})
 }
+
+func FuzzMaxPool3x3S2Row(f *testing.F) {
+	f.Add([]byte{0, 0, 0x80, 0x3f, 0, 0, 0x80, 0xbf, 0, 0, 0xc0, 0x7f, 0, 0, 0x80, 0xff})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		vals := floatsFromBytes(data, 300)
+		// Need 3 rows of length 2*n+1 => 6*n+3 floats
+		if len(vals) < 9 {
+			return
+		}
+		n := (len(vals) - 3) / 6
+		if n < 1 {
+			return
+		}
+		rowLen := 2*n + 1
+		r0 := vals[0:rowLen]
+		r1 := vals[rowLen : 2*rowLen]
+		r2 := vals[2*rowLen : 3*rowLen]
+
+		out := make([]float32, n+3)
+		for i := range out {
+			out[i] = -77
+		}
+		MaxPool3x3S2Row(out[:n], r0, r1, r2)
+
+		for i := 0; i < n; i++ {
+			j := 2 * i
+			want := r0[j]
+			for _, v := range [8]float32{
+				r0[j+1], r0[j+2],
+				r1[j], r1[j+1], r1[j+2],
+				r2[j], r2[j+1], r2[j+2],
+			} {
+				if v > want || math.IsNaN(float64(v)) {
+					want = v
+				}
+			}
+			if math.IsNaN(float64(want)) {
+				if !math.IsNaN(float64(out[i])) {
+					t.Fatalf("n=%d i=%d: want NaN, got %v", n, i, out[i])
+				}
+			} else if out[i] != want {
+				t.Fatalf("n=%d i=%d: want %g, got %g", n, i, want, out[i])
+			}
+		}
+		for i := n; i < len(out); i++ {
+			if out[i] != -77 {
+				t.Fatalf("MaxPool3x3S2Row overwrote guard at %d", i)
+			}
+		}
+	})
+}
+
+func FuzzLayerNormRow(f *testing.F) {
+	f.Add([]byte{0, 0, 0x80, 0x3f, 0, 0, 0, 0, 0, 0, 0x80, 0xbf, 0, 0, 0x40, 0x40})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		vals := floatsFromBytes(data, 384)
+		n := len(vals) / 3
+		if n == 0 {
+			return
+		}
+		x := append([]float32(nil), vals[:n]...)
+		sc := append([]float32(nil), vals[n:2*n]...)
+		bi := append([]float32(nil), vals[2*n:3*n]...)
+		// Keep finite inputs in a range that avoids float32 variance overflow while still fuzzing NaN/Inf.
+		for i := 0; i < n; i++ {
+			for _, p := range []*float32{&x[i], &sc[i], &bi[i]} {
+				v := float64(*p)
+				if !math.IsNaN(v) && !math.IsInf(v, 0) && math.Abs(v) > 1e4 {
+					*p = float32(math.Mod(v, 100.0))
+				}
+			}
+		}
+		out := make([]float32, n+3)
+		for i := range out {
+			out[i] = -77
+		}
+		LayerNormRow(out[:n], x, sc, bi, 1e-5)
+
+		want := make([]float32, n)
+		layerNormRowGeneric(want, x, sc, bi, 1e-5)
+		for i := 0; i < n; i++ {
+			if math.IsNaN(float64(want[i])) {
+				if !math.IsNaN(float64(out[i])) {
+					t.Fatalf("LayerNormRow n=%d i=%d: want NaN, got %v", n, i, out[i])
+				}
+				continue
+			}
+			if math.IsInf(float64(want[i]), 0) {
+				if out[i] != want[i] {
+					t.Fatalf("LayerNormRow n=%d i=%d: want %v, got %v", n, i, want[i], out[i])
+				}
+				continue
+			}
+			tol := 1e-4 + 1e-4*math.Abs(float64(want[i]))
+			if math.Abs(float64(out[i]-want[i])) > tol {
+				t.Fatalf("LayerNormRow n=%d i=%d: want %g, got %g", n, i, want[i], out[i])
+			}
+		}
+		for i := n; i < len(out); i++ {
+			if out[i] != -77 {
+				t.Fatalf("LayerNormRow overwrote guard at %d", i)
+			}
+		}
+	})
+}

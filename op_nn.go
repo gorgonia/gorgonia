@@ -913,10 +913,10 @@ func (op *maxPoolOp) f32sNoMask(batches, channels, outH, outW, inH, inW,
 					for pw := 0; pw < pw0; pw++ {
 						wStart := maxInt(pw*2-padW, 0)
 						wEnd := minInt(pw*2-padW+3, inW)
-						maxVal := float32(-maxFloat32)
+						maxVal := float32(math.Inf(-1))
 						for _, rb := range [3]int{r0, r1, r2} {
 							for wi := wStart; wi < wEnd; wi++ {
-								if v := inPlane[rb+wi]; v > maxVal {
+								if v := inPlane[rb+wi]; v > maxVal || math.IsNaN(float64(v)) {
 									maxVal = v
 								}
 							}
@@ -937,10 +937,10 @@ func (op *maxPoolOp) f32sNoMask(batches, channels, outH, outW, inH, inW,
 					for pw := pw1; pw < outW; pw++ {
 						wStart := maxInt(pw*2-padW, 0)
 						wEnd := minInt(pw*2-padW+3, inW)
-						maxVal := float32(-maxFloat32)
+						maxVal := float32(math.Inf(-1))
 						for _, rb := range [3]int{r0, r1, r2} {
 							for wi := wStart; wi < wEnd; wi++ {
-								if v := inPlane[rb+wi]; v > maxVal {
+								if v := inPlane[rb+wi]; v > maxVal || math.IsNaN(float64(v)) {
 									maxVal = v
 								}
 							}
@@ -957,11 +957,11 @@ func (op *maxPoolOp) f32sNoMask(batches, channels, outH, outW, inH, inW,
 					wEnd := minInt(wStart+op.w, inW)
 					wStart = maxInt(wStart, 0)
 
-					maxVal := float32(-maxFloat32)
+					maxVal := float32(math.Inf(-1))
 					for hi := hStart; hi < hEnd; hi++ {
 						rowBase := hi * inW
 						for wi := wStart; wi < wEnd; wi++ {
-							if v := inPlane[rowBase+wi]; v > maxVal {
+							if v := inPlane[rowBase+wi]; v > maxVal || math.IsNaN(float64(v)) {
 								maxVal = v
 							}
 						}
@@ -1221,6 +1221,9 @@ func (op *maxPoolDiffOp) checkInput(inputs ...Value) (in, pooled, pooledGrad ten
 }
 
 func (op *maxPoolDiffOp) do(inGrad, in, pooled, pooledGrad tensor.Tensor) {
+	if op.mask == nil {
+		panic("maxPoolDiffOp: missing forward mask (MaxPool2D was executed in NoGrad mode)")
+	}
 	pooledShape := pooled.Shape()
 	pooledStride := op.strideValue(pooled.Strides())
 	inStride := in.Strides()[1]

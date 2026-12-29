@@ -443,10 +443,10 @@ func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale fl
 							pb := &packedB[p*nr*kPad]
 							if hasRes {
 								if h == mr && w == nr {
-									kernelI8DequantAddReLU(k4Total, pa, pb, &c[i*ldc+j], ldc, &rowScales[i], &pw.Bias[i], &res[i*ldres+j], ldres)
+									kernI8DequantAddReLU(k4Total, pa, pb, &c[i*ldc+j], ldc, &rowScales[i], &pw.Bias[i], &res[i*ldres+j], ldres)
 									continue
 								}
-								kernelI8Dequant(k4Total, pa, pb, &tmp[0], nr, &rowScales[i], &pw.Bias[i], 0)
+								kernI8Dequant(k4Total, pa, pb, &tmp[0], nr, &rowScales[i], &pw.Bias[i], 0)
 								for y := 0; y < h; y++ {
 									cRow := c[(i+y)*ldc+j : (i+y)*ldc+j+w]
 									rRow := res[(i+y)*ldres+j : (i+y)*ldres+j+w]
@@ -462,10 +462,10 @@ func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale fl
 								continue
 							}
 							if h == mr && w == nr {
-								kernelI8Dequant(k4Total, pa, pb, &c[i*ldc+j], ldc, &rowScales[i], &pw.Bias[i], reluFlag)
+								kernI8Dequant(k4Total, pa, pb, &c[i*ldc+j], ldc, &rowScales[i], &pw.Bias[i], reluFlag)
 								continue
 							}
-							kernelI8Dequant(k4Total, pa, pb, &tmp[0], nr, &rowScales[i], &pw.Bias[i], reluFlag)
+							kernI8Dequant(k4Total, pa, pb, &tmp[0], nr, &rowScales[i], &pw.Bias[i], reluFlag)
 							for y := 0; y < h; y++ {
 								copy(c[(i+y)*ldc+j:(i+y)*ldc+j+w], tmp[y*nr:y*nr+w])
 							}
@@ -511,11 +511,11 @@ func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale fl
 						for p := 0; p < sub; p++ {
 							pb := &packedB[p*nr*depthPad]
 							if h == mr {
-								kernelI8(d4, pa, pb, &acc[i*accStride+p*nr], accStride)
+								kernI8(d4, pa, pb, &acc[i*accStride+p*nr], accStride)
 								continue
 							}
 							clear(tmp[:])
-							kernelI8(d4, pa, pb, &tmp[0], nr)
+							kernI8(d4, pa, pb, &tmp[0], nr)
 							for y := 0; y < h; y++ {
 								dstRow := acc[(i+y)*accStride+p*nr : (i+y)*accStride+p*nr+nr]
 								for x := 0; x < nr; x++ {
@@ -590,10 +590,10 @@ func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale fl
 				pb := &packedB[p*nr*kPad]
 				if hasRes {
 					if h == mr && w == nr {
-						kernelI8DequantAddReLU(k4Total, pa, pb, &c[i*ldc+j], ldc, &rowScales[i], &pw.Bias[i], &res[i*ldres+j], ldres)
+						kernI8DequantAddReLU(k4Total, pa, pb, &c[i*ldc+j], ldc, &rowScales[i], &pw.Bias[i], &res[i*ldres+j], ldres)
 						continue
 					}
-					kernelI8Dequant(k4Total, pa, pb, &tmp[0], nr, &rowScales[i], &pw.Bias[i], 0)
+					kernI8Dequant(k4Total, pa, pb, &tmp[0], nr, &rowScales[i], &pw.Bias[i], 0)
 					for y := 0; y < h; y++ {
 						cRow := c[(i+y)*ldc+j : (i+y)*ldc+j+w]
 						rRow := res[(i+y)*ldres+j : (i+y)*ldres+j+w]
@@ -609,10 +609,10 @@ func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale fl
 					continue
 				}
 				if h == mr && w == nr {
-					kernelI8Dequant(k4Total, pa, pb, &c[i*ldc+j], ldc, &rowScales[i], &pw.Bias[i], reluFlag)
+					kernI8Dequant(k4Total, pa, pb, &c[i*ldc+j], ldc, &rowScales[i], &pw.Bias[i], reluFlag)
 					continue
 				}
-				kernelI8Dequant(k4Total, pa, pb, &tmp[0], nr, &rowScales[i], &pw.Bias[i], reluFlag)
+				kernI8Dequant(k4Total, pa, pb, &tmp[0], nr, &rowScales[i], &pw.Bias[i], reluFlag)
 				for y := 0; y < h; y++ {
 					copy(c[(i+y)*ldc+j:(i+y)*ldc+j+w], tmp[y*nr:y*nr+w])
 				}
@@ -626,7 +626,6 @@ func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale fl
 // into a single mr=8 x kPad SDOT panel (4-byte k-groups per row).
 func packA8(dst []int8, a []int8, lda, i0, h, k int) {
 	kPad := (k + 3) &^ 3
-	k4 := kPad / 4
 	if h < mr || kPad > k {
 		clear(dst[:mr*kPad])
 	}
@@ -649,7 +648,6 @@ func packA8(dst []int8, a []int8, lda, i0, h, k int) {
 			}
 		}
 	}
-	_ = k4
 }
 
 // GemmDynamicSingle computes C[M, N] = dequant(A[M, K] * B[K, N]) on the calling
@@ -708,10 +706,10 @@ func GemmDynamicSingle(a []int8, lda int, b []int8, ldb int, transB bool, m, n, 
 			w := min(nr, n-j)
 			pb := &packedB[p*nr*kPad]
 			if h == mr && w == nr {
-				kernelI8Dequant(k4, &packedA[0], pb, &c[i*ldc+j], ldc, pScale, &zeroBias[0], 0)
+				kernI8Dequant(k4, &packedA[0], pb, &c[i*ldc+j], ldc, pScale, &zeroBias[0], 0)
 				continue
 			}
-			kernelI8Dequant(k4, &packedA[0], pb, &tmp[0], nr, pScale, &zeroBias[0], 0)
+			kernI8Dequant(k4, &packedA[0], pb, &tmp[0], nr, pScale, &zeroBias[0], 0)
 			for y := 0; y < h; y++ {
 				copy(c[(i+y)*ldc+j:(i+y)*ldc+j+w], tmp[y*nr:y*nr+w])
 			}

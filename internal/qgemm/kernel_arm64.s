@@ -188,9 +188,8 @@ loop_dqar:
 	VLD1 (R6), [V5.S4, V6.S4]
 	VEOR V7.B16, V7.B16, V7.B16
 
-	// Row 0 uses V8, V9, V10 so load residual into V0..V2 after saving via V8..V10:
-	// Notice V8..V10 are already consumed right before VLD1 (R7) on row 0, and
-	// are free scratch for rows 1..7!
+	// V8..V10 hold row 0's accumulators and are consumed before VLD1 (R7) on row 0,
+	// leaving V8..V10 free as residual scratch registers for all 8 rows.
 	DEQUANT_ADD_RELU_ROW(8,  9,  10, 3, 0, V5.S[0]); ADD R4, R3; ADD R8, R7
 	DEQUANT_ADD_RELU_ROW(11, 12, 13, 3, 1, V5.S[1]); ADD R4, R3; ADD R8, R7
 	DEQUANT_ADD_RELU_ROW(14, 15, 16, 3, 2, V5.S[2]); ADD R4, R3; ADD R8, R7

@@ -17,7 +17,7 @@ func fillRandF32(rng *rand.Rand, n int, scale float32) []float32 {
 	return out
 }
 
-func assertRelClose(t *testing.T, name string, want, got []float32, maxRel float64) {
+func assertRelClose(t testing.TB, name string, want, got []float32, maxRel float64) {
 	t.Helper()
 	require.Len(t, got, len(want), "%s length mismatch", name)
 	var diffSq, normSq float64
@@ -178,10 +178,10 @@ func TestQLinearParity(t *testing.T) {
 func TestQConv2dAddReLUParity(t *testing.T) {
 	rng := rand.New(rand.NewSource(123))
 	cases := []struct {
-		name           string
-		n, ic, h, w    int
-		oc, kh, kw     int
-		pad, stride    []int
+		name        string
+		n, ic, h, w int
+		oc, kh, kw  int
+		pad, stride []int
 	}{
 		{"pointwise_bottleneck", 1, 64, 25, 29, 256, 1, 1, []int{0, 0}, []int{1, 1}},
 		{"pointwise_unaligned", 2, 19, 13, 17, 37, 1, 1, []int{0, 0}, []int{1, 1}},
@@ -232,10 +232,10 @@ func TestQConv2dAddReLUParity(t *testing.T) {
 func TestQMultiHeadAttentionParity(t *testing.T) {
 	rng := rand.New(rand.NewSource(77))
 	cases := []struct {
-		name           string
-		sq, sk, d      int
-		nHeads         int
-		packed         bool
+		name      string
+		sq, sk, d int
+		nHeads    int
+		packed    bool
 	}{
 		{"self_packed_detr_enc", 197, 197, 256, 8, true},
 		{"self_packed_unaligned", 37, 37, 64, 4, true},
@@ -282,4 +282,194 @@ func TestQMultiHeadAttentionParity(t *testing.T) {
 			assertRelClose(t, tc.name, want, got, 2e-2)
 		})
 	}
+}
+
+func TestQOpsUniqueHashInTapeMachine(t *testing.T) {
+	g := NewGraph()
+	x := NewTensor(g, Float32, 2, WithShape(4, 8), WithName("x"), WithValue(
+		tensor.New(tensor.WithShape(4, 8), tensor.WithBacking(fillRandF32(rand.New(rand.NewSource(1)), 32, 1.0))),
+	))
+	w1 := tensor.New(tensor.WithShape(6, 8), tensor.WithBacking(fillRandF32(rand.New(rand.NewSource(2)), 48, 0.5)))
+	w2 := tensor.New(tensor.WithShape(6, 8), tensor.WithBacking(fillRandF32(rand.New(rand.NewSource(3)), 48, 0.5)))
+	qw1, err := PackQWeights(w1, nil)
+	require.NoError(t, err)
+	qw2, err := PackQWeights(w2, nil)
+	require.NoError(t, err)
+
+	y1, err := QLinear(x, qw1, false)
+	require.NoError(t, err)
+	y2, err := QLinear(x, qw2, false)
+	require.NoError(t, err)
+	require.NotEqual(t, y1.ID(), y2.ID(), "ExprGraph must not deduplicate distinct QWeights")
+
+	vm := NewTapeMachine(g)
+	defer vm.Close()
+	require.NoError(t, vm.RunAll())
+	v1 := y1.Value().(*tensor.Dense).Float32s()
+	v2 := y2.Value().(*tensor.Dense).Float32s()
+	diff := 0.0
+	for i := range v1 {
+		diff += math.Abs(float64(v1[i] - v2[i]))
+	}
+	require.Greater(t, diff, 1e-2, "distinct QLinear weights produced identical outputs")
+}
+
+func TestQConv2dDilatedOneRowStripsAndEdgeWidths(t *testing.T) {
+	origMax := qConvMaxColsBytes
+	qConvMaxColsBytes = 1 // force 1-row strips
+	defer func() { qConvMaxColsBytes = origMax }()
+
+	rng := rand.New(rand.NewSource(55))
+	cases := []struct {
+		name             string
+		ic, h, w, oc     int
+		kh, kw           int
+		pad, stride, dil []int
+	}{
+		{"dil2_pad2_short_last_strip", 8, 10, 12, 16, 3, 3, []int{2, 2}, []int{1, 1}, []int{2, 2}},
+		{"tiny_width_large_pad", 4, 5, 1, 8, 7, 7, []int{3, 3}, []int{1, 1}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			imT := tensor.New(tensor.WithShape(1, tc.ic, tc.h, tc.w), tensor.WithBacking(fillRandF32(rng, tc.ic*tc.h*tc.w, 1.0)))
+			wT := tensor.New(tensor.WithShape(tc.oc, tc.ic, tc.kh, tc.kw), tensor.WithBacking(fillRandF32(rng, tc.oc*tc.ic*tc.kh*tc.kw, 0.5)))
+			qw, err := PackQWeights(wT, nil)
+			require.NoError(t, err)
+
+			m := NewEagerMachine(EvalMode())
+			var want, got []float32
+			require.NoError(t, m.NoGrad(func() error {
+				imN := NodeFromAny(m.Graph(), imT)
+				wN := NodeFromAny(m.Graph(), wT)
+				refN, err := GroupedConv2d(imN, wN, nil, tc.pad, tc.stride, tc.dil, 1)
+				if err != nil {
+					return err
+				}
+				want = append([]float32(nil), refN.Value().(*tensor.Dense).Float32s()...)
+				qN, err := QConv2d(imN, qw, tc.pad, tc.stride, tc.dil, false)
+				if err != nil {
+					return err
+				}
+				got = append([]float32(nil), qN.Value().(*tensor.Dense).Float32s()...)
+				return nil
+			}))
+			assertRelClose(t, tc.name, want, got, 2e-2)
+		})
+	}
+}
+
+func TestPackQWeightsValidationAndTransposed(t *testing.T) {
+	// Transposed weight layout must match materialized row-major.
+	rng := rand.New(rand.NewSource(7))
+	orig := tensor.New(tensor.WithShape(8, 12), tensor.WithBacking(fillRandF32(rng, 96, 1.0)))
+	transposed := orig.Clone().(*tensor.Dense)
+	require.NoError(t, transposed.T()) // lazy transpose -> shape (12, 8)
+	mat := transposed.Clone().(*tensor.Dense)
+	require.NoError(t, mat.Transpose())
+
+	qwLazy, err := PackQWeights(transposed, nil)
+	require.NoError(t, err)
+	qwMat, err := PackQWeights(mat, nil)
+	require.NoError(t, err)
+
+	m := NewEagerMachine(EvalMode())
+	xT := tensor.New(tensor.WithShape(5, 8), tensor.WithBacking(fillRandF32(rng, 40, 1.0)))
+	require.NoError(t, m.NoGrad(func() error {
+		xN := NodeFromAny(m.Graph(), xT)
+		yLazy, err := QLinear(xN, qwLazy, false)
+		require.NoError(t, err)
+		yMat, err := QLinear(xN, qwMat, false)
+		require.NoError(t, err)
+		require.Equal(t, yMat.Value().(*tensor.Dense).Float32s(), yLazy.Value().(*tensor.Dense).Float32s())
+		return nil
+	}))
+
+	// Non-finite weights / biases must be rejected.
+	nanW := tensor.New(tensor.WithShape(4, 4), tensor.WithBacking([]float32{1, float32(math.NaN()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}))
+	_, err = PackQWeights(nanW, nil)
+	require.Error(t, err)
+
+	// Float64 inputs must return error at op construction, not panic at execution.
+	m64 := NewEagerMachine(EvalMode())
+	x64 := NodeFromAny(m64.Graph(), tensor.New(tensor.WithShape(5, 8), tensor.WithBacking(make([]float64, 40))))
+	_, err = QLinear(x64, qwMat, false)
+	require.Error(t, err)
+
+	// Kernel larger than padded input must return an error (no truncated-to-zero division).
+	w3x3, err := PackQWeights(tensor.New(tensor.WithShape(4, 3, 3, 3), tensor.WithBacking(make([]float32, 4*3*9))), nil)
+	require.NoError(t, err)
+	smallIm := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(1, 3, 2, 2), tensor.WithBacking(make([]float32, 12))))
+	_, err = QConv2d(smallIm, w3x3, []int{0, 0}, []int{2, 2}, nil, false)
+	require.Error(t, err)
+}
+
+func TestQMultiHeadAttentionPeakedDistribution(t *testing.T) {
+	// Construct a peaked attention pattern (one large logit + 999 small logits)
+	// where quantizing softmax weights would drop half the probability mass.
+	sq, sk, d, nHeads := 4, 1000, 32, 1
+	qData := make([]float32, sq*d)
+	kData := make([]float32, sk*d)
+	vData := make([]float32, sk*d)
+	for r := 0; r < sq; r++ {
+		qData[r*d] = 1.0
+	}
+	// Token 0 gets logit ~6.9 (weight ~0.5), tokens 1..999 get logit 0 (weight ~0.0005 each).
+	kData[0] = float32(math.Log(999.0) * math.Sqrt(float64(d)))
+	vData[0] = 0.0
+	for r := 1; r < sk; r++ {
+		vData[r*d] = 10.0 // tail carries half the output value (expected ~5.0)
+	}
+	scale := float32(1.0 / math.Sqrt(float64(d)))
+
+	m := NewEagerMachine(EvalMode())
+	var want, got []float32
+	require.NoError(t, m.NoGrad(func() error {
+		qN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sq, d), tensor.WithBacking(qData)))
+		kN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sk, d), tensor.WithBacking(kData)))
+		vN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sk, d), tensor.WithBacking(vData)))
+		refN, err := MultiHeadAttention(qN, kN, vN, nHeads, scale)
+		require.NoError(t, err)
+		want = append([]float32(nil), refN.Value().(*tensor.Dense).Float32s()...)
+		qOut, err := QMultiHeadAttention(qN, kN, vN, nHeads, scale)
+		require.NoError(t, err)
+		got = append([]float32(nil), qOut.Value().(*tensor.Dense).Float32s()...)
+		return nil
+	}))
+	assertRelClose(t, "peaked_attention", want, got, 1e-2)
+}
+
+func TestQOpsNaNPropagationAcross65536(t *testing.T) {
+	for _, n := range []int{1024, 70000} {
+		src := make([]float32, n)
+		for i := range src {
+			src[i] = 1.0
+		}
+		src[n-1] = float32(math.NaN())
+		dst := make([]int8, n)
+		sc := quantizeParallel(dst, src)
+		require.True(t, math.IsNaN(float64(sc)), "quantizeParallel(n=%d) dropped NaN: scale=%v", n, sc)
+	}
+}
+
+func TestMaxPool2DNoGradVsGradParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(88))
+	inData := fillRandF32(rng, 2*4*15*17, 2.0)
+	inT1 := tensor.New(tensor.WithShape(2, 4, 15, 17), tensor.WithBacking(append([]float32(nil), inData...)))
+	inT2 := tensor.New(tensor.WithShape(2, 4, 15, 17), tensor.WithBacking(append([]float32(nil), inData...)))
+
+	m := NewEagerMachine()
+	yGrad, err := MaxPool2D(NodeFromAny(m.Graph(), inT1), tensor.Shape{3, 3}, []int{1, 1}, []int{2, 2})
+	require.NoError(t, err)
+	want := append([]float32(nil), yGrad.Value().(*tensor.Dense).Float32s()...)
+
+	var got []float32
+	require.NoError(t, m.NoGrad(func() error {
+		yNoGrad, err := MaxPool2D(NodeFromAny(m.Graph(), inT2), tensor.Shape{3, 3}, []int{1, 1}, []int{2, 2})
+		if err != nil {
+			return err
+		}
+		got = append([]float32(nil), yNoGrad.Value().(*tensor.Dense).Float32s()...)
+		return nil
+	}))
+	require.Equal(t, want, got)
 }
