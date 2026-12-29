@@ -591,7 +591,13 @@ func (m *EagerMachine) borrowNoGrad(dt tensor.Dtype, shape tensor.Shape) Value {
 
 // OwnsResultOp is implemented by external UsePreallocDoer ops that always write
 // their result into prealloc (never returning an input alias), enabling
-// EagerMachine's NoGrad and Backward buffer reuse pools for custom ops.
+// EagerMachine's NoGrad and Backward buffer reuse pools and the tape machine's
+// WithMemoryReuse for custom ops.
+//
+// UsePreallocDo has to overwrite everything in prealloc, whatever it contained.
+// The op must not hold on to prealloc, to its inputs, or to the result of Do or
+// UsePreallocDo, because their memory is used again for other results, also in
+// later runs.
 type OwnsResultOp interface {
 	UsePreallocDoer
 	OwnsResult() bool

@@ -397,7 +397,7 @@ func (op addOneOp) write(out, in Value) (Value, error) {
 // markedAddOneOp is the same, but takes part in the reuse of memory
 type markedAddOneOp struct{ addOneOp }
 
-func (op markedAddOneOp) ResultIsNew() {}
+func (op markedAddOneOp) OwnsResult() bool { return true }
 
 func TestWithMemoryReuse_customOp(t *testing.T) {
 	for _, marked := range []bool{false, true} {
@@ -439,4 +439,65 @@ func TestWithMemoryReuse_customOp(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The ops that are loops over slices write to recycled memory too, and overwrite everything in it
+func TestWithMemoryReuse_kernels(t *testing.T) {
+	shape := tensor.Shape{2, 4, 6, 6}
+	random := func(seed int64, shape ...int) *tensor.Dense {
+		r := rand.New(rand.NewSource(seed))
+		data := make([]float32, tensor.Shape(shape).TotalSize())
+		for i := range data {
+			data[i] = float32(r.NormFloat64())
+		}
+		return tensor.New(tensor.WithShape(shape...), tensor.WithBacking(data))
+	}
+	run := func(opts func(keep ...*Node) []VMOpt, onRecycle func(interface{})) (results [][]float32) {
+		g := NewGraph()
+		x := NodeFromAny(g, random(1, shape...), WithName("x"))
+		w := NodeFromAny(g, random(2, 4, 4, 3, 3), WithName("w"))
+		bias := NodeFromAny(g, random(3, 4), WithName("bias"))
+		scale := NodeFromAny(g, random(4, 6), WithName("scale"))
+		offset := NodeFromAny(g, random(5, 6), WithName("offset"))
+		one := []int{1, 1}
+
+		n := x
+		for i := 0; i < 3; i++ {
+			n = Must(GroupedConv2d(n, w, bias, one, one, one, 1))
+			n = Must(Rectify(n))
+			n = Must(MaxPool2D(n, tensor.Shape{3, 3}, one, one))
+			n = Must(LayerNorm(n, scale, offset, 1e-5))
+			n = Must(GELU(n))
+			n = Must(AddReLU(n, x))
+			n = Must(Transpose(Must(Transpose(n, 0, 2, 3, 1)), 0, 3, 1, 2))
+		}
+		grads, err := Grad(Must(Sum(n)), x, w, bias, scale, offset)
+		require.NoError(t, err)
+
+		keep := append(Nodes{n}, grads...)
+		m := NewTapeMachine(g, opts(keep...)...)
+		defer m.Close()
+		if onRecycle != nil {
+			m.mem.onRecycle = onRecycle
+		}
+		for i := 0; i < 3; i++ {
+			require.NoError(t, m.RunAll())
+			for _, k := range keep {
+				results = append(results, append([]float32(nil), k.Value().Data().([]float32)...))
+			}
+			m.Reset()
+		}
+		return results
+	}
+
+	recycled := 0
+	expected := run(func(...*Node) []VMOpt { return nil }, nil)
+	actual := run(func(keep ...*Node) []VMOpt { return []VMOpt{WithMemoryReuse(keep...)} }, func(backing interface{}) {
+		if len(backing.([]float32)) == shape.TotalSize() {
+			recycled++
+		}
+		poison(backing)
+	})
+	require.Equal(t, expected, actual)
+	require.Greater(t, recycled, 3*18) // at least all but the last of the ops of the forward pass, in each of the runs
 }
