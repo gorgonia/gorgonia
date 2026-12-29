@@ -270,3 +270,224 @@ func FuzzLayerNormRow(f *testing.F) {
 		}
 	})
 }
+
+func TestGRNAndGatherStride2SIMD(t *testing.T) {
+	// AccumSqF32ToF64 across all tail lengths 0..65
+	for n := 0; n <= 65; n++ {
+		acc := make([]float64, n+3)
+		want := make([]float64, n)
+		x := make([]float32, n)
+		for i := 0; i < n; i++ {
+			acc[i] = float64(i) * 0.25
+			want[i] = acc[i]
+			x[i] = float32(i-32) * 0.375
+			want[i] += float64(x[i]) * float64(x[i])
+		}
+		for i := n; i < len(acc); i++ {
+			acc[i] = -77
+		}
+		AccumSqF32ToF64(acc[:n], x)
+		for i := 0; i < n; i++ {
+			if math.Abs(acc[i]-want[i]) > 1e-12+1e-12*math.Abs(want[i]) {
+				t.Fatalf("AccumSqF32ToF64 n=%d i=%d: want %g got %g", n, i, want[i], acc[i])
+			}
+		}
+		for i := n; i < len(acc); i++ {
+			if acc[i] != -77 {
+				t.Fatalf("AccumSqF32ToF64 n=%d overwrote guard %d", n, i)
+			}
+		}
+	}
+
+	// MulAddVecF32 out-of-place and in-place across 0..65
+	for n := 0; n <= 65; n++ {
+		x := make([]float32, n)
+		sc := make([]float32, n)
+		bi := make([]float32, n)
+		for i := 0; i < n; i++ {
+			x[i] = float32(i-20) * 0.13
+			sc[i] = float32(i%7-3) * 0.5
+			bi[i] = float32(i%5-2) * 0.25
+		}
+		out := make([]float32, n+3)
+		for i := range out {
+			out[i] = -77
+		}
+		MulAddVecF32(out[:n], x, sc, bi)
+		inPlace := append([]float32(nil), x...)
+		MulAddVecF32(inPlace, inPlace, sc, bi)
+		for i := 0; i < n; i++ {
+			want := x[i]*sc[i] + bi[i]
+			if math.Abs(float64(out[i]-want)) > 1e-5 {
+				t.Fatalf("MulAddVecF32 n=%d i=%d: want %g got %g", n, i, want, out[i])
+			}
+			if math.Abs(float64(inPlace[i]-want)) > 1e-5 {
+				t.Fatalf("MulAddVecF32 in-place n=%d i=%d: want %g got %g", n, i, want, inPlace[i])
+			}
+		}
+		for i := n; i < len(out); i++ {
+			if out[i] != -77 {
+				t.Fatalf("MulAddVecF32 n=%d overwrote guard %d", n, i)
+			}
+		}
+	}
+
+	// GatherStride2F32 and GatherStride2I8 at exact 2*n-1 and 2*n boundaries
+	for n := 0; n <= 70; n++ {
+		for _, extra := range []int{0, 1, 5} {
+			srcLen := 0
+			if n > 0 {
+				srcLen = 2*n - 1 + extra
+			}
+			srcF := make([]float32, srcLen)
+			srcI := make([]int8, srcLen)
+			for i := 0; i < srcLen; i++ {
+				srcF[i] = float32(i)*1.25 - 10
+				srcI[i] = int8((i*37)%251 - 125)
+			}
+			dstF := make([]float32, n+3)
+			dstI := make([]int8, n+3)
+			for i := range dstF {
+				dstF[i] = -77
+				dstI[i] = 77
+			}
+			GatherStride2F32(dstF[:n], srcF)
+			GatherStride2I8(dstI[:n], srcI)
+			for i := 0; i < n; i++ {
+				if dstF[i] != srcF[2*i] {
+					t.Fatalf("GatherStride2F32 n=%d extra=%d i=%d: want %g got %g", n, extra, i, srcF[2*i], dstF[i])
+				}
+				if dstI[i] != srcI[2*i] {
+					t.Fatalf("GatherStride2I8 n=%d extra=%d i=%d: want %d got %d", n, extra, i, srcI[2*i], dstI[i])
+				}
+			}
+			for i := n; i < len(dstF); i++ {
+				if dstF[i] != -77 || dstI[i] != 77 {
+					t.Fatalf("GatherStride2 n=%d overwrote guard %d", n, i)
+				}
+			}
+		}
+	}
+}
+
+func FuzzAccumSqF32ToF64(f *testing.F) {
+	f.Add([]byte{0, 0, 0x80, 0x3f, 0, 0, 0x80, 0xbf, 0, 0, 0xc0, 0x7f, 0, 0, 0, 0})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		x := floatsFromBytes(data, 128)
+		n := len(x)
+		acc := make([]float64, n+2)
+		want := make([]float64, n)
+		for i := 0; i < n; i++ {
+			acc[i] = float64(i) * 0.5
+			want[i] = acc[i] + float64(x[i])*float64(x[i])
+		}
+		acc[n], acc[n+1] = -77, -77
+		AccumSqF32ToF64(acc[:n], x)
+		for i := 0; i < n; i++ {
+			if math.IsNaN(want[i]) {
+				if !math.IsNaN(acc[i]) {
+					t.Fatalf("AccumSq n=%d i=%d: want NaN got %v", n, i, acc[i])
+				}
+				continue
+			}
+			if math.IsInf(want[i], 0) {
+				if acc[i] != want[i] {
+					t.Fatalf("AccumSq n=%d i=%d: want %v got %v", n, i, want[i], acc[i])
+				}
+				continue
+			}
+			if math.Abs(acc[i]-want[i]) > 1e-12+1e-12*math.Abs(want[i]) {
+				t.Fatalf("AccumSq n=%d i=%d: want %g got %g", n, i, want[i], acc[i])
+			}
+		}
+		if acc[n] != -77 || acc[n+1] != -77 {
+			t.Fatalf("AccumSq overwrote guard")
+		}
+	})
+}
+
+func FuzzMulAddVecF32(f *testing.F) {
+	f.Add([]byte{0, 0, 0x80, 0x3f, 0, 0, 0, 0x40, 0, 0, 0x40, 0x40})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		vals := floatsFromBytes(data, 192)
+		n := len(vals) / 3
+		x, sc, bi := vals[:n], vals[n:2*n], vals[2*n:3*n]
+		// Keep finite inputs bounded so non-FMA generic mul+add cannot overflow
+		// differently from NEON FMLA while still fuzzing NaN/Inf bit patterns.
+		for i := 0; i < n; i++ {
+			for _, p := range []*float32{&x[i], &sc[i], &bi[i]} {
+				v := float64(*p)
+				if !math.IsNaN(v) && !math.IsInf(v, 0) && math.Abs(v) > 1e6 {
+					*p = float32(math.Mod(v, 1000.0))
+				}
+			}
+		}
+		out := make([]float32, n+2)
+		out[n], out[n+1] = -77, -77
+		MulAddVecF32(out[:n], x, sc, bi)
+		for i := 0; i < n; i++ {
+			want := float32(float64(x[i])*float64(sc[i]) + float64(bi[i]))
+			if math.IsNaN(float64(want)) {
+				if !math.IsNaN(float64(out[i])) {
+					t.Fatalf("MulAddVec n=%d i=%d: want NaN got %v", n, i, out[i])
+				}
+				continue
+			}
+			if math.IsInf(float64(want), 0) {
+				if out[i] != want {
+					t.Fatalf("MulAddVec n=%d i=%d: want %v got %v", n, i, want, out[i])
+				}
+				continue
+			}
+			tol := 1e-4 + 1e-4*math.Abs(float64(want))
+			if math.Abs(float64(out[i]-want)) > tol {
+				t.Fatalf("MulAddVec n=%d i=%d: want %g got %g", n, i, want, out[i])
+			}
+		}
+		if out[n] != -77 || out[n+1] != -77 {
+			t.Fatalf("MulAddVec overwrote guard")
+		}
+	})
+}
+
+func FuzzGatherStride2(f *testing.F) {
+	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) == 0 {
+			return
+		}
+		nI := (len(data) + 1) / 2
+		srcI := make([]int8, len(data))
+		for i, b := range data {
+			srcI[i] = int8(b)
+		}
+		dstI := make([]int8, nI+2)
+		dstI[nI], dstI[nI+1] = 77, 77
+		GatherStride2I8(dstI[:nI], srcI)
+		for i := 0; i < nI; i++ {
+			if dstI[i] != srcI[2*i] {
+				t.Fatalf("GatherStride2I8 n=%d i=%d: want %d got %d", nI, i, srcI[2*i], dstI[i])
+			}
+		}
+		if dstI[nI] != 77 || dstI[nI+1] != 77 {
+			t.Fatalf("GatherStride2I8 overwrote guard")
+		}
+
+		srcF := floatsFromBytes(data, 128)
+		if len(srcF) == 0 {
+			return
+		}
+		nF := (len(srcF) + 1) / 2
+		dstF := make([]float32, nF+2)
+		dstF[nF], dstF[nF+1] = -77, -77
+		GatherStride2F32(dstF[:nF], srcF)
+		for i := 0; i < nF; i++ {
+			if math.Float32bits(dstF[i]) != math.Float32bits(srcF[2*i]) {
+				t.Fatalf("GatherStride2F32 n=%d i=%d: want bits %x got %x", nF, i, math.Float32bits(srcF[2*i]), math.Float32bits(dstF[i]))
+			}
+		}
+		if dstF[nF] != -77 || dstF[nF+1] != -77 {
+			t.Fatalf("GatherStride2F32 overwrote guard")
+		}
+	})
+}

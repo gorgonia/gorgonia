@@ -65,3 +65,23 @@ func layerNormRow(n int, dst, x, scale, bias *float32, eps float32)
 //
 //go:noescape
 func dwConvBHWCPixel(c int, dst, inBase, wBase, bias *float32, kRows, kCols, inRowStride, wRowStride int)
+
+// accumSqF32ToF64 needs n to be a positive multiple of 4.
+//
+//go:noescape
+func accumSqF32ToF64(n int, acc *float64, x *float32)
+
+// mulAddVecF32 needs n to be a positive multiple of 4.
+//
+//go:noescape
+func mulAddVecF32(n int, dst, x, scale, bias *float32)
+
+// gatherStride2F32 needs n to be a positive multiple of 4 and src to have >= 2*n elements.
+//
+//go:noescape
+func gatherStride2F32(n int, dst, src *float32)
+
+// gatherStride2I8 needs n to be a positive multiple of 16 and src to have >= 2*n elements.
+//
+//go:noescape
+func gatherStride2I8(n int, dst, src *int8)

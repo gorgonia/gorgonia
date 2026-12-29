@@ -22,6 +22,10 @@ func kernelI8DequantTransOut(k4 int, pa, pb *int8, pc *float32, ldc int, pScale,
 	kernelI8DequantTransOutGeneric(k4, pa, pb, pc, ldc, pScale, pBias, relu)
 }
 
+func kernelI8DequantTransOutPerCol(k4 int, pa, pb *int8, pc *float32, ldc int, pScale, pBias, pColScale *float32, relu int) {
+	kernelI8DequantTransOutPerColGeneric(k4, pa, pb, pc, ldc, pScale, pBias, pColScale, relu)
+}
+
 func kernelI8DequantAddReLU(k4 int, pa, pb *int8, pc *float32, ldc int, pScale, pBias, pRes *float32, ldres int) {
 	kernelI8DequantAddReLUGeneric(k4, pa, pb, pc, ldc, pScale, pBias, pRes, ldres)
 }

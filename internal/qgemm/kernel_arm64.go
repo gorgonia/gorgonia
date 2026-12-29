@@ -21,6 +21,9 @@ func kernelI8Dequant(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias 
 func kernelI8DequantTransOut(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias *float32, relu int)
 
 //go:noescape
+func kernelI8DequantTransOutPerCol(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias, colScale *float32, relu int)
+
+//go:noescape
 func kernelI8DequantAddReLU(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias, res *float32, ldres int)
 
 //go:noescape

@@ -581,6 +581,12 @@ func im2colsStrip[T float](c convSizes, ic int, im, cols []T, yStart, yEnd int, 
 					copy(dst[x0:x1], src[ix:])
 					continue
 				}
+				if c.stride[1] == 2 {
+					if dstF32, ok := any(dst[x0:x1]).([]float32); ok {
+						simd.GatherStride2F32(dstF32, any(src[ix:]).([]float32))
+						continue
+					}
+				}
 				for x, at := x0, ix; x < x1; x, at = x+1, at+c.stride[1] {
 					dst[x] = src[at]
 				}

@@ -23,6 +23,11 @@
 #define VBIC(m, n, d) WORD $(0x4E601C00 | (m)<<16 | (n)<<5 | (d))
 // SIGN fills each element with its sign bit
 #define SIGN(n, d) WORD $(0x4F210400 | (n)<<5 | (d))
+// FCVTL / FCVTL2: float32x2 -> float64x2 widening
+#define FCVTL_2D(n, d)  WORD $(0x0E617800 | (n)<<5 | (d))
+#define FCVTL2_2D(n, d) WORD $(0x4E617800 | (n)<<5 | (d))
+// FMLA.2D: Vd.2D += Vn.2D * Vm.2D
+#define FMLA_2D(m, n, d) WORD $(0x4E60CC00 | (m)<<16 | (n)<<5 | (d))
 
 // func dot(n int, a, b *float32) float32
 TEXT ·dot(SB), NOSPLIT, $0-28
@@ -1085,4 +1090,149 @@ dw1_rx:
 	BNE  dw1_loop
 
 dw_done:
+	RET
+
+// func accumSqF32ToF64(n int, acc *float64, x *float32)
+// Accumulates acc[i] += float64(x[i]) * float64(x[i]) for n (positive multiple of 4).
+TEXT ·accumSqF32ToF64(SB), NOSPLIT, $0-24
+	MOVD n+0(FP), R0
+	MOVD acc+8(FP), R1
+	MOVD x+16(FP), R2
+	SUBS $8, R0
+	BLT  asq_tail4
+
+asq_loop8:
+	VLD1.P 32(R2), [V0.S4, V1.S4]
+	VLD1   (R1), [V4.D2, V5.D2, V6.D2, V7.D2]
+	FCVTL_2D(0, 8)
+	FCVTL2_2D(0, 9)
+	FCVTL_2D(1, 10)
+	FCVTL2_2D(1, 11)
+	FMLA_2D(8, 8, 4)
+	FMLA_2D(9, 9, 5)
+	FMLA_2D(10, 10, 6)
+	FMLA_2D(11, 11, 7)
+	VST1.P [V4.D2, V5.D2, V6.D2, V7.D2], 64(R1)
+	SUBS $8, R0
+	BGE  asq_loop8
+
+asq_tail4:
+	ADDS $4, R0
+	BLT  asq_done
+
+asq_loop4:
+	VLD1.P 16(R2), [V0.S4]
+	VLD1   (R1), [V4.D2, V5.D2]
+	FCVTL_2D(0, 8)
+	FCVTL2_2D(0, 9)
+	FMLA_2D(8, 8, 4)
+	FMLA_2D(9, 9, 5)
+	VST1.P [V4.D2, V5.D2], 32(R1)
+	SUBS $4, R0
+	BGE  asq_loop4
+
+asq_done:
+	RET
+
+// func mulAddVecF32(n int, dst, x, scale, bias *float32)
+// Computes dst[i] = x[i]*scale[i] + bias[i] for n (positive multiple of 4).
+TEXT ·mulAddVecF32(SB), NOSPLIT, $0-40
+	MOVD n+0(FP), R0
+	MOVD dst+8(FP), R1
+	MOVD x+16(FP), R2
+	MOVD scale+24(FP), R3
+	MOVD bias+32(FP), R4
+	SUBS $16, R0
+	BLT  mav_tail4
+
+mav_loop16:
+	VLD1.P 64(R4), [V0.S4, V1.S4, V2.S4, V3.S4]
+	VLD1.P 64(R2), [V4.S4, V5.S4, V6.S4, V7.S4]
+	VLD1.P 64(R3), [V16.S4, V17.S4, V18.S4, V19.S4]
+	FMLA(16, 4, 0)
+	FMLA(17, 5, 1)
+	FMLA(18, 6, 2)
+	FMLA(19, 7, 3)
+	VST1.P [V0.S4, V1.S4, V2.S4, V3.S4], 64(R1)
+	SUBS $16, R0
+	BGE  mav_loop16
+
+mav_tail4:
+	ADDS $12, R0
+	BLT  mav_done
+
+mav_loop4:
+	VLD1.P 16(R4), [V0.S4]
+	VLD1.P 16(R2), [V4.S4]
+	VLD1.P 16(R3), [V16.S4]
+	FMLA(16, 4, 0)
+	VST1.P [V0.S4], 16(R1)
+	SUBS $4, R0
+	BGE  mav_loop4
+
+mav_done:
+	RET
+
+// func gatherStride2F32(n int, dst, src *float32)
+// Computes dst[i] = src[2*i] for n (positive multiple of 4); caller guarantees len(src) >= 2*n.
+TEXT ·gatherStride2F32(SB), NOSPLIT, $0-24
+	MOVD n+0(FP), R0
+	MOVD dst+8(FP), R1
+	MOVD src+16(FP), R2
+	SUBS $16, R0
+	BLT  gs2f_tail4
+
+gs2f_loop16:
+	VLD2.P 32(R2), [V0.S4, V1.S4]
+	VLD2.P 32(R2), [V2.S4, V3.S4]
+	VLD2.P 32(R2), [V4.S4, V5.S4]
+	VLD2.P 32(R2), [V6.S4, V7.S4]
+	VST1.P [V0.S4], 16(R1)
+	VST1.P [V2.S4], 16(R1)
+	VST1.P [V4.S4], 16(R1)
+	VST1.P [V6.S4], 16(R1)
+	SUBS $16, R0
+	BGE  gs2f_loop16
+
+gs2f_tail4:
+	ADDS $12, R0
+	BLT  gs2f_done
+
+gs2f_loop4:
+	VLD2.P 32(R2), [V0.S4, V1.S4]
+	VST1.P [V0.S4], 16(R1)
+	SUBS $4, R0
+	BGE  gs2f_loop4
+
+gs2f_done:
+	RET
+
+// func gatherStride2I8(n int, dst, src *int8)
+// Computes dst[i] = src[2*i] for n (positive multiple of 16); caller guarantees len(src) >= 2*n.
+TEXT ·gatherStride2I8(SB), NOSPLIT, $0-24
+	MOVD n+0(FP), R0
+	MOVD dst+8(FP), R1
+	MOVD src+16(FP), R2
+	SUBS $32, R0
+	BLT  gs2i_tail16
+
+gs2i_loop32:
+	VLD2.P 32(R2), [V0.B16, V1.B16]
+	VLD2.P 32(R2), [V2.B16, V3.B16]
+	VST1.P [V0.B16], 16(R1)
+	VST1.P [V2.B16], 16(R1)
+	SUBS $32, R0
+	BGE  gs2i_loop32
+
+gs2i_tail16:
+	ADDS $16, R0
+	BLT  gs2i_done
+
+gs2i_loop16:
+	VLD2.P 32(R2), [V0.B16, V1.B16]
+	VST1.P [V0.B16], 16(R1)
+	SUBS $16, R0
+	BGE  gs2i_loop16
+
+gs2i_done:
 	RET
