@@ -626,15 +626,7 @@ func (op sliceOp) WriteHash(h hash.Hash) {
 		return
 	}
 
-	if err := binary.Write(h, binary.LittleEndian, byte(op.Start())); err != nil {
-		panic(err)
-	}
-	if err := binary.Write(h, binary.LittleEndian, byte(op.End())); err != nil {
-		panic(err)
-	}
-	if err := binary.Write(h, binary.LittleEndian, byte(op.Step())); err != nil {
-		panic(err)
-	}
+	fmt.Fprintf(h, "[%d:%d:%d]", op.Start(), op.End(), op.Step())
 }
 
 func (op sliceOp) Hashcode() uint32 { return simpleHash(op) }
@@ -828,15 +820,7 @@ func (op sliceIncrOp) WriteHash(h hash.Hash) {
 		return
 	}
 
-	if err := binary.Write(h, binary.LittleEndian, byte(op.Start())); err != nil {
-		panic(err)
-	}
-	if err := binary.Write(h, binary.LittleEndian, byte(op.End())); err != nil {
-		panic(err)
-	}
-	if err := binary.Write(h, binary.LittleEndian, byte(op.Step())); err != nil {
-		panic(err)
-	}
+	fmt.Fprintf(h, "[%d:%d:%d]", op.Start(), op.End(), op.Step())
 }
 
 func (op sliceIncrOp) Hashcode() uint32 { return simpleHash(op) }
