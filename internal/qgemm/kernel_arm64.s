@@ -228,6 +228,64 @@ loop_dqt:
 	TRANS_STORE_4X8(V10, V13, V16, V19, V22, V25, V28, V31)
 	RET
 
+// Dequantize one accumulator row in-place with per-column scales in V0..V2,
+// row scale in V[sreg][si], row bias in bsrc, and optional ReLU (R7 != 0).
+#define DEQUANT_INPLACE_PERCOL(r0, r1, r2, sreg, si, bsrc, lbl) \
+	SCVTF(r0, r0); SCVTF(r1, r1); SCVTF(r2, r2); \
+	FMUL(0, r0, r0); FMUL(1, r1, r1); FMUL(2, r2, r2); \
+	FMUL_S(si, sreg, r0, r0); \
+	FMUL_S(si, sreg, r1, r1); \
+	FMUL_S(si, sreg, r2, r2); \
+	VDUP bsrc, V7.S4; \
+	FADD(7, r0, r0); FADD(7, r1, r1); FADD(7, r2, r2); \
+	CBZ  R7, lbl; \
+	VEOR V7.B16, V7.B16, V7.B16; \
+	FMAX(7, r0, r0); FMAX(7, r1, r1); FMAX(7, r2, r2); \
+lbl:
+
+// func kernelI8DequantTransOutPerCol(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias, colScale *float32, relu int)
+// Computes an 8x12 tile over full k4 and writes transposed 12x8 float32 directly
+// to c (row stride ldc >= 8): c[j*ldc + i] = float32(acc[i, j])*colScale[j]*rowScale[i] + rowBias[i] (+ ReLU).
+TEXT ·kernelI8DequantTransOutPerCol(SB), NOSPLIT, $0-72
+	MOVD k4+0(FP), R0
+	MOVD a+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD c+24(FP), R3
+	MOVD ldc+32(FP), R4
+	MOVD rowScale+40(FP), R5
+	MOVD rowBias+48(FP), R6
+	MOVD colScale+56(FP), R8
+	MOVD relu+64(FP), R7
+	LSL  $2, R4
+	SUB  $16, R4, R9
+	ZERO_ACC
+	CMP  $0, R0
+	BLE  dqtpc_dequant
+
+loop_dqtpc:
+	SDOT_STEP
+	SUBS $1, R0
+	BNE  loop_dqtpc
+
+dqtpc_dequant:
+	VLD1 (R8), [V0.S4, V1.S4, V2.S4]
+	VLD1 (R5), [V3.S4, V4.S4]
+	VLD1 (R6), [V5.S4, V6.S4]
+
+	DEQUANT_INPLACE_PERCOL(8,  9,  10, 3, 0, V5.S[0], dqtpc_s0)
+	DEQUANT_INPLACE_PERCOL(11, 12, 13, 3, 1, V5.S[1], dqtpc_s1)
+	DEQUANT_INPLACE_PERCOL(14, 15, 16, 3, 2, V5.S[2], dqtpc_s2)
+	DEQUANT_INPLACE_PERCOL(17, 18, 19, 3, 3, V5.S[3], dqtpc_s3)
+	DEQUANT_INPLACE_PERCOL(20, 21, 22, 4, 0, V6.S[0], dqtpc_s4)
+	DEQUANT_INPLACE_PERCOL(23, 24, 25, 4, 1, V6.S[1], dqtpc_s5)
+	DEQUANT_INPLACE_PERCOL(26, 27, 28, 4, 2, V6.S[2], dqtpc_s6)
+	DEQUANT_INPLACE_PERCOL(29, 30, 31, 4, 3, V6.S[3], dqtpc_s7)
+
+	TRANS_STORE_4X8(V8,  V11, V14, V17, V20, V23, V26, V29)
+	TRANS_STORE_4X8(V9,  V12, V15, V18, V21, V24, V27, V30)
+	TRANS_STORE_4X8(V10, V13, V16, V19, V22, V25, V28, V31)
+	RET
+
 // Store one dequantized row with fused residual add + ReLU:
 //   c[r] = max(float32(acc[r])*scale[r] + bias[r] + res[r], 0)
 #define DEQUANT_ADD_RELU_ROW(r0, r1, r2, sreg, si, bsrc) \

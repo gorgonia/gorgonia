@@ -26,6 +26,14 @@ func kernI8DequantTransOut(k4 int, a, b *int8, c *float32, ldc int, rowScale, ro
 	kernelI8DequantTransOutGeneric(k4, a, b, c, ldc, rowScale, rowBias, relu)
 }
 
+func kernI8DequantTransOutPerCol(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias, colScale *float32, relu int) {
+	if HasSDOT {
+		kernelI8DequantTransOutPerCol(k4, a, b, c, ldc, rowScale, rowBias, colScale, relu)
+		return
+	}
+	kernelI8DequantTransOutPerColGeneric(k4, a, b, c, ldc, rowScale, rowBias, colScale, relu)
+}
+
 func kernI8DequantAddReLU(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias, res *float32, ldres int) {
 	if HasSDOT {
 		kernelI8DequantAddReLU(k4, a, b, c, ldc, rowScale, rowBias, res, ldres)
@@ -80,6 +88,26 @@ func kernelI8DequantTransOutGeneric(k4 int, pa, pb *int8, pc *float32, ldc int, 
 		dstRow := c[x*ldc : x*ldc+mr]
 		for y := 0; y < mr; y++ {
 			v := float32(acc[y*nr+x])*scales[y] + biases[y]
+			if relu != 0 && v < 0 {
+				v = 0
+			}
+			dstRow[y] = v
+		}
+	}
+}
+
+func kernelI8DequantTransOutPerColGeneric(k4 int, pa, pb *int8, pc *float32, ldc int, pScale, pBias, pColScale *float32, relu int) {
+	var acc [mr * nr]int32
+	kernelI8Generic(k4, pa, pb, &acc[0], nr)
+	scales := unsafe.Slice(pScale, mr)
+	biases := unsafe.Slice(pBias, mr)
+	colScales := unsafe.Slice(pColScale, nr)
+	c := unsafe.Slice(pc, (nr-1)*ldc+mr)
+	for x := 0; x < nr; x++ {
+		cs := colScales[x]
+		dstRow := c[x*ldc : x*ldc+mr]
+		for y := 0; y < mr; y++ {
+			v := float32(acc[y*nr+x])*cs*scales[y] + biases[y]
 			if relu != 0 && v < 0 {
 				v = 0
 			}

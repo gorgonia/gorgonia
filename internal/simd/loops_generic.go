@@ -137,3 +137,38 @@ func dwConvBHWCPixel(c int, pDst, pIn, pW, pBias *float32, kRows, kCols, inRowSt
 		}
 	}
 }
+
+func accumSqF32ToF64(n int, pAcc *float64, pX *float32) {
+	acc := unsafe.Slice(pAcc, n)
+	x := unsafe.Slice(pX, n)
+	for i, v := range x {
+		fv := float64(v)
+		acc[i] += fv * fv
+	}
+}
+
+func mulAddVecF32(n int, pDst, pX, pScale, pBias *float32) {
+	dst := unsafe.Slice(pDst, n)
+	x := unsafe.Slice(pX, n)
+	sc := unsafe.Slice(pScale, n)
+	bi := unsafe.Slice(pBias, n)
+	for i, v := range x {
+		dst[i] = v*sc[i] + bi[i]
+	}
+}
+
+func gatherStride2F32(n int, pDst, pSrc *float32) {
+	dst := unsafe.Slice(pDst, n)
+	src := unsafe.Slice(pSrc, 2*n)
+	for i := 0; i < n; i++ {
+		dst[i] = src[2*i]
+	}
+}
+
+func gatherStride2I8(n int, pDst, pSrc *int8) {
+	dst := unsafe.Slice(pDst, n)
+	src := unsafe.Slice(pSrc, 2*n)
+	for i := 0; i < n; i++ {
+		dst[i] = src[2*i]
+	}
+}

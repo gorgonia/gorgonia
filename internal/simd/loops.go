@@ -237,6 +237,99 @@ func DWConvBHWCPixel(dst, inBase, wBase, bias []float32, c, kRows, kCols, inRowS
 	}
 }
 
+// AccumSqF32ToF64 accumulates acc[i] += float64(x[i]) * float64(x[i]) for 0 <= i < len(x).
+func AccumSqF32ToF64(acc []float64, x []float32) {
+	n := len(x)
+	if n == 0 {
+		return
+	}
+	if len(acc) < n {
+		panic("simd: AccumSqF32ToF64 acc shorter than x")
+	}
+	n4 := n &^ 3
+	if Available && n4 > 0 {
+		accumSqF32ToF64(n4, &acc[0], &x[0])
+	} else {
+		n4 = 0
+	}
+	for i := n4; i < n; i++ {
+		v := float64(x[i])
+		acc[i] += v * v
+	}
+}
+
+// MulAddVecF32 computes dst[i] = x[i]*scale[i] + bias[i] for 0 <= i < len(x).
+// dst may identically alias x, scale, or bias (same starting element), but must
+// not partially overlap them at a shifted offset.
+func MulAddVecF32(dst, x, scale, bias []float32) {
+	n := len(x)
+	if n == 0 {
+		return
+	}
+	if len(dst) < n || len(scale) < n || len(bias) < n {
+		panic("simd: MulAddVecF32 slice shorter than x")
+	}
+	n4 := n &^ 3
+	if Available && n4 > 0 {
+		mulAddVecF32(n4, &dst[0], &x[0], &scale[0], &bias[0])
+	} else {
+		n4 = 0
+	}
+	for i := n4; i < n; i++ {
+		dst[i] = x[i]*scale[i] + bias[i]
+	}
+}
+
+// GatherStride2F32 computes dst[i] = src[2*i] for 0 <= i < len(dst).
+// Caller must provide len(src) >= 2*len(dst) - 1 (for non-empty dst).
+func GatherStride2F32(dst, src []float32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if len(src) < 2*n-1 {
+		panic("simd: GatherStride2F32 src too short")
+	}
+	maxPairs := len(src) / 2
+	if maxPairs > n {
+		maxPairs = n
+	}
+	nVec := maxPairs &^ 3
+	if Available && nVec > 0 {
+		gatherStride2F32(nVec, &dst[0], &src[0])
+	} else {
+		nVec = 0
+	}
+	for i := nVec; i < n; i++ {
+		dst[i] = src[2*i]
+	}
+}
+
+// GatherStride2I8 computes dst[i] = src[2*i] for 0 <= i < len(dst).
+// Caller must provide len(src) >= 2*len(dst) - 1 (for non-empty dst).
+func GatherStride2I8(dst, src []int8) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if len(src) < 2*n-1 {
+		panic("simd: GatherStride2I8 src too short")
+	}
+	maxPairs := len(src) / 2
+	if maxPairs > n {
+		maxPairs = n
+	}
+	nVec := maxPairs &^ 15
+	if Available && nVec > 0 {
+		gatherStride2I8(nVec, &dst[0], &src[0])
+	} else {
+		nVec = 0
+	}
+	for i := nVec; i < n; i++ {
+		dst[i] = src[2*i]
+	}
+}
+
 func layerNormRowGeneric(dst, x, scale, bias []float32, eps float32) {
 	n := float32(len(x))
 	var sum float32

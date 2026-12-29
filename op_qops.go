@@ -491,49 +491,52 @@ func im2colsStripI8(ic, h, w, kh, kw, oh, ow int, pad, stride, dil [2]int, im, c
 		}
 		return from, to, from*stride + offset
 	}
-	parallelFor(ic, grainOf(max(1, kh*kw*stripSize/4)), func(from, to int) {
-		for ch := from; ch < to; ch++ {
+	total := ic * kh * kw
+	parallelFor(total, grainOf(max(1, stripSize/4)), func(from, to int) {
+		for idx := from; idx < to; idx++ {
+			ch := idx / (kh * kw)
+			rem := idx % (kh * kw)
+			ky, kx := rem/kw, rem%kw
 			inCh := im[ch*h*w : (ch+1)*h*w]
-			for ky := 0; ky < kh; ky++ {
-				y0, y1, sy0 := inside(h, oh, pad[0], stride[0], dil[0], ky)
-				if y0 < yStart {
-					sy0 += (yStart - y0) * stride[0]
-					y0 = yStart
+			y0, y1, sy0 := inside(h, oh, pad[0], stride[0], dil[0], ky)
+			if y0 < yStart {
+				sy0 += (yStart - y0) * stride[0]
+				y0 = yStart
+			}
+			if y1 > yEnd {
+				y1 = yEnd
+			}
+			if y1 < yStart {
+				y1 = yStart
+			}
+			if y0 > y1 {
+				y0 = y1
+			}
+			x0, x1, sx0 := inside(w, ow, pad[1], stride[1], dil[1], kx)
+			col := cols[idx*stripSize : (idx+1)*stripSize]
+			if y0 > yStart {
+				clear(col[:(y0-yStart)*ow])
+			}
+			if y1 < yEnd {
+				clear(col[(y1-yStart)*ow:])
+			}
+			for y, sy := y0, sy0; y < y1; y, sy = y+1, sy+stride[0] {
+				row := col[(y-yStart)*ow : (y-yStart+1)*ow]
+				if x0 > 0 {
+					clear(row[:x0])
 				}
-				if y1 > yEnd {
-					y1 = yEnd
+				if x1 < ow {
+					clear(row[x1:])
 				}
-				if y1 < yStart {
-					y1 = yStart
-				}
-				if y0 > y1 {
-					y0 = y1
-				}
-				for kx := 0; kx < kw; kx++ {
-					x0, x1, sx0 := inside(w, ow, pad[1], stride[1], dil[1], kx)
-					col := cols[((ch*kh+ky)*kw+kx)*stripSize : ((ch*kh+ky)*kw+kx+1)*stripSize]
-					if y0 > yStart {
-						clear(col[:(y0-yStart)*ow])
-					}
-					if y1 < yEnd {
-						clear(col[(y1-yStart)*ow:])
-					}
-					for y, sy := y0, sy0; y < y1; y, sy = y+1, sy+stride[0] {
-						row := col[(y-yStart)*ow : (y-yStart+1)*ow]
-						if x0 > 0 {
-							clear(row[:x0])
-						}
-						if x1 < ow {
-							clear(row[x1:])
-						}
-						if x0 < x1 {
-							if stride[1] == 1 {
-								copy(row[x0:x1], inCh[sy*w+sx0:sy*w+sx0+(x1-x0)])
-							} else {
-								for x, sx := x0, sx0; x < x1; x, sx = x+1, sx+stride[1] {
-									row[x] = inCh[sy*w+sx]
-								}
-							}
+				if x0 < x1 {
+					switch stride[1] {
+					case 1:
+						copy(row[x0:x1], inCh[sy*w+sx0:sy*w+sx0+(x1-x0)])
+					case 2:
+						simd.GatherStride2I8(row[x0:x1], inCh[sy*w+sx0:(sy+1)*w])
+					default:
+						for x, sx := x0, sx0; x < x1; x, sx = x+1, sx+stride[1] {
+							row[x] = inCh[sy*w+sx]
 						}
 					}
 				}
@@ -591,11 +594,22 @@ func (op qLinearOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error
 			xF32 := xT.Float32s()
 			xI8Buf, xI8Idx := borrowQBufI8(&qImI8Pools, len(xF32))
 			xI8 := *xI8Buf
-			xScale := quantizeParallel(xI8, xF32)
+			xScBuf, xScIdx := borrowQTmpF32(sq)
+			xScales := *xScBuf
+			if sq > 0 {
+				grain := max(1, 65536/max(1, inDim))
+				parallelFor(sq, grain, func(from, to int) {
+					for r := from; r < to; r++ {
+						xScales[r] = qgemm.QuantizeSymF32(xI8[r*inDim:(r+1)*inDim], xF32[r*inDim:(r+1)*inDim])
+					}
+				})
+			}
 
 			// Compute Y [sq, outDim] = (W [outDim, inDim] @ X^T [inDim, sq])^T directly
-			// into out without an intermediate [outDim, sq] buffer or transpose pass.
-			qgemm.GemmPackedTransOutPar(op.qw.pw, xI8, inDim, true, xScale, sq, out, outDim, op.relu, parallelFor)
+			// into out with per-token dynamic activation scales, avoiding both
+			// outlier-induced per-tensor accuracy loss and any intermediate transpose buffer.
+			qgemm.GemmPackedTransOutPerColPar(op.qw.pw, xI8, inDim, true, xScales, sq, out, outDim, op.relu, parallelFor)
+			qTmpF32Pools[xScIdx].Put(xScBuf)
 			qImI8Pools[xI8Idx].Put(xI8Buf)
 		},
 		func(out []float64, in []*tensor.Dense) { panic("QLinear only supports float32") })
