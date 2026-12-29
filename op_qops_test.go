@@ -174,3 +174,112 @@ func TestQLinearParity(t *testing.T) {
 		})
 	}
 }
+
+func TestQConv2dAddReLUParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(123))
+	cases := []struct {
+		name           string
+		n, ic, h, w    int
+		oc, kh, kw     int
+		pad, stride    []int
+	}{
+		{"pointwise_bottleneck", 1, 64, 25, 29, 256, 1, 1, []int{0, 0}, []int{1, 1}},
+		{"pointwise_unaligned", 2, 19, 13, 17, 37, 1, 1, []int{0, 0}, []int{1, 1}},
+		{"conv3x3_large_k", 1, 128, 11, 13, 40, 3, 3, []int{1, 1}, []int{1, 1}}, // K=1152 > kc
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			imT := tensor.New(tensor.WithShape(tc.n, tc.ic, tc.h, tc.w), tensor.WithBacking(fillRandF32(rng, tc.n*tc.ic*tc.h*tc.w, 1.2)))
+			wT := tensor.New(tensor.WithShape(tc.oc, tc.ic, tc.kh, tc.kw), tensor.WithBacking(fillRandF32(rng, tc.oc*tc.ic*tc.kh*tc.kw, 0.4)))
+			bT := tensor.New(tensor.WithShape(tc.oc), tensor.WithBacking(fillRandF32(rng, tc.oc, 0.2)))
+			oh := (tc.h+2*tc.pad[0]-(tc.kh-1)-1)/tc.stride[0] + 1
+			ow := (tc.w+2*tc.pad[1]-(tc.kw-1)-1)/tc.stride[1] + 1
+			resT := tensor.New(tensor.WithShape(tc.n, tc.oc, oh, ow), tensor.WithBacking(fillRandF32(rng, tc.n*tc.oc*oh*ow, 1.0)))
+
+			qw, err := PackQWeights(wT, bT)
+			require.NoError(t, err)
+
+			m := NewEagerMachine(EvalMode())
+			var want, got []float32
+			require.NoError(t, m.NoGrad(func() error {
+				imN := NodeFromAny(m.Graph(), imT)
+				wN := NodeFromAny(m.Graph(), wT)
+				bN := NodeFromAny(m.Graph(), bT)
+				resN := NodeFromAny(m.Graph(), resT)
+
+				cN, err := GroupedConv2d(imN, wN, bN, tc.pad, tc.stride, nil, 1)
+				if err != nil {
+					return err
+				}
+				refN, err := AddReLU(cN, resN)
+				if err != nil {
+					return err
+				}
+				want = append([]float32(nil), refN.Value().(*tensor.Dense).Float32s()...)
+
+				qN, err := QConv2dAddReLU(imN, resN, qw, tc.pad, tc.stride, nil)
+				if err != nil {
+					return err
+				}
+				got = append([]float32(nil), qN.Value().(*tensor.Dense).Float32s()...)
+				return nil
+			}))
+			assertRelClose(t, tc.name, want, got, 2e-2)
+		})
+	}
+}
+
+func TestQMultiHeadAttentionParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(77))
+	cases := []struct {
+		name           string
+		sq, sk, d      int
+		nHeads         int
+		packed         bool
+	}{
+		{"self_packed_detr_enc", 197, 197, 256, 8, true},
+		{"self_packed_unaligned", 37, 37, 64, 4, true},
+		{"cross_detr_dec", 100, 197, 256, 8, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scale := float32(1.0 / math.Sqrt(float64(tc.d/tc.nHeads)))
+			m := NewEagerMachine(EvalMode())
+			var want, got []float32
+			require.NoError(t, m.NoGrad(func() error {
+				vT := tensor.New(tensor.WithShape(tc.sk, tc.d), tensor.WithBacking(fillRandF32(rng, tc.sk*tc.d, 1.0)))
+				vN := NodeFromAny(m.Graph(), vT)
+				if tc.packed {
+					qkT := tensor.New(tensor.WithShape(tc.sq, 2*tc.d), tensor.WithBacking(fillRandF32(rng, tc.sq*2*tc.d, 1.0)))
+					qkN := NodeFromAny(m.Graph(), qkT)
+					refN, err := MultiHeadAttentionPackedQK(qkN, vN, tc.nHeads, scale)
+					if err != nil {
+						return err
+					}
+					want = append([]float32(nil), refN.Value().(*tensor.Dense).Float32s()...)
+					qN, err := QMultiHeadAttentionPackedQK(qkN, vN, tc.nHeads, scale)
+					if err != nil {
+						return err
+					}
+					got = append([]float32(nil), qN.Value().(*tensor.Dense).Float32s()...)
+					return nil
+				}
+				qT := tensor.New(tensor.WithShape(tc.sq, tc.d), tensor.WithBacking(fillRandF32(rng, tc.sq*tc.d, 1.0)))
+				kT := tensor.New(tensor.WithShape(tc.sk, tc.d), tensor.WithBacking(fillRandF32(rng, tc.sk*tc.d, 1.0)))
+				qN, kN := NodeFromAny(m.Graph(), qT), NodeFromAny(m.Graph(), kT)
+				refN, err := MultiHeadAttention(qN, kN, vN, tc.nHeads, scale)
+				if err != nil {
+					return err
+				}
+				want = append([]float32(nil), refN.Value().(*tensor.Dense).Float32s()...)
+				qOut, err := QMultiHeadAttention(qN, kN, vN, tc.nHeads, scale)
+				if err != nil {
+					return err
+				}
+				got = append([]float32(nil), qOut.Value().(*tensor.Dense).Float32s()...)
+				return nil
+			}))
+			assertRelClose(t, tc.name, want, got, 2e-2)
+		})
+	}
+}

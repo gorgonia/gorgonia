@@ -46,6 +46,27 @@ func kernelI8Dequant(k4 int, pa, pb *int8, pc *float32, ldc int, pScale, pBias *
 	}
 }
 
+func kernelI8DequantAddReLU(k4 int, pa, pb *int8, pc *float32, ldc int, pScale, pBias, pRes *float32, ldres int) {
+	var acc [mr * nr]int32
+	kernelI8(k4, pa, pb, &acc[0], nr)
+	scales := unsafe.Slice(pScale, mr)
+	biases := unsafe.Slice(pBias, mr)
+	c := unsafe.Slice(pc, (mr-1)*ldc+nr)
+	res := unsafe.Slice(pRes, (mr-1)*ldres+nr)
+	for y := 0; y < mr; y++ {
+		sc, bi := scales[y], biases[y]
+		row := c[y*ldc : y*ldc+nr]
+		rRow := res[y*ldres : y*ldres+nr]
+		for x := 0; x < nr; x++ {
+			v := float32(acc[y*nr+x])*sc + bi + rRow[x]
+			if v < 0 {
+				v = 0
+			}
+			row[x] = v
+		}
+	}
+}
+
 func maxAbsF32(n int, pSrc *float32) float32 {
 	src := unsafe.Slice(pSrc, n)
 	var m float32

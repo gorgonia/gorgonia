@@ -330,6 +330,9 @@ func (m *EagerMachine) exec(n *Node) error {
 			return errors.Wrapf(err, "Failed to set %v to evaluation mode", n.op)
 		}
 	}
+	if mp, ok := n.op.(*maxPoolOp); ok && m.noGrad {
+		mp.noMask = true
+	}
 
 	v, err := m.do(n, inputs)
 	if err != nil {

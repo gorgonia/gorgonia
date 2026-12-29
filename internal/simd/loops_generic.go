@@ -88,3 +88,28 @@ func fill(n int, dst *float32, val float32) {
 func softmaxRow(n int, out, x *float32) {
 	softmaxRowGeneric(unsafe.Slice(out, n), unsafe.Slice(x, n))
 }
+
+func maxPool3x3S2Row(n int, pDst, pR0, pR1, pR2 *float32) {
+	dst := unsafe.Slice(pDst, n)
+	r0 := unsafe.Slice(pR0, 2*n+1)
+	r1 := unsafe.Slice(pR1, 2*n+1)
+	r2 := unsafe.Slice(pR2, 2*n+1)
+	for i := 0; i < n; i++ {
+		j := 2 * i
+		m := r0[j]
+		for _, v := range [8]float32{
+			r0[j+1], r0[j+2],
+			r1[j], r1[j+1], r1[j+2],
+			r2[j], r2[j+1], r2[j+2],
+		} {
+			if v > m || math.IsNaN(float64(v)) {
+				m = v
+			}
+		}
+		dst[i] = m
+	}
+}
+
+func layerNormRow(n int, dst, x, scale, bias *float32, eps float32) {
+	layerNormRowGeneric(unsafe.Slice(dst, n), unsafe.Slice(x, n), unsafe.Slice(scale, n), unsafe.Slice(bias, n), eps)
+}

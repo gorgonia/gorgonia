@@ -318,19 +318,42 @@ func GemmPacked(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float3
 // (allowing callers such as gorgonia to reuse their persistent worker pool with
 // zero goroutine creation overhead).
 func GemmPackedPar(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, n int, c []float32, ldc int, relu bool, par func(n, grain int, fn func(from, to int))) {
+	gemmPackedImpl(pw, b, ldb, transB, bScale, n, c, ldc, nil, 0, relu, par)
+}
+
+// GemmPackedAddReLUPar computes C[M, N] = ReLU(dequant(W[M, K] * B[K, N]) + bias + res[M, N])
+// in a single fused pass without allocating or writing an intermediate conv output.
+func GemmPackedAddReLUPar(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, n int, c []float32, ldc int, res []float32, ldres int, par func(n, grain int, fn func(from, to int))) {
+	gemmPackedImpl(pw, b, ldb, transB, bScale, n, c, ldc, res, ldres, true, par)
+}
+
+func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, n int, c []float32, ldc int, res []float32, ldres int, relu bool, par func(n, grain int, fn func(from, to int))) {
 	m, k := pw.M, pw.K
 	if m <= 0 || n <= 0 {
 		return
 	}
+	hasRes := res != nil
 	if k <= 0 || bScale == 0 {
 		for i := 0; i < m; i++ {
-			v := pw.Bias[i]
-			if relu && v < 0 {
-				v = 0
-			}
+			bi := pw.Bias[i]
 			row := c[i*ldc : i*ldc+n]
-			for j := range row {
-				row[j] = v
+			if hasRes {
+				rRow := res[i*ldres : i*ldres+n]
+				for j, rv := range rRow {
+					v := bi + rv
+					if relu && v < 0 {
+						v = 0
+					}
+					row[j] = v
+				}
+			} else {
+				v := bi
+				if relu && v < 0 {
+					v = 0
+				}
+				for j := range row {
+					row[j] = v
+				}
 			}
 		}
 		return
@@ -418,6 +441,26 @@ func GemmPackedPar(pw *PackedWeights, b []int8, ldb int, transB bool, bScale flo
 							j := (p0 + p) * nr
 							w := min(nr, n-j)
 							pb := &packedB[p*nr*kPad]
+							if hasRes {
+								if h == mr && w == nr {
+									kernelI8DequantAddReLU(k4Total, pa, pb, &c[i*ldc+j], ldc, &rowScales[i], &pw.Bias[i], &res[i*ldres+j], ldres)
+									continue
+								}
+								kernelI8Dequant(k4Total, pa, pb, &tmp[0], nr, &rowScales[i], &pw.Bias[i], 0)
+								for y := 0; y < h; y++ {
+									cRow := c[(i+y)*ldc+j : (i+y)*ldc+j+w]
+									rRow := res[(i+y)*ldres+j : (i+y)*ldres+j+w]
+									tRow := tmp[y*nr : y*nr+w]
+									for x := 0; x < w; x++ {
+										v := tRow[x] + rRow[x]
+										if v < 0 {
+											v = 0
+										}
+										cRow[x] = v
+									}
+								}
+								continue
+							}
 							if h == mr && w == nr {
 								kernelI8Dequant(k4Total, pa, pb, &c[i*ldc+j], ldc, &rowScales[i], &pw.Bias[i], reluFlag)
 								continue
@@ -488,7 +531,16 @@ func GemmPackedPar(pw *PackedWeights, b []int8, ldb int, transB bool, bScale flo
 					sc, bi := rowScales[i], pw.Bias[i]
 					aRow := acc[i*accStride : i*accStride+subCols]
 					cRow := c[i*ldc+j0 : i*ldc+j0+subCols]
-					if relu {
+					if hasRes {
+						rRow := res[i*ldres+j0 : i*ldres+j0+subCols]
+						for x, v := range aRow {
+							f := float32(v)*sc + bi + rRow[x]
+							if f < 0 {
+								f = 0
+							}
+							cRow[x] = f
+						}
+					} else if relu {
 						for x, v := range aRow {
 							f := float32(v)*sc + bi
 							if f < 0 {
@@ -536,6 +588,26 @@ func GemmPackedPar(pw *PackedWeights, b []int8, ldb int, transB bool, bScale flo
 				j := p * nr
 				w := min(nr, n-j)
 				pb := &packedB[p*nr*kPad]
+				if hasRes {
+					if h == mr && w == nr {
+						kernelI8DequantAddReLU(k4Total, pa, pb, &c[i*ldc+j], ldc, &rowScales[i], &pw.Bias[i], &res[i*ldres+j], ldres)
+						continue
+					}
+					kernelI8Dequant(k4Total, pa, pb, &tmp[0], nr, &rowScales[i], &pw.Bias[i], 0)
+					for y := 0; y < h; y++ {
+						cRow := c[(i+y)*ldc+j : (i+y)*ldc+j+w]
+						rRow := res[(i+y)*ldres+j : (i+y)*ldres+j+w]
+						tRow := tmp[y*nr : y*nr+w]
+						for x := 0; x < w; x++ {
+							v := tRow[x] + rRow[x]
+							if v < 0 {
+								v = 0
+							}
+							cRow[x] = v
+						}
+					}
+					continue
+				}
 				if h == mr && w == nr {
 					kernelI8Dequant(k4Total, pa, pb, &c[i*ldc+j], ldc, &rowScales[i], &pw.Bias[i], reluFlag)
 					continue
@@ -547,5 +619,105 @@ func GemmPackedPar(pw *PackedWeights, b []int8, ldb int, transB bool, bScale flo
 			}
 		}
 	})
+	putI8(pbBuf, pbIdx)
+}
+
+// packA8 packs h (<= mr=8) rows of row-major a (stride lda) starting at row i0
+// into a single mr=8 x kPad SDOT panel (4-byte k-groups per row).
+func packA8(dst []int8, a []int8, lda, i0, h, k int) {
+	kPad := (k + 3) &^ 3
+	k4 := kPad / 4
+	if h < mr || kPad > k {
+		clear(dst[:mr*kPad])
+	}
+	for r := 0; r < h; r++ {
+		src := a[(i0+r)*lda : (i0+r)*lda+k]
+		full := k / 4
+		for g := 0; g < full; g++ {
+			base := g * 4
+			o := g*mr*4 + r*4
+			dst[o+0] = src[base+0]
+			dst[o+1] = src[base+1]
+			dst[o+2] = src[base+2]
+			dst[o+3] = src[base+3]
+		}
+		if rem := k - full*4; rem > 0 {
+			base := full * 4
+			o := full*mr*4 + r*4
+			for t := 0; t < rem; t++ {
+				dst[o+t] = src[base+t]
+			}
+		}
+	}
+	_ = k4
+}
+
+// GemmDynamicSingle computes C[M, N] = dequant(A[M, K] * B[K, N]) on the calling
+// goroutine using L1-resident ARM64 SDOT microkernels, where A is row-major
+// [M, K] int8 (stride lda) with per-row dequant scales rowScales[M], and B is
+// row-major [K, N] (transB=false) or [N, K] (transB=true) int8 (stride ldb).
+// Designed for outer-parallel callers such as multi-head attention.
+func GemmDynamicSingle(a []int8, lda int, b []int8, ldb int, transB bool, m, n, k int, rowScales []float32, c []float32, ldc int) {
+	if m <= 0 || n <= 0 {
+		return
+	}
+	if k <= 0 {
+		for i := 0; i < m; i++ {
+			clear(c[i*ldc : i*ldc+n])
+		}
+		return
+	}
+
+	kPad := (k + 3) &^ 3
+	k4 := kPad / 4
+	panels := (n + nr - 1) / nr
+
+	pbBuf, pbIdx := borrowI8(panels * nr * kPad)
+	packedB := *pbBuf
+	for p := 0; p < panels; p++ {
+		j := p * nr
+		w := min(nr, n-j)
+		dst := packedB[p*nr*kPad : (p+1)*nr*kPad]
+		if transB {
+			packBTrans(dst, b, ldb, 0, j, k, w)
+		} else {
+			packB(dst, b, ldb, 0, j, k, w)
+		}
+	}
+
+	paBuf, paIdx := borrowI8(mr * kPad)
+	packedA := *paBuf
+
+	var zeroBias [mr]float32
+	var scTile [mr]float32
+	var tmp [mr * nr]float32
+
+	for i := 0; i < m; i += mr {
+		h := min(mr, m-i)
+		packA8(packedA, a, lda, i, h, k)
+		var pScale *float32
+		if h == mr {
+			pScale = &rowScales[i]
+		} else {
+			clear(scTile[:])
+			copy(scTile[:h], rowScales[i:i+h])
+			pScale = &scTile[0]
+		}
+		for p := 0; p < panels; p++ {
+			j := p * nr
+			w := min(nr, n-j)
+			pb := &packedB[p*nr*kPad]
+			if h == mr && w == nr {
+				kernelI8Dequant(k4, &packedA[0], pb, &c[i*ldc+j], ldc, pScale, &zeroBias[0], 0)
+				continue
+			}
+			kernelI8Dequant(k4, &packedA[0], pb, &tmp[0], nr, pScale, &zeroBias[0], 0)
+			for y := 0; y < h; y++ {
+				copy(c[(i+y)*ldc+j:(i+y)*ldc+j+w], tmp[y*nr:y*nr+w])
+			}
+		}
+	}
+
+	putI8(paBuf, paIdx)
 	putI8(pbBuf, pbIdx)
 }

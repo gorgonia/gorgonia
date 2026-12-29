@@ -310,6 +310,78 @@ func TestSoftmaxRow(t *testing.T) {
 	}
 }
 
+func TestMaxPool3x3S2Row(t *testing.T) {
+	r := rand.New(rand.NewSource(7))
+	for n := 0; n < 35; n++ {
+		inLen := 2*n + 1
+		r0, r1, r2 := random(r, inLen), random(r, inLen), random(r, inLen)
+		out := make([]float32, n+3)
+		for i := range out {
+			out[i] = -99
+		}
+		MaxPool3x3S2Row(out[:n], r0, r1, r2)
+		for i := 0; i < n; i++ {
+			j := 2 * i
+			want := r0[j]
+			for _, v := range [8]float32{
+				r0[j+1], r0[j+2],
+				r1[j], r1[j+1], r1[j+2],
+				r2[j], r2[j+1], r2[j+2],
+			} {
+				if v > want {
+					want = v
+				}
+			}
+			if out[i] != want {
+				t.Fatalf("n=%d i=%d: want %g, got %g", n, i, want, out[i])
+			}
+		}
+		for i := n; i < len(out); i++ {
+			if out[i] != -99 {
+				t.Fatalf("n=%d: wrote past end at %d", n, i)
+			}
+		}
+	}
+	// NaN propagation
+	r0 := []float32{1, 2, 3, 4, 5, 6, 7, 8, 9}
+	r1 := []float32{1, 2, float32(math.NaN()), 4, 5, 6, 7, 8, 9}
+	r2 := []float32{1, 2, 3, 4, 5, 6, 7, 8, 9}
+	out := make([]float32, 4)
+	MaxPool3x3S2Row(out, r0, r1, r2)
+	if !math.IsNaN(float64(out[0])) || !math.IsNaN(float64(out[1])) {
+		t.Fatalf("expected NaN propagation at windows 0 and 1, got %v", out)
+	}
+	if out[2] != 7 || out[3] != 9 {
+		t.Fatalf("unexpected non-NaN outputs: %v", out)
+	}
+}
+
+func TestLayerNormRow(t *testing.T) {
+	r := rand.New(rand.NewSource(11))
+	for n := 0; n < 70; n++ {
+		x := random(r, n)
+		sc := random(r, n)
+		bi := random(r, n)
+		out := make([]float32, n+3)
+		for i := range out {
+			out[i] = -99
+		}
+		LayerNormRow(out[:n], x, sc, bi, 1e-5)
+		want := make([]float32, n)
+		layerNormRowGeneric(want, x, sc, bi, 1e-5)
+		for i := 0; i < n; i++ {
+			if math.Abs(float64(out[i]-want[i])) > 1e-5 {
+				t.Fatalf("n=%d i=%d: want %g, got %g", n, i, want[i], out[i])
+			}
+		}
+		for i := n; i < len(out); i++ {
+			if out[i] != -99 {
+				t.Fatalf("n=%d: wrote past end at %d", n, i)
+			}
+		}
+	}
+}
+
 func BenchmarkLoops(b *testing.B) {
 	r := rand.New(rand.NewSource(1))
 	x, y, out := random(r, 4096), random(r, 4096), make([]float32, 4096)

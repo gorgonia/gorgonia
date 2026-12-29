@@ -9,6 +9,7 @@ import (
 	"github.com/chewxy/hm"
 	"github.com/pkg/errors"
 	"gorgonia.org/gorgonia/internal/qgemm"
+	"gorgonia.org/gorgonia/internal/simd"
 	"gorgonia.org/tensor"
 )
 
@@ -86,16 +87,56 @@ func QConv2d(im *Node, qw *QWeights, pad, stride, dilation []int, relu bool) (*N
 	return ApplyOp(op, im)
 }
 
+// QConv2dAddReLU computes ReLU(QConv2d(im, qw) + residual) in a single fused
+// pass, avoiding an intermediate conv output tensor and extra DRAM passes.
+func QConv2dAddReLU(im, residual *Node, qw *QWeights, pad, stride, dilation []int) (*Node, error) {
+	if qw == nil || qw.shape.Dims() != 4 {
+		return nil, errors.Errorf("QConv2dAddReLU requires 4D QWeights")
+	}
+	op := qConv2dOp{
+		qw:       qw,
+		pad:      [2]int{0, 0},
+		stride:   [2]int{1, 1},
+		dilation: [2]int{1, 1},
+		relu:     true,
+		hasRes:   true,
+	}
+	for _, p := range []struct {
+		name string
+		from []int
+		to   *[2]int
+		min  int
+	}{{"pad", pad, &op.pad, 0}, {"stride", stride, &op.stride, 1}, {"dilation", dilation, &op.dilation, 1}} {
+		if p.from == nil {
+			continue
+		}
+		if len(p.from) != 2 || p.from[0] < p.min || p.from[1] < p.min {
+			return nil, errors.Errorf("QConv2dAddReLU: invalid %s %v", p.name, p.from)
+		}
+		copy(p.to[:], p.from)
+	}
+	return ApplyOp(op, im, residual)
+}
+
 type qConv2dOp struct {
 	qw                    *QWeights
 	pad, stride, dilation [2]int
 	relu                  bool
+	hasRes                bool
 }
 
-func (op qConv2dOp) Arity() int { return 1 }
+func (op qConv2dOp) Arity() int {
+	if op.hasRes {
+		return 2
+	}
+	return 1
+}
 func (op qConv2dOp) Type() hm.Type {
 	a := hm.TypeVariable('a')
 	t := makeTensorType(4, a)
+	if op.hasRes {
+		return hm.NewFnType(t, t, t)
+	}
 	return hm.NewFnType(t, t)
 }
 
@@ -114,14 +155,24 @@ func (op qConv2dOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	if oh <= 0 || ow <= 0 {
 		return nil, errors.Errorf("QConv2d invalid output shape: oh=%d ow=%d", oh, ow)
 	}
-	return tensor.Shape{im[0], f[0], oh, ow}, nil
+	outSh := tensor.Shape{im[0], f[0], oh, ow}
+	if op.hasRes && !s[1].Eq(outSh) {
+		return nil, errors.Errorf("QConv2dAddReLU residual shape %v != output shape %v", s[1], outSh)
+	}
+	return outSh, nil
 }
 
 func (op qConv2dOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op qConv2dOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	return doKernel(op, prealloc, inputs,
-		func(out []float32, in []*tensor.Dense) { qConvForward(op, out, in[0]) },
+		func(out []float32, in []*tensor.Dense) {
+			var res *tensor.Dense
+			if op.hasRes {
+				res = in[1]
+			}
+			qConvForward(op, out, in[0], res)
+		},
 		func(out []float64, in []*tensor.Dense) { panic("QConv2d only supports float32") })
 }
 
@@ -132,7 +183,7 @@ func (op qConv2dOp) OverwritesInput() int  { return -1 }
 func (op qConv2dOp) WriteHash(h hash.Hash) { fmt.Fprint(h, op.String()) }
 func (op qConv2dOp) Hashcode() uint32      { return simpleHash(op) }
 func (op qConv2dOp) String() string {
-	return fmt.Sprintf("QConv2d{filter=%v, pad=%v, stride=%v, dil=%v, relu=%t}", op.qw.shape, op.pad, op.stride, op.dilation, op.relu)
+	return fmt.Sprintf("QConv2d{filter=%v, pad=%v, stride=%v, dil=%v, relu=%t, res=%t}", op.qw.shape, op.pad, op.stride, op.dilation, op.relu, op.hasRes)
 }
 
 var (
@@ -228,7 +279,7 @@ func quantizeParallel(dst []int8, src []float32) float32 {
 	return scale
 }
 
-func qConvForward(op qConv2dOp, out []float32, imTensor *tensor.Dense) {
+func qConvForward(op qConv2dOp, out []float32, imTensor, resTensor *tensor.Dense) {
 	sh := imTensor.Shape()
 	f := op.qw.shape
 	n, ic, h, w := sh[0], sh[1], sh[2], sh[3]
@@ -237,6 +288,11 @@ func qConvForward(op qConv2dOp, out []float32, imTensor *tensor.Dense) {
 	ow := (w+2*op.pad[1]-op.dilation[1]*(kw-1)-1)/op.stride[1] + 1
 	size := oh * ow
 	ks := ic * kh * kw
+
+	var resF32 []float32
+	if resTensor != nil {
+		resF32 = resTensor.Float32s()
+	}
 
 	imF32 := imTensor.Float32s()
 	imI8Buf, imI8Idx := borrowQBufI8(&qImI8Pools, len(imF32))
@@ -248,7 +304,12 @@ func qConvForward(op qConv2dOp, out []float32, imTensor *tensor.Dense) {
 		for bi := 0; bi < n; bi++ {
 			src := imI8[bi*ic*size : (bi+1)*ic*size]
 			dst := out[bi*oc*size : (bi+1)*oc*size]
-			qgemm.GemmPackedPar(op.qw.pw, src, size, false, imScale, size, dst, size, op.relu, parallelFor)
+			if resF32 != nil {
+				res := resF32[bi*oc*size : (bi+1)*oc*size]
+				qgemm.GemmPackedAddReLUPar(op.qw.pw, src, size, false, imScale, size, dst, size, res, size, parallelFor)
+			} else {
+				qgemm.GemmPackedPar(op.qw.pw, src, size, false, imScale, size, dst, size, op.relu, parallelFor)
+			}
 		}
 		qImI8Pools[imI8Idx].Put(imI8Buf)
 		return
@@ -271,6 +332,10 @@ func qConvForward(op qConv2dOp, out []float32, imTensor *tensor.Dense) {
 	for bi := 0; bi < n; bi++ {
 		imSlice := imI8[bi*ic*h*w : (bi+1)*ic*h*w]
 		dst := out[bi*oc*size : (bi+1)*oc*size]
+		var res []float32
+		if resF32 != nil {
+			res = resF32[bi*oc*size : (bi+1)*oc*size]
+		}
 		for yStart := 0; yStart < oh; yStart += stripH {
 			yEnd := yStart + stripH
 			if yEnd > oh {
@@ -279,7 +344,11 @@ func qConvForward(op qConv2dOp, out []float32, imTensor *tensor.Dense) {
 			stripSize := (yEnd - yStart) * ow
 			cols := (*colsBuf)[:ks*stripSize]
 			im2colsStripI8(ic, h, w, kh, kw, oh, ow, op.pad, op.stride, op.dilation, imSlice, cols, yStart, yEnd)
-			qgemm.GemmPackedPar(op.qw.pw, cols, stripSize, false, imScale, stripSize, dst[yStart*ow:], size, op.relu, parallelFor)
+			if res != nil {
+				qgemm.GemmPackedAddReLUPar(op.qw.pw, cols, stripSize, false, imScale, stripSize, dst[yStart*ow:], size, res[yStart*ow:], size, parallelFor)
+			} else {
+				qgemm.GemmPackedPar(op.qw.pw, cols, stripSize, false, imScale, stripSize, dst[yStart*ow:], size, op.relu, parallelFor)
+			}
 		}
 	}
 	qColsI8Pools[colsIdx].Put(colsBuf)
@@ -424,4 +493,191 @@ func (op qLinearOp) WriteHash(h hash.Hash) { fmt.Fprint(h, op.String()) }
 func (op qLinearOp) Hashcode() uint32      { return simpleHash(op) }
 func (op qLinearOp) String() string {
 	return fmt.Sprintf("QLinear{w=%v, relu=%t}", op.qw.shape, op.relu)
+}
+
+// QMultiHeadAttention computes scaled dot-product multi-head attention using
+// per-row dynamic INT8 quantization and ARM64 SDOT GEMM for Q@K^T and Attn@V,
+// with FP32 NEON SoftMax in between.
+func QMultiHeadAttention(q, k, v *Node, nHeads int, scale float32) (*Node, error) {
+	if nHeads < 1 {
+		return nil, errors.Errorf("QMultiHeadAttention: nHeads must be >= 1, got %d", nHeads)
+	}
+	return ApplyOp(qMHAOp{nHeads: nHeads, scale: scale}, q, k, v)
+}
+
+// QMultiHeadAttentionPackedQK is like QMultiHeadAttention when Q and K are
+// packed side-by-side in a single [S, 2*D] tensor and V has shape [S, D].
+func QMultiHeadAttentionPackedQK(qk, v *Node, nHeads int, scale float32) (*Node, error) {
+	if nHeads < 1 {
+		return nil, errors.Errorf("QMultiHeadAttentionPackedQK: nHeads must be >= 1, got %d", nHeads)
+	}
+	return ApplyOp(qMHAOp{nHeads: nHeads, scale: scale, packedQK: true}, qk, v)
+}
+
+type qMHAOp struct {
+	nHeads   int
+	scale    float32
+	packedQK bool
+}
+
+func (op qMHAOp) Arity() int {
+	if op.packedQK {
+		return 2
+	}
+	return 3
+}
+
+func (op qMHAOp) Type() hm.Type {
+	a := hm.TypeVariable('a')
+	t := makeTensorType(2, a)
+	if op.packedQK {
+		return hm.NewFnType(t, t, t)
+	}
+	return hm.NewFnType(t, t, t, t)
+}
+
+func (op qMHAOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
+	return mhaOp{nHeads: op.nHeads, scale: op.scale, packedQK: op.packedQK}.InferShape(inputs...)
+}
+
+func (op qMHAOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
+
+func (op qMHAOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
+	return doKernel(op, prealloc, inputs,
+		func(out []float32, in []*tensor.Dense) { qMHAForward(op, out, in) },
+		func(out []float64, in []*tensor.Dense) { panic("QMultiHeadAttention only supports float32") })
+}
+
+func (op qMHAOp) ownsResult()           {}
+func (op qMHAOp) ReturnsPtr() bool      { return false }
+func (op qMHAOp) CallsExtern() bool     { return false }
+func (op qMHAOp) OverwritesInput() int  { return -1 }
+func (op qMHAOp) WriteHash(h hash.Hash) { fmt.Fprint(h, op.String()) }
+func (op qMHAOp) Hashcode() uint32      { return simpleHash(op) }
+func (op qMHAOp) String() string {
+	return fmt.Sprintf("QMultiHeadAttention{heads=%d, scale=%g, packedQK=%t}", op.nHeads, op.scale, op.packedQK)
+}
+
+func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
+	var q, k, v []float32
+	var sq, sk, dModel, strideQ, strideK, kBase int
+	if op.packedQK {
+		qk := in[0].Float32s()
+		v = in[1].Float32s()
+		sq = in[0].Shape()[0]
+		sk = sq
+		dModel = in[1].Shape()[1]
+		q = qk
+		k = qk
+		strideQ = 2 * dModel
+		strideK = 2 * dModel
+		kBase = dModel
+	} else {
+		q = in[0].Float32s()
+		k = in[1].Float32s()
+		v = in[2].Float32s()
+		sq = in[0].Shape()[0]
+		sk = in[1].Shape()[0]
+		dModel = in[0].Shape()[1]
+		strideQ = dModel
+		strideK = dModel
+	}
+
+	headDim := dModel / op.nHeads
+	if sq == 0 || sk == 0 || headDim == 0 {
+		return
+	}
+
+	parallelFor(op.nHeads, 1, func(from, to int) {
+		scoresBuf, scoresIdx := borrowQTmpF32(sq * sk)
+		rowScBuf, rowScIdx := borrowQTmpF32(sq)
+		qI8Buf, qI8Idx := borrowQBufI8(&qImI8Pools, sq*headDim)
+		kI8Buf, kI8Idx := borrowQBufI8(&qImI8Pools, sk*headDim)
+		vI8Buf, vI8Idx := borrowQBufI8(&qImI8Pools, sk*headDim)
+		attnI8Buf, attnI8Idx := borrowQBufI8(&qColsI8Pools, sq*sk)
+
+		scores := *scoresBuf
+		rowScales := *rowScBuf
+		qI8 := *qI8Buf
+		kI8 := *kI8Buf
+		vI8 := *vI8Buf
+		attnI8 := *attnI8Buf
+
+		for h := from; h < to; h++ {
+			off := h * headDim
+
+			// 1. Quantize K_h per-head and Q_h per-row
+			var kMax float32
+			for r := 0; r < sk; r++ {
+				if m := qgemm.MaxAbs(k[r*strideK+kBase+off : r*strideK+kBase+off+headDim]); m > kMax {
+					kMax = m
+				}
+			}
+			var kScale float32
+			if kMax > 0 {
+				kScale = kMax / 127.0
+				kInv := 127.0 / kMax
+				for r := 0; r < sk; r++ {
+					qgemm.QuantizeSymF32WithScale(
+						kI8[r*headDim:(r+1)*headDim],
+						k[r*strideK+kBase+off:r*strideK+kBase+off+headDim],
+						kInv,
+					)
+				}
+			} else {
+				clear(kI8)
+			}
+			ks := kScale * op.scale
+			for r := 0; r < sq; r++ {
+				rowScales[r] = qgemm.QuantizeSymF32(
+					qI8[r*headDim:(r+1)*headDim],
+					q[r*strideQ+off:r*strideQ+off+headDim],
+				) * ks
+			}
+
+			// 2. scores = scale * Q_h @ K_h^T via L1-resident INT8 SDOT GEMM
+			qgemm.GemmDynamicSingle(qI8, headDim, kI8, headDim, true, sq, sk, headDim, rowScales, scores, sk)
+
+			// 3. Exact FP32 NEON SoftMax + per-row INT8 quantization of attention weights
+			for r := 0; r < sq; r++ {
+				row := scores[r*sk : (r+1)*sk]
+				simd.SoftmaxRow(row, row)
+				rowScales[r] = qgemm.QuantizeSymF32(attnI8[r*sk:(r+1)*sk], row)
+			}
+
+			// 4. Quantize V_h per-head and compute out_h = attn @ V_h via INT8 SDOT GEMM
+			var vMax float32
+			for r := 0; r < sk; r++ {
+				if m := qgemm.MaxAbs(v[r*dModel+off : r*dModel+off+headDim]); m > vMax {
+					vMax = m
+				}
+			}
+			if vMax > 0 {
+				vScale := vMax / 127.0
+				vInv := 127.0 / vMax
+				for r := 0; r < sk; r++ {
+					qgemm.QuantizeSymF32WithScale(
+						vI8[r*headDim:(r+1)*headDim],
+						v[r*dModel+off:r*dModel+off+headDim],
+						vInv,
+					)
+				}
+				for r := 0; r < sq; r++ {
+					rowScales[r] *= vScale
+				}
+				qgemm.GemmDynamicSingle(attnI8, sk, vI8, headDim, false, sq, headDim, sk, rowScales, out[off:], dModel)
+			} else {
+				for r := 0; r < sq; r++ {
+					clear(out[r*dModel+off : r*dModel+off+headDim])
+				}
+			}
+		}
+
+		qColsI8Pools[attnI8Idx].Put(attnI8Buf)
+		qImI8Pools[vI8Idx].Put(vI8Buf)
+		qImI8Pools[kI8Idx].Put(kI8Buf)
+		qImI8Pools[qI8Idx].Put(qI8Buf)
+		qTmpF32Pools[rowScIdx].Put(rowScBuf)
+		qTmpF32Pools[scoresIdx].Put(scoresBuf)
+	})
 }

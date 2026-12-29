@@ -747,3 +747,211 @@ sm_scale_loop1:
 
 sm_done:
 	RET
+
+// func maxPool3x3S2Row(n int, dst, r0, r1, r2 *float32)
+// Computes n (positive multiple of 4) stride-2 3x3 max-pool outputs per row:
+//   dst[i] = max(r0[2i..2i+2], r1[2i..2i+2], r2[2i..2i+2])
+TEXT ·maxPool3x3S2Row(SB), NOSPLIT, $0-40
+	MOVD n+0(FP), R0
+	MOVD dst+8(FP), R1
+	MOVD r0+16(FP), R2
+	MOVD r1+24(FP), R3
+	MOVD r2+32(FP), R4
+
+mp3_loop4:
+	// Load 8 consecutive floats deinterleaved into even (0,2,4,6) and odd (1,3,5,7),
+	// advancing each row pointer by 32 bytes so (Rn) points directly at index 8.
+	VLD2.P 32(R2), [V0.S4, V1.S4]
+	VLD2.P 32(R3), [V2.S4, V3.S4]
+	FMAX(2, 0, 0)
+	FMAX(3, 1, 1)
+	VLD2.P 32(R4), [V2.S4, V3.S4]
+	FMAX(2, 0, 0)
+	FMAX(3, 1, 1)
+
+	// Column 8 vertical max -> lane 0 of V2
+	FMOVS (R2), F2
+	FMOVS (R3), F3
+	FMOVS (R4), F4
+	FMAXS F3, F2, F2
+	FMAXS F4, F2, F2
+
+	// V5 = [m2, m4, m6, m8]
+	VEXT $4, V2.B16, V0.B16, V5.B16
+
+	// Horizontal max of [m(2i), m(2i+1), m(2i+2)]
+	FMAX(1, 0, 0)
+	FMAX(5, 0, 0)
+	VST1.P [V0.S4], 16(R1)
+
+	SUBS $4, R0
+	BNE  mp3_loop4
+	RET
+
+// func layerNormRow(n int, dst, x, scale, bias *float32, eps float32)
+TEXT ·layerNormRow(SB), NOSPLIT, $0-44
+	MOVD  n+0(FP), R0
+	MOVD  dst+8(FP), R1
+	MOVD  x+16(FP), R2
+	MOVD  scale+24(FP), R5
+	MOVD  bias+32(FP), R6
+	FMOVS eps+40(FP), F21
+
+	// Pass 1: mean = sum(x) / n
+	VEOR V16.B16, V16.B16, V16.B16
+	VEOR V17.B16, V17.B16, V17.B16
+	VEOR V18.B16, V18.B16, V18.B16
+	VEOR V19.B16, V19.B16, V19.B16
+	MOVD R0, R3
+	MOVD R2, R4
+	SUBS $16, R3
+	BLT  ln_m_tail4
+
+ln_m_loop16:
+	VLD1.P 64(R4), [V0.S4, V1.S4, V2.S4, V3.S4]
+	FADD(0, 16, 16)
+	FADD(1, 17, 17)
+	FADD(2, 18, 18)
+	FADD(3, 19, 19)
+	SUBS $16, R3
+	BGE  ln_m_loop16
+
+ln_m_tail4:
+	ADDS $12, R3
+	BLT  ln_m_reduce
+
+ln_m_loop4:
+	VLD1.P 16(R4), [V0.S4]
+	FADD(0, 16, 16)
+	SUBS $4, R3
+	BGE  ln_m_loop4
+
+ln_m_reduce:
+	FADD(17, 16, 16)
+	FADD(19, 18, 18)
+	FADD(18, 16, 16)
+	FADDP(16, 16, 16)
+	FADDP(16, 16, 16)
+	ADDS $4, R3
+	BEQ  ln_m_done
+
+ln_m_loop1:
+	FMOVS.P 4(R4), F0
+	FADDS F0, F16, F16
+	SUBS $1, R3
+	BNE  ln_m_loop1
+
+ln_m_done:
+	SCVTFS R0, F20
+	FDIVS F20, F16, F16
+	VDUP  V16.S[0], V16.S4 // V16 = mean
+
+	// Pass 2: rstd = 1 / sqrt(sum((x - mean)^2) / n + eps)
+	VEOR V17.B16, V17.B16, V17.B16
+	VEOR V18.B16, V18.B16, V18.B16
+	VEOR V19.B16, V19.B16, V19.B16
+	VEOR V22.B16, V22.B16, V22.B16
+	MOVD R0, R3
+	MOVD R2, R4
+	SUBS $16, R3
+	BLT  ln_v_tail4
+
+ln_v_loop16:
+	VLD1.P 64(R4), [V0.S4, V1.S4, V2.S4, V3.S4]
+	FSUB(16, 0, 0)
+	FSUB(16, 1, 1)
+	FSUB(16, 2, 2)
+	FSUB(16, 3, 3)
+	FMLA(0, 0, 17)
+	FMLA(1, 1, 18)
+	FMLA(2, 2, 19)
+	FMLA(3, 3, 22)
+	SUBS $16, R3
+	BGE  ln_v_loop16
+
+ln_v_tail4:
+	ADDS $12, R3
+	BLT  ln_v_reduce
+
+ln_v_loop4:
+	VLD1.P 16(R4), [V0.S4]
+	FSUB(16, 0, 0)
+	FMLA(0, 0, 17)
+	SUBS $4, R3
+	BGE  ln_v_loop4
+
+ln_v_reduce:
+	FADD(18, 17, 17)
+	FADD(22, 19, 19)
+	FADD(19, 17, 17)
+	FADDP(17, 17, 17)
+	FADDP(17, 17, 17)
+	ADDS $4, R3
+	BEQ  ln_v_done
+
+ln_v_loop1:
+	FMOVS.P 4(R4), F0
+	FSUBS F16, F0, F0
+	FMADDS F0, F17, F0, F17
+	SUBS $1, R3
+	BNE  ln_v_loop1
+
+ln_v_done:
+	FDIVS F20, F17, F17
+	FADDS F21, F17, F17
+	FSQRTS F17, F17
+	FMOVS $1.0, F23
+	FDIVS F17, F23, F17
+	VDUP  V17.S[0], V17.S4 // V17 = rstd
+
+	// Pass 3: dst = (x - mean) * rstd * scale + bias
+	MOVD R0, R3
+	SUBS $8, R3
+	BLT  ln_o_tail4
+
+ln_o_loop8:
+	VLD1.P 32(R2), [V0.S4, V1.S4]
+	VLD1.P 32(R5), [V2.S4, V3.S4]
+	VLD1.P 32(R6), [V4.S4, V5.S4]
+	FSUB(16, 0, 0)
+	FSUB(16, 1, 1)
+	FMUL(17, 0, 0)
+	FMUL(17, 1, 1)
+	FMLA(2, 0, 4)
+	FMLA(3, 1, 5)
+	VST1.P [V4.S4, V5.S4], 32(R1)
+	SUBS $8, R3
+	BGE  ln_o_loop8
+
+ln_o_tail4:
+	ADDS $4, R3
+	BLT  ln_o_tail1
+
+ln_o_loop4:
+	VLD1.P 16(R2), [V0.S4]
+	VLD1.P 16(R5), [V2.S4]
+	VLD1.P 16(R6), [V4.S4]
+	FSUB(16, 0, 0)
+	FMUL(17, 0, 0)
+	FMLA(2, 0, 4)
+	VST1.P [V4.S4], 16(R1)
+	SUBS $4, R3
+	BGE  ln_o_loop4
+
+ln_o_tail1:
+	ADDS $4, R3
+	BEQ  ln_done
+
+ln_o_loop1:
+	FMOVS.P 4(R2), F0
+	FMOVS.P 4(R5), F2
+	FMOVS.P 4(R6), F4
+	FSUBS F16, F0, F0
+	FMULS F17, F0, F0
+	FMADDS F2, F4, F0, F4
+	FMOVS.P F4, 4(R1)
+	SUBS $1, R3
+	BNE  ln_o_loop1
+
+ln_done:
+	RET

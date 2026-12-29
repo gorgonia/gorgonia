@@ -47,3 +47,14 @@ func fill(n int, dst *float32, val float32)
 //
 //go:noescape
 func softmaxRow(n int, out, x *float32)
+
+// maxPool3x3S2Row needs n to be a positive multiple of 4, and r0/r1/r2 to have
+// at least 2*n+1 elements.
+//
+//go:noescape
+func maxPool3x3S2Row(n int, dst, r0, r1, r2 *float32)
+
+// layerNormRow needs n >= 4.
+//
+//go:noescape
+func layerNormRow(n int, dst, x, scale, bias *float32, eps float32)

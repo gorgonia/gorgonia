@@ -149,6 +149,58 @@ loop_dq:
 	DEQUANT_ROW(29, 30, 31, 4, 3, V6.S[3], dq_s7)
 	RET
 
+// Store one dequantized row with fused residual add + ReLU:
+//   c[r] = max(float32(acc[r])*scale[r] + bias[r] + res[r], 0)
+#define DEQUANT_ADD_RELU_ROW(r0, r1, r2, sreg, si, bsrc) \
+	SCVTF(r0, r0); SCVTF(r1, r1); SCVTF(r2, r2); \
+	VDUP bsrc, V0.S4; \
+	VORR V0.B16, V0.B16, V1.B16; \
+	VORR V0.B16, V0.B16, V2.B16; \
+	FMLA_S(si, sreg, r0, 0); \
+	FMLA_S(si, sreg, r1, 1); \
+	FMLA_S(si, sreg, r2, 2); \
+	VLD1 (R7), [V8.S4, V9.S4, V10.S4]; \
+	FADD(8, 0, 0); FADD(9, 1, 1); FADD(10, 2, 2); \
+	FMAX(7, 0, 0); FMAX(7, 1, 1); FMAX(7, 2, 2); \
+	VST1 [V0.S4, V1.S4, V2.S4], (R3)
+
+// func kernelI8DequantAddReLU(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias, res *float32, ldres int)
+TEXT ·kernelI8DequantAddReLU(SB), NOSPLIT, $0-72
+	MOVD k4+0(FP), R0
+	MOVD a+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD c+24(FP), R3
+	MOVD ldc+32(FP), R4
+	MOVD rowScale+40(FP), R5
+	MOVD rowBias+48(FP), R6
+	MOVD res+56(FP), R7
+	MOVD ldres+64(FP), R8
+	LSL  $2, R4
+	LSL  $2, R8
+	ZERO_ACC
+
+loop_dqar:
+	SDOT_STEP
+	SUBS $1, R0
+	BNE  loop_dqar
+
+	VLD1 (R5), [V3.S4, V4.S4]
+	VLD1 (R6), [V5.S4, V6.S4]
+	VEOR V7.B16, V7.B16, V7.B16
+
+	// Row 0 uses V8, V9, V10 so load residual into V0..V2 after saving via V8..V10:
+	// Notice V8..V10 are already consumed right before VLD1 (R7) on row 0, and
+	// are free scratch for rows 1..7!
+	DEQUANT_ADD_RELU_ROW(8,  9,  10, 3, 0, V5.S[0]); ADD R4, R3; ADD R8, R7
+	DEQUANT_ADD_RELU_ROW(11, 12, 13, 3, 1, V5.S[1]); ADD R4, R3; ADD R8, R7
+	DEQUANT_ADD_RELU_ROW(14, 15, 16, 3, 2, V5.S[2]); ADD R4, R3; ADD R8, R7
+	DEQUANT_ADD_RELU_ROW(17, 18, 19, 3, 3, V5.S[3]); ADD R4, R3; ADD R8, R7
+	DEQUANT_ADD_RELU_ROW(20, 21, 22, 4, 0, V6.S[0]); ADD R4, R3; ADD R8, R7
+	DEQUANT_ADD_RELU_ROW(23, 24, 25, 4, 1, V6.S[1]); ADD R4, R3; ADD R8, R7
+	DEQUANT_ADD_RELU_ROW(26, 27, 28, 4, 2, V6.S[2]); ADD R4, R3; ADD R8, R7
+	DEQUANT_ADD_RELU_ROW(29, 30, 31, 4, 3, V6.S[3])
+	RET
+
 // func maxAbsF32(n int, src *float32) float32
 TEXT ·maxAbsF32(SB), NOSPLIT, $0-20
 	MOVD n+0(FP), R0

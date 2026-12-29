@@ -18,6 +18,9 @@ func kernelI8(k4 int, a, b *int8, c *int32, ldc int)
 func kernelI8Dequant(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias *float32, relu int)
 
 //go:noescape
+func kernelI8DequantAddReLU(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias, res *float32, ldres int)
+
+//go:noescape
 func maxAbsF32(n int, src *float32) float32
 
 //go:noescape
