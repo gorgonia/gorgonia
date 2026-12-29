@@ -7,9 +7,10 @@ import (
 	"gorgonia.org/tensor"
 )
 
-// VM represents a structure that can execute a graph or program. There are two VMs (both unexported):
+// VM represents a structure that can execute a graph or program. There are three VMs:
 //		- *tapeMachine
 //		- *lispMachine
+//		- *EagerMachine
 //
 // The *tapeMachine pre-compiles a graph into a list of instructions, then executes the instructions linearly and sequentially.
 // The main tradeoff is dynamism. Graphs cannot be dynamically created on the fly as a re-compilation process is required
@@ -18,6 +19,9 @@ import (
 //
 // The *lispMachine allows for graphs to be dynamically built and executed upon. The tradeoff is that executing a graph on *lispMachine
 // is generally slower than on *tapeMachine, given the same static "image" of a graph.
+//
+// The *EagerMachine is define-by-run, like PyTorch: every operation is executed at the moment it is applied, and gradients are computed by
+// walking back through the operations that were actually executed. There is no separate "run" step, so RunAll() is a no-op.
 type VM interface {
 	RunAll() error
 	Reset()
@@ -48,6 +52,8 @@ func EvalMode() VMOpt {
 		case *lispMachine:
 			v.evalMode = true
 		case *tapeMachine:
+			v.evalMode = true
+		case *EagerMachine:
 			v.evalMode = true
 		default:
 			panic(nyi("EvalMode", v))
@@ -143,6 +149,8 @@ func WithNaNWatch() VMOpt {
 			v.doWatchNaN()
 		case *tapeMachine:
 			v.doWatchNaN()
+		case *EagerMachine:
+			v.watchNaN = true
 		default:
 			panic(nyi("withNaNWatch", v))
 		}
@@ -158,6 +166,8 @@ func WithInfWatch() VMOpt {
 			v.doWatchInf()
 		case *tapeMachine:
 			v.doWatchInf()
+		case *EagerMachine:
+			v.watchInf = true
 		default:
 			panic(nyi("withInfWatch", v))
 		}
@@ -323,6 +333,8 @@ func WithEngine(e tensor.Engine) VMOpt {
 			v.setEngine(e)
 		case *tapeMachine:
 			v.setEngine(e)
+		case *EagerMachine:
+			v.engine = e
 		}
 	}
 	return f

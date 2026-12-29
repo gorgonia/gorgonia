@@ -260,9 +260,10 @@ func vecDotDiff(ctx ExecutionContext, transA, transB bool, x, y, z *Node) (err e
 }
 
 func outerProdDiffExpr(transA, transB bool, x, y, z, gradZ *Node) (retVal Nodes, err error) {
+	// z = x × yᵀ, so dx = gradZ × y and dy = gradZᵀ × x. Mul() does the transposition when the vector comes first.
 	var dzdx, dzdy *Node
-	if dzdx, err = Mul(x, gradZ); err == nil {
-		if dzdy, err = Mul(y, gradZ); err == nil {
+	if dzdx, err = Mul(gradZ, y); err == nil {
+		if dzdy, err = Mul(x, gradZ); err == nil {
 			retVal = Nodes{dzdx, dzdy}
 		} else {
 			return nil, errors.Wrap(err, "Failed to carry Mul()")
@@ -448,6 +449,45 @@ func batchedMatMul(a, b, c tensor.Tensor, transA, transB, incr bool) (retVal ten
 	if c == nil {
 		newShape := append(outer.Clone(), innerA[0], innerB[1])
 		c = tensor.New(tensor.Of(a.Dtype()), tensor.WithShape(newShape...), tensor.WithEngine(a.Engine()))
+	}
+
+	// Fast path for float32/float64 dense tensors: run GEMM directly per batch
+	// slice in parallel, avoiding per-batch tensor.Slice/Transpose allocations.
+	if cd, ok := c.(*tensor.Dense); ok && !cd.RequiresIterator() && cd.DataOrder().IsRowMajor() && cd.DataOrder().IsContiguous() &&
+		(a.Dtype() == Float32 || a.Dtype() == Float64) && a.Dtype() == b.Dtype() && a.Dtype() == cd.Dtype() {
+		if ad, errA := rowMajor(a); errA == nil {
+			if bd, errB := rowMajor(b); errB == nil {
+				batch := outer.TotalSize()
+				m, k, n := innerA[0], innerA[1], innerB[1]
+				matA, matB, matC := m*k, k*n, m*n
+				switch a.Dtype() {
+				case Float32:
+					var beta float32
+					if incr {
+						beta = 1
+					}
+					aData, bData, cData := ad.Float32s(), bd.Float32s(), cd.Float32s()
+					parallelFor(batch, 1, func(from, to int) {
+						for i := from; i < to; i++ {
+							gemm(transA, transB, m, n, k, 1, aData[i*matA:(i+1)*matA], bData[i*matB:(i+1)*matB], beta, cData[i*matC:(i+1)*matC])
+						}
+					})
+					return c, nil
+				case Float64:
+					var beta float64
+					if incr {
+						beta = 1
+					}
+					aData, bData, cData := ad.Float64s(), bd.Float64s(), cd.Float64s()
+					parallelFor(batch, 1, func(from, to int) {
+						for i := from; i < to; i++ {
+							gemm(transA, transB, m, n, k, 1, aData[i*matA:(i+1)*matA], bData[i*matB:(i+1)*matB], beta, cData[i*matC:(i+1)*matC])
+						}
+					})
+					return c, nil
+				}
+			}
+		}
 	}
 
 	slices := make([]sli, len(outer))

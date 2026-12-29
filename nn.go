@@ -134,32 +134,23 @@ func LeakyRelu(x *Node, alpha float64) (*Node, error) {
 // This function uses ⩾, which is the canonical version. If you want to use >, you can create
 // your own by just following this.
 func Rectify(x *Node) (retVal *Node, err error) {
-	var zero *Node
 	var dt tensor.Dtype
 	group := encoding.NewGroup("Rectify")
 
-	// which zero to use?
 	if dt, err = dtypeOf(x.t); err != nil {
 		return nil, errors.Wrap(err, dtypeOfFail)
 	}
 	switch dt {
-	case Float64:
-		zero = zerof64
-	case Float32:
-		zero = zerof32
+	case Float64, Float32:
 	default:
 		return nil, errors.Errorf(nyiFail, "ReLu", dt)
 	}
 
-	cmp := newElemBinOp(gteOpType, x, zero)
-	cmp.retSame = true
-
-	if retVal, err = ApplyOp(cmp, x, zero); err != nil {
+	if retVal, err = ApplyOp(reluOp{}, x); err != nil {
 		return nil, errors.Wrap(err, applyOpFail)
 	}
 	retVal.groups = retVal.groups.Upsert(group)
-
-	return HadamardProd(x, retVal)
+	return retVal, nil
 }
 
 // Im2Col converts a BCHW image block to columns. The kernel, pad and stride parameter must be shape of size 2, no more no less
@@ -424,6 +415,9 @@ func BatchNorm(x, scale, bias *Node, momentum, epsilon float64) (retVal, γ, β 
 
 		training: true,
 		dims:     x.Dims(),
+	}
+	if err = op.Reset(); err != nil {
+		return nil, nil, nil, nil, err
 	}
 
 	if retVal, err = ApplyOp(op, x); err != nil {

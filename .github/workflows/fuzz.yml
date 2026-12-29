@@ -1,0 +1,76 @@
+# Weekly coverage-guided fuzzing for Gorgonia ops, autograd, EagerMachine, and ARM64 SIMD kernels.
+name: fuzz
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            pkg: .
+            target: Conv2d
+          - runner: ubuntu-latest
+            pkg: .
+            target: MaxPool
+          - runner: ubuntu-latest
+            pkg: .
+            target: Activations
+          - runner: ubuntu-latest
+            pkg: .
+            target: Attention
+          - runner: ubuntu-latest
+            pkg: .
+            target: BatchedMatMul
+          - runner: ubuntu-latest
+            pkg: .
+            target: EagerRelease
+          - runner: ubuntu-24.04-arm
+            pkg: .
+            target: QOps
+          - runner: ubuntu-24.04-arm
+            pkg: ./internal/simd
+            target: ReLU
+          - runner: ubuntu-24.04-arm
+            pkg: ./internal/simd
+            target: AddReLU
+          - runner: ubuntu-24.04-arm
+            pkg: ./internal/simd
+            target: SoftmaxRow
+          - runner: ubuntu-24.04-arm
+            pkg: ./internal/simd
+            target: MaxPool3x3S2Row
+          - runner: ubuntu-24.04-arm
+            pkg: ./internal/simd
+            target: LayerNormRow
+          - runner: ubuntu-24.04-arm
+            pkg: ./internal/qgemm
+            target: QuantizeSym
+          - runner: ubuntu-24.04-arm
+            pkg: ./internal/qgemm
+            target: QGemmPacked
+          - runner: ubuntu-24.04-arm
+            pkg: ./internal/qgemm
+            target: QGemmDynamicSingle
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Fuzz
+        run: go test -run '^$' -fuzz '^Fuzz${{ matrix.target }}$' -fuzztime 5m ${{ matrix.pkg }}
+      - name: Keep failing corpus
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.runner }}-${{ matrix.target }}
+          path: "**/testdata/fuzz"
