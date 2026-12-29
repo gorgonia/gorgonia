@@ -20,7 +20,17 @@ import (
 //   - pad, stride, dilation: the values for height and width. They default to 0, 1 and 1 if nil is passed
 //   - groups: 1 is an ordinary convolution. If it is the number of channels, it is a depthwise convolution
 func GroupedConv2d(im, filter, bias *Node, pad, stride, dilation []int, groups int) (*Node, error) {
-	op := conv2dOp{pad: [2]int{0, 0}, stride: [2]int{1, 1}, dilation: [2]int{1, 1}, groups: groups, bias: bias != nil}
+	return groupedConv2d(im, filter, bias, pad, stride, dilation, groups, false)
+}
+
+// GroupedConv2dReLU is GroupedConv2d fused with a trailing ReLU activation so
+// the activation runs on the convolution output while it is still hot in cache.
+func GroupedConv2dReLU(im, filter, bias *Node, pad, stride, dilation []int, groups int) (*Node, error) {
+	return groupedConv2d(im, filter, bias, pad, stride, dilation, groups, true)
+}
+
+func groupedConv2d(im, filter, bias *Node, pad, stride, dilation []int, groups int, relu bool) (*Node, error) {
+	op := conv2dOp{pad: [2]int{0, 0}, stride: [2]int{1, 1}, dilation: [2]int{1, 1}, groups: groups, bias: bias != nil, relu: relu}
 	for _, p := range []struct {
 		name string
 		from []int
@@ -45,6 +55,7 @@ type conv2dOp struct {
 	pad, stride, dilation [2]int
 	groups                int
 	bias                  bool
+	relu                  bool
 }
 
 func (op conv2dOp) Arity() int {
@@ -105,6 +116,9 @@ func (op conv2dOp) OverwritesInput() int  { return -1 }
 func (op conv2dOp) WriteHash(h hash.Hash) { fmt.Fprint(h, op.String()) }
 func (op conv2dOp) Hashcode() uint32      { return simpleHash(op) }
 func (op conv2dOp) String() string {
+	if op.relu {
+		return fmt.Sprintf("Conv2d{pad=%v, stride=%v, dilation=%v, groups=%d, bias=%t, relu=true}", op.pad, op.stride, op.dilation, op.groups, op.bias)
+	}
 	return fmt.Sprintf("Conv2d{pad=%v, stride=%v, dilation=%v, groups=%d, bias=%t}", op.pad, op.stride, op.dilation, op.groups, op.bias)
 }
 
@@ -114,13 +128,21 @@ func (op conv2dOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
 	if err := checkArity(op, len(inputs)); err != nil {
 		return nil, err
 	}
+	if op.relu {
+		var err error
+		if grad, err = ApplyOp(reluDiffOp{strict: true}, output, grad); err != nil {
+			return nil, err
+		}
+	}
+	baseOp := op
+	baseOp.relu = false
 	im, filter := inputs[0], inputs[1]
 	retVal := make(Nodes, len(inputs))
 	for i, other := range (Nodes{filter, im, nil})[:len(inputs)] {
 		if inputs[i].isEager() && !inputs[i].requiresGrad {
 			continue // for instance the images themselves
 		}
-		diff := conv2dDiffOp{conv2dOp: op, wrt: i, shape: [4]int{inputs[i].Shape()[0]}}
+		diff := conv2dDiffOp{conv2dOp: baseOp, wrt: i, shape: [4]int{inputs[i].Shape()[0]}}
 		children := Nodes{grad}
 		if other != nil {
 			copy(diff.shape[:], inputs[i].Shape())
@@ -241,8 +263,23 @@ func convForward[T float](op conv2dOp, out []T, in []*tensor.Dense) {
 		if bias != nil {
 			b = bias[channel]
 		}
+		if d32, ok := any(dst).([]float32); ok {
+			simd.Fill(d32, float32(b))
+			return
+		}
 		for i := range dst {
 			dst[i] = b
+		}
+	}
+	applyReLU := func(dst []T) {
+		if d32, ok := any(dst).([]float32); ok {
+			simd.ReLU(d32, d32)
+			return
+		}
+		for i, v := range dst {
+			if v < 0 {
+				dst[i] = 0
+			}
 		}
 	}
 
@@ -253,11 +290,13 @@ func convForward[T float](op conv2dOp, out []T, in []*tensor.Dense) {
 				n, o := i/c.oc, i%c.oc
 				dst := out[i*size : (i+1)*size]
 				src := chunk(im, n*c.ic+o/mult, c.h*c.w)
-				if correlateDense(c, dst, src, chunk(filter, o, ks), bias, o) {
-					continue
+				if !correlateDense(c, dst, src, chunk(filter, o, ks), bias, o) {
+					fill(dst, o)
+					depthwiseForward(c, dst, src, chunk(filter, o, ks))
 				}
-				fill(dst, o)
-				depthwiseForward(c, dst, src, chunk(filter, o, ks))
+				if op.relu {
+					applyReLU(dst)
+				}
 			}
 		})
 		return
@@ -266,16 +305,99 @@ func convForward[T float](op conv2dOp, out []T, in []*tensor.Dense) {
 	g := c.groups
 	gic, goc := c.ic/g, c.oc/g
 	ks := gic * c.kh * c.kw
-	parallelFor(c.n*g, 1, func(from, to int) {
-		cols := make([]T, ks*size)
-		for i := from; i < to; i++ {
-			im2cols(c, gic, im[i*gic*c.h*c.w:(i+1)*gic*c.h*c.w], cols)
-			dst := out[i*goc*size : (i+1)*goc*size]
-			for o := 0; o < goc; o++ {
-				fill(dst[o*size:(o+1)*size], (i%g)*goc+o)
-			}
-			gemm(false, false, goc, size, ks, 1, filter[(i%g)*goc*ks:(i%g+1)*goc*ks], cols, 1, dst)
+	pointwise := c.kh == 1 && c.kw == 1 && c.stride == [2]int{1, 1} && c.pad == [2]int{0, 0}
+
+	fillChannels := func(dst []T, chOffset int, parallel bool) {
+		if parallel {
+			parallelFor(goc, grainOf(size/4), func(from, to int) {
+				for o := from; o < to; o++ {
+					fill(dst[o*size:(o+1)*size], chOffset+o)
+				}
+			})
+			return
 		}
+		for o := 0; o < goc; o++ {
+			fill(dst[o*size:(o+1)*size], chOffset+o)
+		}
+	}
+
+	var beta T
+	if bias != nil {
+		beta = 1
+	}
+
+	if pointwise {
+		parallelFor(c.n*g, 1, func(from, to int) {
+			parInner := c.n*g == 1
+			for i := from; i < to; i++ {
+				src := im[i*gic*size : (i+1)*gic*size]
+				dst := out[i*goc*size : (i+1)*goc*size]
+				if bias != nil {
+					fillChannels(dst, (i%g)*goc, parInner)
+				}
+				gemm(false, false, goc, size, gic, 1, filter[(i%g)*goc*gic:(i%g+1)*goc*gic], src, beta, dst)
+				if op.relu {
+					if parInner {
+						parallelFor(len(dst), 65536, func(a, b int) { applyReLU(dst[a:b]) })
+					} else {
+						applyReLU(dst)
+					}
+				}
+			}
+		})
+		return
+	}
+
+	// Tile im2cols along output rows (oh) so the scratch buffer stays L3-cache
+	// sized (~8 MB for float32) instead of allocating 140+ MB on large feature maps.
+	const maxColsElems = 2 << 20
+	stripH := c.oh
+	if rowElems := ks * c.ow; rowElems > 0 && ks*size > maxColsElems {
+		stripH = maxColsElems / rowElems
+		if stripH < 1 {
+			stripH = 1
+		}
+		if stripH > c.oh {
+			stripH = c.oh
+		}
+	}
+
+	parallelFor(c.n*g, 1, func(from, to int) {
+		parInner := c.n*g == 1
+		colsBuf := borrowCols[T](ks * stripH * c.ow)
+		for i := from; i < to; i++ {
+			imSlice := im[i*gic*c.h*c.w : (i+1)*gic*c.h*c.w]
+			dst := out[i*goc*size : (i+1)*goc*size]
+			filt := filter[(i%g)*goc*ks : (i%g+1)*goc*ks]
+			if bias != nil {
+				fillChannels(dst, (i%g)*goc, parInner)
+			}
+			for yStart := 0; yStart < c.oh; yStart += stripH {
+				yEnd := yStart + stripH
+				if yEnd > c.oh {
+					yEnd = c.oh
+				}
+				stripSize := (yEnd - yStart) * c.ow
+				cols := (*colsBuf)[:ks*stripSize]
+				im2colsStrip(c, gic, imSlice, cols, yStart, yEnd, parInner)
+				gemmStrided(false, false, goc, stripSize, ks, 1, filt, cols, beta, dst[yStart*c.ow:], size)
+				if op.relu {
+					colOff := yStart * c.ow
+					if parInner {
+						parallelFor(goc, grainOf(stripSize/4), func(a, b int) {
+							for o := a; o < b; o++ {
+								applyReLU(dst[o*size+colOff : o*size+colOff+stripSize])
+							}
+						})
+					} else {
+						for o := 0; o < goc; o++ {
+							applyReLU(dst[o*size+colOff : o*size+colOff+stripSize])
+						}
+					}
+				}
+			}
+		}
+		returnCols(colsBuf)
 	})
 }
 
@@ -365,7 +487,7 @@ func convBackward[T float](op conv2dDiffOp, out []T, in []*tensor.Dense) {
 					clear(out)
 				}
 				for i := p * c.n / parts * g; i < (p+1)*c.n/parts*g; i++ {
-					im2cols(c, gic, other[i*gic*imSize:(i+1)*gic*imSize], cols)
+					im2cols(c, gic, other[i*gic*imSize:(i+1)*gic*imSize], cols, false)
 					gemm(false, true, goc, ks, size, 1, grad[i*goc*size:(i+1)*goc*size], cols, 1, sums[p][(i%g)*goc*ks:(i%g+1)*goc*ks])
 				}
 			}
@@ -379,30 +501,97 @@ func convBackward[T float](op conv2dDiffOp, out []T, in []*tensor.Dense) {
 // chunk returns the i-th slice of the given size.
 func chunk[T float](a []T, i, size int) []T { return a[i*size : (i+1)*size] }
 
+var (
+	colsPool32 sync.Pool // of *[]float32
+	colsPool64 sync.Pool // of *[]float64
+)
+
+func borrowCols[T float](size int) *[]T {
+	var zero T
+	switch any(zero).(type) {
+	case float32:
+		if p, ok := colsPool32.Get().(*[]float32); ok {
+			if cap(*p) >= size {
+				return any(p).(*[]T)
+			}
+			colsPool32.Put(p)
+		}
+		s := make([]float32, size)
+		return any(&s).(*[]T)
+	default:
+		if p, ok := colsPool64.Get().(*[]float64); ok {
+			if cap(*p) >= size {
+				return any(p).(*[]T)
+			}
+			colsPool64.Put(p)
+		}
+		s := make([]float64, size)
+		return any(&s).(*[]T)
+	}
+}
+
+func returnCols[T float](buf *[]T) {
+	var zero T
+	switch any(zero).(type) {
+	case float32:
+		colsPool32.Put(any(buf).(*[]float32))
+	default:
+		colsPool64.Put(any(buf).(*[]float64))
+	}
+}
+
 // im2cols writes the elements of the image (with ic channels) that each element of the kernel is multiplied with, for all output positions, to a row of cols.
-func im2cols[T float](c convSizes, ic int, im, cols []T) {
-	size := c.oh * c.ow
-	for i := 0; i < ic*c.kh*c.kw; i++ {
-		ch, kr, kc := i/(c.kh*c.kw), i/c.kw%c.kh, i%c.kw
-		row := cols[i*size : (i+1)*size]
-		y0, y1, iy := c.inside(0, kr)
-		x0, x1, ix := c.inside(1, kc)
-		clear(row[:y0*c.ow])
-		clear(row[y1*c.ow:])
-		for y := y0; y < y1; y++ {
-			dst := row[y*c.ow : (y+1)*c.ow]
-			src := im[(ch*c.h+iy+(y-y0)*c.stride[0])*c.w:][:c.w]
-			clear(dst[:x0])
-			clear(dst[x1:])
-			if c.stride[1] == 1 {
-				copy(dst[x0:x1], src[ix:])
+func im2cols[T float](c convSizes, ic int, im, cols []T, parallel bool) {
+	im2colsStrip(c, ic, im, cols, 0, c.oh, parallel)
+}
+
+// im2colsStrip fills cols for output rows [yStart, yEnd).
+func im2colsStrip[T float](c convSizes, ic int, im, cols []T, yStart, yEnd int, parallel bool) {
+	stripH := yEnd - yStart
+	stripSize := stripH * c.ow
+	total := ic * c.kh * c.kw
+	runRange := func(from, to int) {
+		for i := from; i < to; i++ {
+			ch, kr, kc := i/(c.kh*c.kw), i/c.kw%c.kh, i%c.kw
+			row := cols[i*stripSize : (i+1)*stripSize]
+			y0, y1, iy0 := c.inside(0, kr)
+			x0, x1, ix := c.inside(1, kc)
+
+			// Intersect valid output y-range [y0, y1) with strip [yStart, yEnd).
+			sy0 := y0
+			if sy0 < yStart {
+				sy0 = yStart
+			}
+			sy1 := y1
+			if sy1 > yEnd {
+				sy1 = yEnd
+			}
+			if sy0 >= sy1 {
+				clear(row)
 				continue
 			}
-			for x, at := x0, ix; x < x1; x, at = x+1, at+c.stride[1] {
-				dst[x] = src[at]
+			clear(row[:(sy0-yStart)*c.ow])
+			clear(row[(sy1-yStart)*c.ow:])
+			for y := sy0; y < sy1; y++ {
+				dst := row[(y-yStart)*c.ow : (y-yStart+1)*c.ow]
+				src := im[(ch*c.h+iy0+(y-y0)*c.stride[0])*c.w:][:c.w]
+				clear(dst[:x0])
+				clear(dst[x1:])
+				if c.stride[1] == 1 {
+					copy(dst[x0:x1], src[ix:])
+					continue
+				}
+				for x, at := x0, ix; x < x1; x, at = x+1, at+c.stride[1] {
+					dst[x] = src[at]
+				}
 			}
 		}
 	}
+	if parallel {
+		parallelFor(total, grainOf(stripSize/4), runRange)
+		return
+	}
+	runRange(0, total)
 }
 
 // cols2im is the transpose of im2cols: elements of the image are the sum of all the elements of cols that they would have been copied to.

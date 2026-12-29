@@ -862,11 +862,6 @@ func (op *maxPoolOp) f32s(batches, channels, outH, outW, inH, inW,
 	outData, inData []float32,
 	maskData []int) {
 
-	// set values
-	for i := range outData {
-		outData[i] = -maxFloat32
-		maskData[i] = -1
-	}
 	padH := op.padNorth
 	padW := op.padWest
 	if op.explicitPadding {
@@ -874,36 +869,104 @@ func (op *maxPoolOp) f32s(batches, channels, outH, outW, inH, inW,
 		padW = op.padEast
 	}
 
-	for b := 0; b < batches; b++ {
-		for c := 0; c < channels; c++ {
-			for ph := 0; ph < outH; ph++ {
-				for pw := 0; pw < outW; pw++ {
+	totalPlanes := batches * channels
+	is3x3 := op.h == 3 && op.w == 3
+	parallelFor(totalPlanes, 1, func(from, to int) {
+		for plane := from; plane < to; plane++ {
+			inPlane := inData[plane*inStride:]
+			outPlane := outData[plane*outStride:]
+			maskPlane := maskData[plane*maskStride:]
 
-					hStart := ph*op.strideH - padH
+			for ph := 0; ph < outH; ph++ {
+				hStartRaw := ph*op.strideH - padH
+				outRow := ph * outW
+
+				if is3x3 && hStartRaw >= 0 && hStartRaw+3 <= inH {
+					r0 := hStartRaw * inW
+					r1 := r0 + inW
+					r2 := r1 + inW
+					for pw := 0; pw < outW; pw++ {
+						wStartRaw := pw*op.strideW - padW
+						if wStartRaw >= 0 && wStartRaw+3 <= inW {
+							maxVal := float32(-maxFloat32)
+							maxIdx := -1
+							if v := inPlane[r0+wStartRaw]; v > maxVal {
+								maxVal, maxIdx = v, r0+wStartRaw
+							}
+							if v := inPlane[r0+wStartRaw+1]; v > maxVal {
+								maxVal, maxIdx = v, r0+wStartRaw+1
+							}
+							if v := inPlane[r0+wStartRaw+2]; v > maxVal {
+								maxVal, maxIdx = v, r0+wStartRaw+2
+							}
+							if v := inPlane[r1+wStartRaw]; v > maxVal {
+								maxVal, maxIdx = v, r1+wStartRaw
+							}
+							if v := inPlane[r1+wStartRaw+1]; v > maxVal {
+								maxVal, maxIdx = v, r1+wStartRaw+1
+							}
+							if v := inPlane[r1+wStartRaw+2]; v > maxVal {
+								maxVal, maxIdx = v, r1+wStartRaw+2
+							}
+							if v := inPlane[r2+wStartRaw]; v > maxVal {
+								maxVal, maxIdx = v, r2+wStartRaw
+							}
+							if v := inPlane[r2+wStartRaw+1]; v > maxVal {
+								maxVal, maxIdx = v, r2+wStartRaw+1
+							}
+							if v := inPlane[r2+wStartRaw+2]; v > maxVal {
+								maxVal, maxIdx = v, r2+wStartRaw+2
+							}
+							poolIndex := outRow + pw
+							outPlane[poolIndex] = maxVal
+							maskPlane[poolIndex] = maxIdx
+							continue
+						}
+						wStart := maxInt(wStartRaw, 0)
+						wEnd := minInt(wStartRaw+3, inW)
+						maxVal := float32(-maxFloat32)
+						maxIdx := -1
+						for _, rb := range [3]int{r0, r1, r2} {
+							for wi := wStart; wi < wEnd; wi++ {
+								i := rb + wi
+								if v := inPlane[i]; v > maxVal {
+									maxVal, maxIdx = v, i
+								}
+							}
+						}
+						poolIndex := outRow + pw
+						outPlane[poolIndex] = maxVal
+						maskPlane[poolIndex] = maxIdx
+					}
+					continue
+				}
+
+				hEnd := minInt(hStartRaw+op.h, inH)
+				hStart := maxInt(hStartRaw, 0)
+				for pw := 0; pw < outW; pw++ {
 					wStart := pw*op.strideW - padW
-					hEnd := minInt(hStart+op.h, inH)
 					wEnd := minInt(wStart+op.w, inW)
-					hStart = maxInt(hStart, 0)
 					wStart = maxInt(wStart, 0)
 
-					poolIndex := ph*outW + pw
+					maxVal := float32(-maxFloat32)
+					maxIdx := -1
 					for hi := hStart; hi < hEnd; hi++ {
+						rowBase := hi * inW
 						for wi := wStart; wi < wEnd; wi++ {
-							i := hi*inW + wi
-							if inData[i] > outData[poolIndex] {
-								outData[poolIndex] = inData[i]
-								maskData[poolIndex] = i
+							i := rowBase + wi
+							if v := inPlane[i]; v > maxVal {
+								maxVal = v
+								maxIdx = i
 							}
 						}
 					}
+					poolIndex := outRow + pw
+					outPlane[poolIndex] = maxVal
+					maskPlane[poolIndex] = maxIdx
 				}
 			}
-			// skip by strides
-			inData = inData[inStride:]
-			outData = outData[outStride:]
-			maskData = maskData[maskStride:]
 		}
-	}
+	})
 }
 
 func (op *maxPoolOp) f64s(batches, channels, outH, outW, inH, inW,
@@ -911,11 +974,6 @@ func (op *maxPoolOp) f64s(batches, channels, outH, outW, inH, inW,
 	outData, inData []float64,
 	maskData []int) {
 
-	// set values
-	for i := range outData {
-		outData[i] = -maxFloat64
-		maskData[i] = -1
-	}
 	padH := op.padNorth
 	padW := op.padWest
 	if op.explicitPadding {
@@ -923,36 +981,43 @@ func (op *maxPoolOp) f64s(batches, channels, outH, outW, inH, inW,
 		padW = op.padEast
 	}
 
-	for b := 0; b < batches; b++ {
-		for c := 0; c < channels; c++ {
+	totalPlanes := batches * channels
+	parallelFor(totalPlanes, 1, func(from, to int) {
+		for plane := from; plane < to; plane++ {
+			inPlane := inData[plane*inStride:]
+			outPlane := outData[plane*outStride:]
+			maskPlane := maskData[plane*maskStride:]
+
 			for ph := 0; ph < outH; ph++ {
+				hStart := ph*op.strideH - padH
+				hEnd := minInt(hStart+op.h, inH)
+				hStart = maxInt(hStart, 0)
+				outRow := ph * outW
+
 				for pw := 0; pw < outW; pw++ {
-					hStart := ph*op.strideH - padH
 					wStart := pw*op.strideW - padW
-					hEnd := minInt(hStart+op.h, inH)
 					wEnd := minInt(wStart+op.w, inW)
-					hStart = maxInt(hStart, 0)
 					wStart = maxInt(wStart, 0)
 
-					poolIndex := ph*outW + pw
-
+					maxVal := -maxFloat64
+					maxIdx := -1
 					for hi := hStart; hi < hEnd; hi++ {
+						rowBase := hi * inW
 						for wi := wStart; wi < wEnd; wi++ {
-							i := hi*inW + wi
-							if inData[i] > outData[poolIndex] {
-								outData[poolIndex] = inData[i]
-								maskData[poolIndex] = i
+							i := rowBase + wi
+							if v := inPlane[i]; v > maxVal {
+								maxVal = v
+								maxIdx = i
 							}
 						}
 					}
+					poolIndex := outRow + pw
+					outPlane[poolIndex] = maxVal
+					maskPlane[poolIndex] = maxIdx
 				}
 			}
-			// skip by strides
-			inData = inData[inStride:]
-			outData = outData[outStride:]
-			maskData = maskData[maskStride:]
 		}
-	}
+	})
 }
 
 type maxPoolDiffOp struct {

@@ -109,6 +109,207 @@ func TestGELU(t *testing.T) {
 	}
 }
 
+func TestReLU(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	for n := 0; n < 70; n++ {
+		x := random(r, n)
+		out := make([]float32, n+3)
+		for i := range out {
+			out[i] = -99
+		}
+		ReLU(out[:n], x)
+		for i, v := range x {
+			want := v
+			if want < 0 {
+				want = 0
+			}
+			if out[i] != want {
+				t.Fatalf("n=%d i=%d: want %v, got %v", n, i, want, out[i])
+			}
+		}
+		for i := n; i < len(out); i++ {
+			if out[i] != -99 {
+				t.Fatalf("n=%d: wrote past end at %d", n, i)
+			}
+		}
+	}
+	// NaN and ±Inf at every position for lengths 1..20 (verifies NEON/tail/noasm parity).
+	nan := float32(math.NaN())
+	posInf, negInf := float32(math.Inf(1)), float32(math.Inf(-1))
+	for n := 1; n <= 20; n++ {
+		for pos := 0; pos < n; pos++ {
+			in := make([]float32, n)
+			for i := range in {
+				in[i] = -1
+			}
+			in[pos] = nan
+			out := make([]float32, n)
+			ReLU(out, in)
+			if !math.IsNaN(float64(out[pos])) {
+				t.Fatalf("ReLU NaN at pos %d/%d: got %v", pos, n, out[pos])
+			}
+			for i := range out {
+				if i != pos && out[i] != 0 {
+					t.Fatalf("ReLU non-NaN at %d (n=%d): got %v", i, n, out[i])
+				}
+			}
+		}
+		inInf := make([]float32, n)
+		for i := range inInf {
+			if i%2 == 0 {
+				inInf[i] = posInf
+			} else {
+				inInf[i] = negInf
+			}
+		}
+		outInf := make([]float32, n)
+		ReLU(outInf, inInf)
+		for i, v := range outInf {
+			if i%2 == 0 && !math.IsInf(float64(v), 1) {
+				t.Fatalf("ReLU +Inf at %d/%d: got %v", i, n, v)
+			}
+			if i%2 == 1 && v != 0 {
+				t.Fatalf("ReLU -Inf at %d/%d: got %v", i, n, v)
+			}
+		}
+	}
+}
+
+func TestAddReLU(t *testing.T) {
+	r := rand.New(rand.NewSource(2))
+	for n := 0; n < 70; n++ {
+		a, b := random(r, n), random(r, n)
+		out := make([]float32, n+3)
+		for i := range out {
+			out[i] = -99
+		}
+		AddReLU(out[:n], a, b)
+		for i := 0; i < n; i++ {
+			want := a[i] + b[i]
+			if want < 0 {
+				want = 0
+			}
+			if out[i] != want {
+				t.Fatalf("n=%d i=%d: want %v, got %v", n, i, want, out[i])
+			}
+		}
+		for i := n; i < len(out); i++ {
+			if out[i] != -99 {
+				t.Fatalf("n=%d: wrote past end at %d", n, i)
+			}
+		}
+	}
+	// NaN propagation at every position for lengths 1..20.
+	nan := float32(math.NaN())
+	for n := 1; n <= 20; n++ {
+		for pos := 0; pos < n; pos++ {
+			a, b, out := make([]float32, n), make([]float32, n), make([]float32, n)
+			for i := range a {
+				a[i], b[i] = -2, 1
+			}
+			a[pos] = nan
+			AddReLU(out, a, b)
+			if !math.IsNaN(float64(out[pos])) {
+				t.Fatalf("AddReLU NaN at pos %d/%d: got %v", pos, n, out[pos])
+			}
+		}
+	}
+}
+
+func TestFill(t *testing.T) {
+	for n := 0; n < 70; n++ {
+		out := make([]float32, n+3)
+		for i := range out {
+			out[i] = -99
+		}
+		Fill(out[:n], 3.25)
+		for i := 0; i < n; i++ {
+			if out[i] != 3.25 {
+				t.Fatalf("n=%d i=%d: want 3.25, got %v", n, i, out[i])
+			}
+		}
+		for i := n; i < len(out); i++ {
+			if out[i] != -99 {
+				t.Fatalf("n=%d: wrote past end at %d", n, i)
+			}
+		}
+	}
+}
+
+func TestSoftmaxRow(t *testing.T) {
+	r := rand.New(rand.NewSource(3))
+	for n := 0; n < 70; n++ {
+		x := random(r, n)
+		out := make([]float32, n+3)
+		for i := range out {
+			out[i] = -99
+		}
+		SoftmaxRow(out[:n], x)
+		if n > 0 {
+			maxV := float64(x[0])
+			for _, v := range x[1:] {
+				if float64(v) > maxV {
+					maxV = float64(v)
+				}
+			}
+			ref := make([]float64, n)
+			var sum float64
+			for i, v := range x {
+				ref[i] = math.Exp(float64(v) - maxV)
+				sum += ref[i]
+			}
+			for i := range ref {
+				want := ref[i] / sum
+				if math.Abs(float64(out[i])-want) > 1e-6 {
+					t.Fatalf("out-of-place n=%d i=%d: want %g, got %g", n, i, want, out[i])
+				}
+			}
+			// Verify in-place aliasing matches out-of-place.
+			inPlace := append([]float32(nil), x...)
+			SoftmaxRow(inPlace, inPlace)
+			for i := 0; i < n; i++ {
+				if math.Abs(float64(inPlace[i]-out[i])) > 1e-7 {
+					t.Fatalf("in-place n=%d i=%d: want %g, got %g", n, i, out[i], inPlace[i])
+				}
+			}
+		}
+		for i := n; i < len(out); i++ {
+			if out[i] != -99 {
+				t.Fatalf("n=%d: wrote past end at %d", n, i)
+			}
+		}
+	}
+
+	// Special values: NaN propagates; -Inf gets ~0 probability; +Inf dominates as NaN.
+	nanRow := []float32{1, float32(math.NaN()), 2, 3, 4}
+	SoftmaxRow(nanRow, nanRow)
+	for i, v := range nanRow {
+		if !math.IsNaN(float64(v)) {
+			t.Fatalf("NaN row idx %d: expected NaN, got %v", i, v)
+		}
+	}
+	negInfRow := []float32{float32(math.Inf(-1)), 0, 0, float32(math.Inf(-1)), 0, -100, -200, 0, float32(math.Inf(-1))}
+	SoftmaxRow(negInfRow, negInfRow)
+	for _, idx := range []int{0, 3, 6, 8} {
+		if negInfRow[idx] != 0 {
+			t.Fatalf("-Inf/underflow row idx %d: want exact 0, got %g", idx, negInfRow[idx])
+		}
+	}
+	if negInfRow[5] > 1e-40 {
+		t.Fatalf("-100 underflow idx 5: got %g", negInfRow[5])
+	}
+	for _, idx := range []int{1, 2, 4, 7} {
+		if math.Abs(float64(negInfRow[idx])-0.25) > 1e-6 {
+			t.Fatalf("-Inf row active idx %d: want 0.25, got %g", idx, negInfRow[idx])
+		}
+	}
+	posInfRow := []float32{float32(math.Inf(1)), 0, 1, 2, 3}
+	SoftmaxRow(posInfRow, posInfRow)
+	if !math.IsNaN(float64(posInfRow[0])) {
+		t.Fatalf("+Inf row: expected NaN at +Inf, got %v", posInfRow)
+	}
+}
+
 func BenchmarkLoops(b *testing.B) {
 	r := rand.New(rand.NewSource(1))
 	x, y, out := random(r, 4096), random(r, 4096), make([]float32, 4096)

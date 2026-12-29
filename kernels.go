@@ -48,6 +48,9 @@ func parallelFor(n, grain int, fn func(from, to int)) {
 	if workers > procs {
 		workers = procs
 	}
+	if getParPool().run(workers, n, size, fn) {
+		return
+	}
 
 	var next int64
 	work := func() {
@@ -183,21 +186,38 @@ func shapesOf(op Op, inputs []DimSizer) ([]tensor.Shape, error) {
 
 // gemm computes c = αab + βc with the BLAS that is in use. The matrices are contiguous: a is m×k (after transposition), b is k×n and c is m×n.
 func gemm[T float](transA, transB bool, m, n, k int, alpha T, a, b []T, beta T, c []T) {
+	gemmStrided(transA, transB, m, n, k, alpha, a, b, beta, c, n)
+}
+
+// gemmStrided is like gemm, with explicit row stride ldc (>= n) for c.
+func gemmStrided[T float](transA, transB bool, m, n, k int, alpha T, a, b []T, beta T, c []T, ldc int) {
+	lda, ldb := k, n
+	if transA {
+		lda = m
+	}
+	if transB {
+		ldb = k
+	}
+	gemmStridedAll(transA, transB, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+}
+
+// gemmStridedAll computes c = alpha·op(a)·op(b) + beta·c with explicit row strides lda, ldb, ldc.
+func gemmStridedAll[T float](transA, transB bool, m, n, k int, alpha T, a []T, lda int, b []T, ldb int, beta T, c []T, ldc int) {
 	if m == 0 || n == 0 {
 		return
 	}
-	tA, tB, lda, ldb := blas.NoTrans, blas.NoTrans, k, n
+	tA, tB := blas.NoTrans, blas.NoTrans
 	if transA {
-		tA, lda = blas.Trans, m
+		tA = blas.Trans
 	}
 	if transB {
-		tB, ldb = blas.Trans, k
+		tB = blas.Trans
 	}
 	switch c := any(c).(type) {
 	case []float32:
-		whichblas.Sgemm(tA, tB, m, n, k, float32(alpha), any(a).([]float32), lda, any(b).([]float32), ldb, float32(beta), c, n)
+		whichblas.Sgemm(tA, tB, m, n, k, float32(alpha), any(a).([]float32), lda, any(b).([]float32), ldb, float32(beta), c, ldc)
 	case []float64:
-		whichblas.Dgemm(tA, tB, m, n, k, float64(alpha), any(a).([]float64), lda, any(b).([]float64), ldb, float64(beta), c, n)
+		whichblas.Dgemm(tA, tB, m, n, k, float64(alpha), any(a).([]float64), lda, any(b).([]float64), ldb, float64(beta), c, ldc)
 	}
 }
 
