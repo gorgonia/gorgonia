@@ -121,9 +121,12 @@ func (op mhaOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
 	}
 
 	var q, k, v *Node
+	var sq, sk, dModel int
 	var err error
 	if op.packedQK {
-		dModel := inputs[1].Shape()[1]
+		sq = inputs[0].Shape()[0]
+		sk = sq
+		dModel = inputs[1].Shape()[1]
 		if q, err = Slice(inputs[0], nil, S(0, dModel)); err != nil {
 			return nil, err
 		}
@@ -133,10 +136,10 @@ func (op mhaOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
 		v = inputs[1]
 	} else {
 		q, k, v = inputs[0], inputs[1], inputs[2]
+		sq, dModel = q.Shape()[0], q.Shape()[1]
+		sk = k.Shape()[0]
 	}
 
-	sq, dModel := q.Shape()[0], q.Shape()[1]
-	sk := k.Shape()[0]
 	headDim := dModel / op.nHeads
 
 	toHeads := func(n *Node, s int) (*Node, error) {
