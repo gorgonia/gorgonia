@@ -27,9 +27,58 @@ var (
 // QWeights holds static per-channel symmetrically quantized INT8 weights and
 // bias pre-packed for ARM64 SDOT GEMM.
 type QWeights struct {
-	id    uint64
-	pw    *qgemm.PackedWeights
-	shape tensor.Shape
+	id          uint64
+	pw          *qgemm.PackedWeights
+	shape       tensor.Shape
+	hasNegScale bool
+}
+
+// WithOutputScale returns a new QWeights with a per-output-channel float32
+// scale vector (length M, any shape with total size M) folded into copied
+// dequantization scales and bias, sharing the immutable packed int8 weights.
+// When any scale is negative, the returned weights reject fused ReLU ops
+// because ReLU(s*x) != s*ReLU(x) for s < 0.
+func (qw *QWeights) WithOutputScale(scale *tensor.Dense) (*QWeights, error) {
+	if qw == nil || qw.pw == nil {
+		return nil, errors.Errorf("QWeights.WithOutputScale: nil weights")
+	}
+	if scale == nil || scale.Dtype() != Float32 || scale.Size() != qw.pw.M {
+		return nil, errors.Errorf("QWeights.WithOutputScale: expected float32 scale of size %d", qw.pw.M)
+	}
+	sRM, err := rowMajor(scale)
+	if err != nil {
+		return nil, errors.Wrap(err, "QWeights.WithOutputScale layout")
+	}
+	sData := sRM.Float32s()
+	hasNeg := qw.hasNegScale
+	for _, v := range sData {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return nil, errors.Errorf("QWeights.WithOutputScale: non-finite scale %v", v)
+		}
+		if v < 0 {
+			hasNeg = true
+		}
+	}
+	newScales := append([]float32(nil), qw.pw.Scales...)
+	newBias := append([]float32(nil), qw.pw.Bias...)
+	for i := 0; i < qw.pw.M; i++ {
+		newScales[i] *= sData[i]
+		newBias[i] *= sData[i]
+	}
+	newPW := &qgemm.PackedWeights{
+		M:      qw.pw.M,
+		K:      qw.pw.K,
+		KPad:   qw.pw.KPad,
+		Scales: newScales,
+		Bias:   newBias,
+		Data:   qw.pw.Data,
+	}
+	return &QWeights{
+		id:          qwSeq.Add(1),
+		pw:          newPW,
+		shape:       qw.shape.Clone(),
+		hasNegScale: hasNeg,
+	}, nil
 }
 
 // Unbind detaches any bound values from the given nodes so Go's GC can reclaim
@@ -116,6 +165,9 @@ func QConv2d(im *Node, qw *QWeights, pad, stride, dilation []int, relu bool) (*N
 	}
 	if qw == nil || qw.shape.Dims() != 4 {
 		return nil, errors.Errorf("QConv2d requires 4D QWeights")
+	}
+	if relu && qw.hasNegScale {
+		return nil, errors.Errorf("QConv2d: fused ReLU is incompatible with negative folded output scales")
 	}
 	op := qConv2dOp{
 		qw:       qw,
@@ -499,6 +551,9 @@ func QLinear(x *Node, qw *QWeights, relu bool) (*Node, error) {
 	if qw == nil || qw.shape.Dims() != 2 {
 		return nil, errors.Errorf("QLinear requires 2D QWeights")
 	}
+	if relu && qw.hasNegScale {
+		return nil, errors.Errorf("QLinear: fused ReLU is incompatible with negative folded output scales")
+	}
 	return ApplyOp(qLinearOp{qw: qw, relu: relu}, x)
 }
 
@@ -538,22 +593,10 @@ func (op qLinearOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error
 			xI8 := *xI8Buf
 			xScale := quantizeParallel(xI8, xF32)
 
-			// Compute outT [outDim, sq] = W [outDim, inDim] @ X^T [inDim, sq]
-			tmpBuf, tmpIdx := borrowQTmpF32(outDim * sq)
-			tmp := *tmpBuf
-			qgemm.GemmPackedPar(op.qw.pw, xI8, inDim, true, xScale, sq, tmp, sq, op.relu, parallelFor)
+			// Compute Y [sq, outDim] = (W [outDim, inDim] @ X^T [inDim, sq])^T directly
+			// into out without an intermediate [outDim, sq] buffer or transpose pass.
+			qgemm.GemmPackedTransOutPar(op.qw.pw, xI8, inDim, true, xScale, sq, out, outDim, op.relu, parallelFor)
 			qImI8Pools[xI8Idx].Put(xI8Buf)
-
-			// Transpose [outDim, sq] -> [sq, outDim]
-			parallelFor(sq, grainOf(max(1, outDim/4)), func(from, to int) {
-				for r := from; r < to; r++ {
-					dst := out[r*outDim : (r+1)*outDim]
-					for c := 0; c < outDim; c++ {
-						dst[c] = tmp[c*sq+r]
-					}
-				}
-			})
-			qTmpF32Pools[tmpIdx].Put(tmpBuf)
 		},
 		func(out []float64, in []*tensor.Dense) { panic("QLinear only supports float32") })
 }

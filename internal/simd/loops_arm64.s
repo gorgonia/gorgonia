@@ -955,3 +955,134 @@ ln_o_loop1:
 
 ln_done:
 	RET
+
+// func dwConvBHWCPixel(c int, dst, inBase, wBase, bias *float32, kRows, kCols, inRowStride, wRowStride int)
+TEXT ·dwConvBHWCPixel(SB), NOSPLIT, $0-72
+	MOVD c+0(FP), R0
+	MOVD dst+8(FP), R1
+	MOVD inBase+16(FP), R2
+	MOVD wBase+24(FP), R3
+	MOVD bias+32(FP), R4
+	MOVD kRows+40(FP), R5
+	MOVD kCols+48(FP), R6
+	MOVD inRowStride+56(FP), R7
+	MOVD wRowStride+64(FP), R8
+	LSL  $2, R7
+	LSL  $2, R8
+	LSL  $2, R0, R9 // c * 4 bytes between adjacent kx pixels/taps
+
+	SUBS $16, R0
+	BLT  dw_tail4
+
+dw16_loop:
+	CBZ  R4, dw16_zero
+	VLD1.P 64(R4), [V16.S4, V17.S4, V18.S4, V19.S4]
+	B    dw16_taps
+dw16_zero:
+	VEOR V16.B16, V16.B16, V16.B16
+	VEOR V17.B16, V17.B16, V17.B16
+	VEOR V18.B16, V18.B16, V18.B16
+	VEOR V19.B16, V19.B16, V19.B16
+dw16_taps:
+	MOVD R2, R10
+	MOVD R3, R11
+	MOVD R5, R12
+dw16_ry:
+	MOVD R10, R13
+	MOVD R11, R14
+	MOVD R6, R15
+dw16_rx:
+	VLD1 (R13), [V0.S4, V1.S4, V2.S4, V3.S4]
+	VLD1 (R14), [V4.S4, V5.S4, V6.S4, V7.S4]
+	FMLA(0, 4, 16)
+	FMLA(1, 5, 17)
+	FMLA(2, 6, 18)
+	FMLA(3, 7, 19)
+	ADD  R9, R13
+	ADD  R9, R14
+	SUBS $1, R15
+	BNE  dw16_rx
+	ADD  R7, R10
+	ADD  R8, R11
+	SUBS $1, R12
+	BNE  dw16_ry
+	VST1.P [V16.S4, V17.S4, V18.S4, V19.S4], 64(R1)
+	ADD  $64, R2
+	ADD  $64, R3
+	SUBS $16, R0
+	BGE  dw16_loop
+
+dw_tail4:
+	ADDS $12, R0
+	BLT  dw_tail1
+
+dw4_loop:
+	CBZ  R4, dw4_zero
+	VLD1.P 16(R4), [V16.S4]
+	B    dw4_taps
+dw4_zero:
+	VEOR V16.B16, V16.B16, V16.B16
+dw4_taps:
+	MOVD R2, R10
+	MOVD R3, R11
+	MOVD R5, R12
+dw4_ry:
+	MOVD R10, R13
+	MOVD R11, R14
+	MOVD R6, R15
+dw4_rx:
+	VLD1 (R13), [V0.S4]
+	VLD1 (R14), [V4.S4]
+	FMLA(0, 4, 16)
+	ADD  R9, R13
+	ADD  R9, R14
+	SUBS $1, R15
+	BNE  dw4_rx
+	ADD  R7, R10
+	ADD  R8, R11
+	SUBS $1, R12
+	BNE  dw4_ry
+	VST1.P [V16.S4], 16(R1)
+	ADD  $16, R2
+	ADD  $16, R3
+	SUBS $4, R0
+	BGE  dw4_loop
+
+dw_tail1:
+	ADDS $4, R0
+	BEQ  dw_done
+
+dw1_loop:
+	CBZ  R4, dw1_zero
+	FMOVS.P 4(R4), F16
+	B    dw1_taps
+dw1_zero:
+	VEOR V16.B16, V16.B16, V16.B16
+dw1_taps:
+	MOVD R2, R10
+	MOVD R3, R11
+	MOVD R5, R12
+dw1_ry:
+	MOVD R10, R13
+	MOVD R11, R14
+	MOVD R6, R15
+dw1_rx:
+	FMOVS (R13), F0
+	FMOVS (R14), F4
+	FMADDS F0, F16, F4, F16
+	ADD  R9, R13
+	ADD  R9, R14
+	SUBS $1, R15
+	BNE  dw1_rx
+	ADD  R7, R10
+	ADD  R8, R11
+	SUBS $1, R12
+	BNE  dw1_ry
+	FMOVS.P F16, 4(R1)
+	ADD  $4, R2
+	ADD  $4, R3
+	SUBS $1, R0
+	BNE  dw1_loop
+
+dw_done:
+	RET

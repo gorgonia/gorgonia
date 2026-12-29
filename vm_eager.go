@@ -334,7 +334,20 @@ func (m *EagerMachine) exec(n *Node) error {
 		mp.noMask = m.noGrad
 	}
 
-	v, err := m.do(n, inputs)
+	var v Value
+	var err error
+	if sd, ok := n.op.(*stochasticDepthOp); ok && !sd.training && m.noGrad {
+		// In NoGrad evaluation mode, StochasticDepth is an exact identity;
+		// shallow-clone the tensor header so data is aliased zero-copy without
+		// sharing mutable shape/stride metadata, tracked by aliasCount.
+		if t, ok := inputs[0].(*tensor.Dense); ok {
+			v = t.ShallowClone()
+		} else {
+			v = inputs[0]
+		}
+	} else {
+		v, err = m.do(n, inputs)
+	}
 	if err != nil {
 		return errors.Wrapf(err, execFail, n.op, n)
 	}
@@ -352,15 +365,26 @@ func (m *EagerMachine) exec(n *Node) error {
 	}
 	n.boundTo = v
 
-	if outPtr := denseBasePtr(v); outPtr != 0 {
+	if outStart, _ := denseByteRange(v); outStart != 0 {
 		aliased := false
 		for _, in := range inputs {
-			if denseBasePtr(in) == outPtr {
+			inStart, inEnd := denseByteRange(in)
+			if inStart == 0 {
+				continue
+			}
+			if inStart == outStart {
 				aliased = true
 				if m.aliasCount == nil {
 					m.aliasCount = make(map[uintptr]int)
 				}
-				m.aliasCount[outPtr]++
+				m.aliasCount[outStart]++
+				break
+			}
+			if outStart > inStart && outStart < inEnd {
+				// Offset view into input (e.g. Slice at non-zero offset): disown
+				// the parent buffer so Release cannot recycle it while this view lives.
+				aliased = true
+				delete(m.owned, inStart)
 				break
 			}
 		}
@@ -368,7 +392,7 @@ func (m *EagerMachine) exec(n *Node) error {
 			if m.owned == nil {
 				m.owned = make(map[uintptr]struct{})
 			}
-			m.owned[outPtr] = struct{}{}
+			m.owned[outStart] = struct{}{}
 		}
 	}
 
@@ -407,21 +431,28 @@ func Release(nodes ...*Node) {
 }
 
 func denseBasePtr(v Value) uintptr {
+	start, _ := denseByteRange(v)
+	return start
+}
+
+func denseByteRange(v Value) (start, end uintptr) {
 	t, ok := v.(*tensor.Dense)
 	if !ok {
-		return 0
+		return 0, 0
 	}
 	switch t.Dtype() {
 	case tensor.Float32:
 		if s := t.Float32s(); len(s) > 0 {
-			return uintptr(unsafe.Pointer(&s[0]))
+			p := uintptr(unsafe.Pointer(&s[0]))
+			return p, p + uintptr(len(s))*4
 		}
 	case tensor.Float64:
 		if s := t.Float64s(); len(s) > 0 {
-			return uintptr(unsafe.Pointer(&s[0]))
+			p := uintptr(unsafe.Pointer(&s[0]))
+			return p, p + uintptr(len(s))*8
 		}
 	}
-	return 0
+	return 0, 0
 }
 
 // Release returns the backing slices of dead intermediate nodes to the
@@ -452,7 +483,6 @@ func (m *EagerMachine) Release(nodes ...*Node) {
 			if m.aliasCount[ptr] == 0 {
 				delete(m.aliasCount, ptr)
 			}
-			delete(m.owned, ptr)
 			n.boundTo = nil
 			continue
 		}
@@ -559,6 +589,14 @@ func (m *EagerMachine) borrowNoGrad(dt tensor.Dtype, shape tensor.Shape) Value {
 	return nil
 }
 
+// OwnsResultOp is implemented by external UsePreallocDoer ops that always write
+// their result into prealloc (never returning an input alias), enabling
+// EagerMachine's NoGrad and Backward buffer reuse pools for custom ops.
+type OwnsResultOp interface {
+	UsePreallocDoer
+	OwnsResult() bool
+}
+
 // do executes the op of n, reusing memory from m.free (in Backward) or from
 // released NoGrad capacity buckets when available.
 func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
@@ -581,6 +619,11 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 	case *softmaxOp:
 		op = o
 	case ownsResult:
+		op = o
+	case OwnsResultOp:
+		if !o.OwnsResult() {
+			return n.op.Do(inputs...)
+		}
 		op = o
 	default:
 		return n.op.Do(inputs...)

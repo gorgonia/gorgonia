@@ -186,6 +186,57 @@ func LayerNormRow(dst, x, scale, bias []float32, eps float32) {
 	layerNormRowGeneric(dst, x, scale, bias, eps)
 }
 
+// DWConvBHWCPixel computes one BHWC depthwise-convolution output pixel across c
+// contiguous channels over a kRows x kCols window starting at inBase / wBase.
+// bias may be nil. When kRows == 0 or kCols == 0, dst is initialized from bias
+// (or zeroed).
+func DWConvBHWCPixel(dst, inBase, wBase, bias []float32, c, kRows, kCols, inRowStride, wRowStride int) {
+	if c <= 0 {
+		return
+	}
+	if bias != nil && len(bias) < c {
+		panic("simd: DWConvBHWCPixel bias shorter than channels")
+	}
+	dst = dst[:c]
+	if kRows <= 0 || kCols <= 0 {
+		if bias != nil {
+			copy(dst, bias[:c])
+		} else {
+			clear(dst)
+		}
+		return
+	}
+	inNeed := (kRows-1)*inRowStride + (kCols-1)*c + c
+	wNeed := (kRows-1)*wRowStride + (kCols-1)*c + c
+	if len(inBase) < inNeed || len(wBase) < wNeed {
+		panic("simd: DWConvBHWCPixel input or weight slice too short")
+	}
+	var pBias *float32
+	if bias != nil {
+		pBias = &bias[0]
+	}
+	if Available && c >= 4 {
+		dwConvBHWCPixel(c, &dst[0], &inBase[0], &wBase[0], pBias, kRows, kCols, inRowStride, wRowStride)
+		return
+	}
+	if bias != nil {
+		copy(dst, bias[:c])
+	} else {
+		clear(dst)
+	}
+	for ky := 0; ky < kRows; ky++ {
+		inRow := ky * inRowStride
+		wRow := ky * wRowStride
+		for kx := 0; kx < kCols; kx++ {
+			is := inBase[inRow+kx*c : inRow+(kx+1)*c]
+			ws := wBase[wRow+kx*c : wRow+(kx+1)*c]
+			for ch := 0; ch < c; ch++ {
+				dst[ch] += is[ch] * ws[ch]
+			}
+		}
+	}
+}
+
 func layerNormRowGeneric(dst, x, scale, bias []float32, eps float32) {
 	n := float32(len(x))
 	var sum float32

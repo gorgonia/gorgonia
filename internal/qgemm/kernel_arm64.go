@@ -18,6 +18,9 @@ func kernelI8(k4 int, a, b *int8, c *int32, ldc int)
 func kernelI8Dequant(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias *float32, relu int)
 
 //go:noescape
+func kernelI8DequantTransOut(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias *float32, relu int)
+
+//go:noescape
 func kernelI8DequantAddReLU(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias, res *float32, ldres int)
 
 //go:noescape
@@ -28,3 +31,6 @@ func quantizeSym(n int, dst *int8, src *float32, invScale float32)
 
 //go:noescape
 func packB12(k4 int, dst, src *int8, ldb int)
+
+//go:noescape
+func packBTrans12(k16 int, dst, src *int8, ldb int)

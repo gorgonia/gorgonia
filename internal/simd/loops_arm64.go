@@ -58,3 +58,10 @@ func maxPool3x3S2Row(n int, dst, r0, r1, r2 *float32)
 //
 //go:noescape
 func layerNormRow(n int, dst, x, scale, bias *float32, eps float32)
+
+// dwConvBHWCPixel computes one BHWC depthwise convolution output pixel across c
+// contiguous channels over a kRows x kCols tap window. Caller guarantees c >= 4,
+// kRows >= 1, kCols >= 1. bias may be nil.
+//
+//go:noescape
+func dwConvBHWCPixel(c int, dst, inBase, wBase, bias *float32, kRows, kCols, inRowStride, wRowStride int)

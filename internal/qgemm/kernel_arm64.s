@@ -149,6 +149,85 @@ loop_dq:
 	DEQUANT_ROW(29, 30, 31, 4, 3, V6.S[3], dq_s7)
 	RET
 
+// Dequantize one accumulator row in-place into (r0v, r1v, r2v).
+#define DEQUANT_INPLACE(r0, r1, r2, r0v, r1v, r2v, sreg, si, bsrc, lbl) \
+	SCVTF(r0, r0); SCVTF(r1, r1); SCVTF(r2, r2); \
+	VDUP bsrc, V0.S4; \
+	VORR V0.B16, V0.B16, V1.B16; \
+	VORR V0.B16, V0.B16, V2.B16; \
+	FMLA_S(si, sreg, r0, 0); \
+	FMLA_S(si, sreg, r1, 1); \
+	FMLA_S(si, sreg, r2, 2); \
+	CBZ  R7, lbl; \
+	FMAX(7, 0, 0); FMAX(7, 1, 1); FMAX(7, 2, 2); \
+lbl: ; \
+	VORR V0.B16, V0.B16, r0v.B16; \
+	VORR V1.B16, V1.B16, r1v.B16; \
+	VORR V2.B16, V2.B16, r2v.B16
+
+// Transpose 8 rows x 4 cols (top 4 in a..d, bottom 4 in e..h) into 4 rows x 8 cols
+// and store directly to c (stride R4 bytes, R9 = R4 - 16).
+#define TRANS_STORE_4X8(a, b, c, d, e, f, g, h) \
+	VZIP1 b.S4, a.S4, V0.S4; \
+	VZIP2 b.S4, a.S4, V1.S4; \
+	VZIP1 d.S4, c.S4, V2.S4; \
+	VZIP2 d.S4, c.S4, V3.S4; \
+	VZIP1 V2.D2, V0.D2, a.D2; \
+	VZIP2 V2.D2, V0.D2, b.D2; \
+	VZIP1 V3.D2, V1.D2, c.D2; \
+	VZIP2 V3.D2, V1.D2, d.D2; \
+	VZIP1 f.S4, e.S4, V0.S4; \
+	VZIP2 f.S4, e.S4, V1.S4; \
+	VZIP1 h.S4, g.S4, V2.S4; \
+	VZIP2 h.S4, g.S4, V3.S4; \
+	VZIP1 V2.D2, V0.D2, V4.D2; \
+	VZIP2 V2.D2, V0.D2, V5.D2; \
+	VZIP1 V3.D2, V1.D2, V6.D2; \
+	VZIP2 V3.D2, V1.D2, V7.D2; \
+	VST1.P [a.S4], 16(R3); VST1 [V4.S4], (R3); ADD R9, R3; \
+	VST1.P [b.S4], 16(R3); VST1 [V5.S4], (R3); ADD R9, R3; \
+	VST1.P [c.S4], 16(R3); VST1 [V6.S4], (R3); ADD R9, R3; \
+	VST1.P [d.S4], 16(R3); VST1 [V7.S4], (R3); ADD R9, R3
+
+// func kernelI8DequantTransOut(k4 int, a, b *int8, c *float32, ldc int, rowScale, rowBias *float32, relu int)
+// Computes an 8x12 tile over full k4 and writes transposed 12x8 float32 directly
+// to c (row stride ldc >= 8): c[j*ldc + i] = dequant(acc[i, j]).
+TEXT ·kernelI8DequantTransOut(SB), NOSPLIT, $0-64
+	MOVD k4+0(FP), R0
+	MOVD a+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD c+24(FP), R3
+	MOVD ldc+32(FP), R4
+	MOVD rowScale+40(FP), R5
+	MOVD rowBias+48(FP), R6
+	MOVD relu+56(FP), R7
+	LSL  $2, R4
+	SUB  $16, R4, R9
+	ZERO_ACC
+
+loop_dqt:
+	SDOT_STEP
+	SUBS $1, R0
+	BNE  loop_dqt
+
+	VLD1 (R5), [V3.S4, V4.S4]
+	VLD1 (R6), [V5.S4, V6.S4]
+	VEOR V7.B16, V7.B16, V7.B16
+
+	DEQUANT_INPLACE(8,  9,  10, V8,  V9,  V10, 3, 0, V5.S[0], dqt_s0)
+	DEQUANT_INPLACE(11, 12, 13, V11, V12, V13, 3, 1, V5.S[1], dqt_s1)
+	DEQUANT_INPLACE(14, 15, 16, V14, V15, V16, 3, 2, V5.S[2], dqt_s2)
+	DEQUANT_INPLACE(17, 18, 19, V17, V18, V19, 3, 3, V5.S[3], dqt_s3)
+	DEQUANT_INPLACE(20, 21, 22, V20, V21, V22, 4, 0, V6.S[0], dqt_s4)
+	DEQUANT_INPLACE(23, 24, 25, V23, V24, V25, 4, 1, V6.S[1], dqt_s5)
+	DEQUANT_INPLACE(26, 27, 28, V26, V27, V28, 4, 2, V6.S[2], dqt_s6)
+	DEQUANT_INPLACE(29, 30, 31, V29, V30, V31, 4, 3, V6.S[3], dqt_s7)
+
+	TRANS_STORE_4X8(V8,  V11, V14, V17, V20, V23, V26, V29)
+	TRANS_STORE_4X8(V9,  V12, V15, V18, V21, V24, V27, V30)
+	TRANS_STORE_4X8(V10, V13, V16, V19, V22, V25, V28, V31)
+	RET
+
 // Store one dequantized row with fused residual add + ReLU:
 //   c[r] = max(float32(acc[r])*scale[r] + bias[r] + res[r], 0)
 #define DEQUANT_ADD_RELU_ROW(r0, r1, r2, sreg, si, bsrc) \
@@ -318,4 +397,57 @@ pb12_loop:
 	BNE  pb12_loop
 
 pb12_done:
+	RET
+
+#define PACK_BT_QUAD(baseReg) \
+	ADD  R3, baseReg, R4; \
+	ADD  R3, R4, R5; \
+	ADD  R3, R5, R6; \
+	VLD1 (baseReg), [V0.B16]; \
+	VLD1 (R4), [V1.B16]; \
+	VLD1 (R5), [V2.B16]; \
+	VLD1 (R6), [V3.B16]; \
+	ADD  $16, baseReg; \
+	VZIP1 V1.S4, V0.S4, V4.S4; \
+	VZIP2 V1.S4, V0.S4, V5.S4; \
+	VZIP1 V3.S4, V2.S4, V6.S4; \
+	VZIP2 V3.S4, V2.S4, V7.S4; \
+	VZIP1 V6.D2, V4.D2, V0.D2; \
+	VZIP2 V6.D2, V4.D2, V1.D2; \
+	VZIP1 V7.D2, V5.D2, V2.D2; \
+	VZIP2 V7.D2, V5.D2, V3.D2; \
+	VST1.P [V0.B16], 16(R1); \
+	VST1.P [V1.B16], 16(R13); \
+	VST1.P [V2.B16], 16(R14); \
+	VST1.P [V3.B16], 16(R15)
+
+// func packBTrans12(k16 int, dst, src *int8, ldb int)
+// Packs k16 blocks of 16 k-bytes (= 4 k-groups) from 12 consecutive rows of
+// row-major src (stride ldb) into dst in SDOT panel order (48 bytes per k-group).
+TEXT ·packBTrans12(SB), NOSPLIT, $0-32
+	MOVD k16+0(FP), R0
+	MOVD dst+8(FP), R1
+	MOVD src+16(FP), R2
+	MOVD ldb+24(FP), R3
+	CMP  $0, R0
+	BLE  pbt12_done
+	LSL  $2, R3, R7 // 4 * ldb
+	ADD  R7, R2, R10
+	ADD  R7, R10, R11
+	ADD  $48, R1, R13
+	ADD  $96, R1, R14
+	ADD  $144, R1, R15
+
+pbt12_loop:
+	PACK_BT_QUAD(R2)
+	PACK_BT_QUAD(R10)
+	PACK_BT_QUAD(R11)
+	ADD  $144, R1
+	ADD  $144, R13
+	ADD  $144, R14
+	ADD  $144, R15
+	SUBS $1, R0
+	BNE  pbt12_loop
+
+pbt12_done:
 	RET
