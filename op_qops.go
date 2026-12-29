@@ -32,6 +32,35 @@ type QWeights struct {
 	shape tensor.Shape
 }
 
+// ScaleOutput folds a per-output-channel float32 scale vector (length M, any
+// shape with total size M) into the packed weights' dequantization scales and
+// bias. This allows folding eval-mode multipliers such as ConvNeXt LayerScale
+// into a preceding QLinear or QConv2d with zero runtime overhead.
+func (qw *QWeights) ScaleOutput(scale *tensor.Dense) error {
+	if qw == nil || qw.pw == nil {
+		return errors.Errorf("QWeights.ScaleOutput: nil weights")
+	}
+	if scale == nil || scale.Dtype() != Float32 || scale.Size() != qw.pw.M {
+		return errors.Errorf("QWeights.ScaleOutput: expected float32 scale of size %d", qw.pw.M)
+	}
+	sRM, err := rowMajor(scale)
+	if err != nil {
+		return errors.Wrap(err, "QWeights.ScaleOutput layout")
+	}
+	sData := sRM.Float32s()
+	for _, v := range sData {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return errors.Errorf("QWeights.ScaleOutput: non-finite scale %v", v)
+		}
+	}
+	for i := 0; i < qw.pw.M; i++ {
+		qw.pw.Scales[i] *= sData[i]
+		qw.pw.Bias[i] *= sData[i]
+	}
+	qw.id = qwSeq.Add(1)
+	return nil
+}
+
 // Unbind detaches any bound values from the given nodes so Go's GC can reclaim
 // large parameter buffers (e.g. after packing float32 weights into QWeights).
 // Unbind does not recycle buffers into any pool and is not safe to call
@@ -538,22 +567,10 @@ func (op qLinearOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error
 			xI8 := *xI8Buf
 			xScale := quantizeParallel(xI8, xF32)
 
-			// Compute outT [outDim, sq] = W [outDim, inDim] @ X^T [inDim, sq]
-			tmpBuf, tmpIdx := borrowQTmpF32(outDim * sq)
-			tmp := *tmpBuf
-			qgemm.GemmPackedPar(op.qw.pw, xI8, inDim, true, xScale, sq, tmp, sq, op.relu, parallelFor)
+			// Compute Y [sq, outDim] = (W [outDim, inDim] @ X^T [inDim, sq])^T directly
+			// into out without an intermediate [outDim, sq] buffer or transpose pass.
+			qgemm.GemmPackedTransOutPar(op.qw.pw, xI8, inDim, true, xScale, sq, out, outDim, op.relu, parallelFor)
 			qImI8Pools[xI8Idx].Put(xI8Buf)
-
-			// Transpose [outDim, sq] -> [sq, outDim]
-			parallelFor(sq, grainOf(max(1, outDim/4)), func(from, to int) {
-				for r := from; r < to; r++ {
-					dst := out[r*outDim : (r+1)*outDim]
-					for c := 0; c < outDim; c++ {
-						dst[c] = tmp[c*sq+r]
-					}
-				}
-			})
-			qTmpF32Pools[tmpIdx].Put(tmpBuf)
 		},
 		func(out []float64, in []*tensor.Dense) { panic("QLinear only supports float32") })
 }

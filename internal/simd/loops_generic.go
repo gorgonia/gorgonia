@@ -113,3 +113,27 @@ func maxPool3x3S2Row(n int, pDst, pR0, pR1, pR2 *float32) {
 func layerNormRow(n int, dst, x, scale, bias *float32, eps float32) {
 	layerNormRowGeneric(unsafe.Slice(dst, n), unsafe.Slice(x, n), unsafe.Slice(scale, n), unsafe.Slice(bias, n), eps)
 }
+
+func dwConvBHWCPixel(c int, pDst, pIn, pW, pBias *float32, kRows, kCols, inRowStride, wRowStride int) {
+	dst := unsafe.Slice(pDst, c)
+	if pBias != nil {
+		copy(dst, unsafe.Slice(pBias, c))
+	} else {
+		clear(dst)
+	}
+	inNeed := (kRows-1)*inRowStride + (kCols-1)*c + c
+	wNeed := (kRows-1)*wRowStride + (kCols-1)*c + c
+	in := unsafe.Slice(pIn, inNeed)
+	w := unsafe.Slice(pW, wNeed)
+	for ky := 0; ky < kRows; ky++ {
+		inRow := ky * inRowStride
+		wRow := ky * wRowStride
+		for kx := 0; kx < kCols; kx++ {
+			is := in[inRow+kx*c : inRow+(kx+1)*c]
+			ws := w[wRow+kx*c : wRow+(kx+1)*c]
+			for ch := 0; ch < c; ch++ {
+				dst[ch] += is[ch] * ws[ch]
+			}
+		}
+	}
+}

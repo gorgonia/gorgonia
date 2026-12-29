@@ -249,12 +249,21 @@ func packB(dst []int8, b []int8, ldb, pc, j, depth, w int) {
 func packBTrans(dst []int8, b []int8, ldb, pc, j, depth, w int) {
 	depthPad := (depth + 3) &^ 3
 	d4 := depthPad / 4
-	if w < nr || depthPad > depth {
+	startG := 0
+	if w == nr && depth >= 16 {
+		k16 := depth / 16
+		packBTrans12(k16, &dst[0], &b[j*ldb+pc], ldb)
+		startG = k16 * 4
+		if startG == d4 {
+			return
+		}
+		clear(dst[startG*nr*4 : d4*nr*4])
+	} else if w < nr || depthPad > depth {
 		clear(dst[:d4*nr*4])
 	}
 	for x := 0; x < w; x++ {
 		src := b[(j+x)*ldb+pc : (j+x)*ldb+pc+depth]
-		for g := 0; g < d4; g++ {
+		for g := startG; g < d4; g++ {
 			base := g * 4
 			dstOff := g*nr*4 + x*4
 			rem := depth - base
@@ -318,22 +327,42 @@ func GemmPacked(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float3
 // (allowing callers such as gorgonia to reuse their persistent worker pool with
 // zero goroutine creation overhead).
 func GemmPackedPar(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, n int, c []float32, ldc int, relu bool, par func(n, grain int, fn func(from, to int))) {
-	gemmPackedImpl(pw, b, ldb, transB, bScale, n, c, ldc, nil, 0, relu, par)
+	gemmPackedImpl(pw, b, ldb, transB, bScale, n, c, ldc, false, nil, 0, relu, par)
+}
+
+// GemmPackedTransOutPar computes C[N, M] = (dequant(W[M, K] * B[K, N]) + bias)^T
+// directly in transposed [N, M] row-major layout (row stride ldc >= M) without
+// allocating an intermediate [M, N] buffer or running a post-GEMM transpose.
+func GemmPackedTransOutPar(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, n int, c []float32, ldc int, relu bool, par func(n, grain int, fn func(from, to int))) {
+	gemmPackedImpl(pw, b, ldb, transB, bScale, n, c, ldc, true, nil, 0, relu, par)
 }
 
 // GemmPackedAddReLUPar computes C[M, N] = ReLU(dequant(W[M, K] * B[K, N]) + bias + res[M, N])
 // in a single fused pass without allocating or writing an intermediate conv output.
 func GemmPackedAddReLUPar(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, n int, c []float32, ldc int, res []float32, ldres int, par func(n, grain int, fn func(from, to int))) {
-	gemmPackedImpl(pw, b, ldb, transB, bScale, n, c, ldc, res, ldres, true, par)
+	gemmPackedImpl(pw, b, ldb, transB, bScale, n, c, ldc, false, res, ldres, true, par)
 }
 
-func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, n int, c []float32, ldc int, res []float32, ldres int, relu bool, par func(n, grain int, fn func(from, to int))) {
+func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, n int, c []float32, ldc int, transOut bool, res []float32, ldres int, relu bool, par func(n, grain int, fn func(from, to int))) {
 	m, k := pw.M, pw.K
 	if m <= 0 || n <= 0 {
 		return
 	}
 	hasRes := res != nil
 	if k <= 0 || bScale == 0 {
+		if transOut {
+			for j := 0; j < n; j++ {
+				row := c[j*ldc : j*ldc+m]
+				for i := 0; i < m; i++ {
+					v := pw.Bias[i]
+					if relu && v < 0 {
+						v = 0
+					}
+					row[i] = v
+				}
+			}
+			return
+		}
 		for i := 0; i < m; i++ {
 			bi := pw.Bias[i]
 			row := c[i*ldc : i*ldc+n]
@@ -461,6 +490,20 @@ func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale fl
 								}
 								continue
 							}
+							if transOut {
+								if h == mr && w == nr {
+									kernI8DequantTransOut(k4Total, pa, pb, &c[j*ldc+i], ldc, &rowScales[i], &pw.Bias[i], reluFlag)
+									continue
+								}
+								kernI8Dequant(k4Total, pa, pb, &tmp[0], nr, &rowScales[i], &pw.Bias[i], reluFlag)
+								for x := 0; x < w; x++ {
+									cRow := c[(j+x)*ldc+i : (j+x)*ldc+i+h]
+									for y := 0; y < h; y++ {
+										cRow[y] = tmp[y*nr+x]
+									}
+								}
+								continue
+							}
 							if h == mr && w == nr {
 								kernI8Dequant(k4Total, pa, pb, &c[i*ldc+j], ldc, &rowScales[i], &pw.Bias[i], reluFlag)
 								continue
@@ -527,6 +570,25 @@ func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale fl
 				}
 
 				// Dequantize L2-hot acc -> C
+				if transOut {
+					for x := 0; x < subCols; x++ {
+						cRow := c[(j0+x)*ldc : (j0+x)*ldc+m]
+						if relu {
+							for i := 0; i < m; i++ {
+								f := float32(acc[i*accStride+x])*rowScales[i] + pw.Bias[i]
+								if f < 0 {
+									f = 0
+								}
+								cRow[i] = f
+							}
+						} else {
+							for i := 0; i < m; i++ {
+								cRow[i] = float32(acc[i*accStride+x])*rowScales[i] + pw.Bias[i]
+							}
+						}
+					}
+					continue
+				}
 				for i := 0; i < m; i++ {
 					sc, bi := rowScales[i], pw.Bias[i]
 					aRow := acc[i*accStride : i*accStride+subCols]
@@ -604,6 +666,20 @@ func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale fl
 								v = 0
 							}
 							cRow[x] = v
+						}
+					}
+					continue
+				}
+				if transOut {
+					if h == mr && w == nr {
+						kernI8DequantTransOut(k4Total, pa, pb, &c[j*ldc+i], ldc, &rowScales[i], &pw.Bias[i], reluFlag)
+						continue
+					}
+					kernI8Dequant(k4Total, pa, pb, &tmp[0], nr, &rowScales[i], &pw.Bias[i], reluFlag)
+					for x := 0; x < w; x++ {
+						cRow := c[(j+x)*ldc+i : (j+x)*ldc+i+h]
+						for y := 0; y < h; y++ {
+							cRow[y] = tmp[y*nr+x]
 						}
 					}
 					continue

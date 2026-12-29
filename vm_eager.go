@@ -334,7 +334,15 @@ func (m *EagerMachine) exec(n *Node) error {
 		mp.noMask = m.noGrad
 	}
 
-	v, err := m.do(n, inputs)
+	var v Value
+	var err error
+	if sd, ok := n.op.(*stochasticDepthOp); ok && !sd.training && m.noGrad {
+		// In NoGrad evaluation mode, StochasticDepth is an exact identity;
+		// alias the input zero-copy so Release reference counting tracks it.
+		v = inputs[0]
+	} else {
+		v, err = m.do(n, inputs)
+	}
 	if err != nil {
 		return errors.Wrapf(err, execFail, n.op, n)
 	}
@@ -452,7 +460,6 @@ func (m *EagerMachine) Release(nodes ...*Node) {
 			if m.aliasCount[ptr] == 0 {
 				delete(m.aliasCount, ptr)
 			}
-			delete(m.owned, ptr)
 			n.boundTo = nil
 			continue
 		}
@@ -559,6 +566,14 @@ func (m *EagerMachine) borrowNoGrad(dt tensor.Dtype, shape tensor.Shape) Value {
 	return nil
 }
 
+// OwnsResultOp is implemented by external UsePreallocDoer ops that always write
+// their result into prealloc (never returning an input alias), enabling
+// EagerMachine's NoGrad and Backward buffer reuse pools for custom ops.
+type OwnsResultOp interface {
+	UsePreallocDoer
+	OwnsResult() bool
+}
+
 // do executes the op of n, reusing memory from m.free (in Backward) or from
 // released NoGrad capacity buckets when available.
 func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
@@ -581,6 +596,11 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 	case *softmaxOp:
 		op = o
 	case ownsResult:
+		op = o
+	case OwnsResultOp:
+		if !o.OwnsResult() {
+			return n.op.Do(inputs...)
+		}
 		op = o
 	default:
 		return n.op.Do(inputs...)

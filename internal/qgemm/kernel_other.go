@@ -18,6 +18,10 @@ func kernelI8Dequant(k4 int, pa, pb *int8, pc *float32, ldc int, pScale, pBias *
 	kernelI8DequantGeneric(k4, pa, pb, pc, ldc, pScale, pBias, relu)
 }
 
+func kernelI8DequantTransOut(k4 int, pa, pb *int8, pc *float32, ldc int, pScale, pBias *float32, relu int) {
+	kernelI8DequantTransOutGeneric(k4, pa, pb, pc, ldc, pScale, pBias, relu)
+}
+
 func kernelI8DequantAddReLU(k4 int, pa, pb *int8, pc *float32, ldc int, pScale, pBias, pRes *float32, ldres int) {
 	kernelI8DequantAddReLUGeneric(k4, pa, pb, pc, ldc, pScale, pBias, pRes, ldres)
 }
@@ -65,6 +69,22 @@ func packB12(k4 int, pDst, pSrc *int8, ldb int) {
 			dst[o+1] = r1[x]
 			dst[o+2] = r2[x]
 			dst[o+3] = r3[x]
+		}
+	}
+}
+
+func packBTrans12(k16 int, pDst, pSrc *int8, ldb int) {
+	dst := unsafe.Slice(pDst, k16*4*nr*4)
+	src := unsafe.Slice(pSrc, (nr-1)*ldb+k16*16)
+	for x := 0; x < nr; x++ {
+		row := src[x*ldb : x*ldb+k16*16]
+		for g := 0; g < k16*4; g++ {
+			base := g * 4
+			o := g*nr*4 + x*4
+			dst[o+0] = row[base+0]
+			dst[o+1] = row[base+1]
+			dst[o+2] = row[base+2]
+			dst[o+3] = row[base+3]
 		}
 	}
 }

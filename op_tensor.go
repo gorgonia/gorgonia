@@ -950,17 +950,64 @@ func (op transposeOp) Do(inputs ...Value) (retVal Value, err error) {
 	// return tensor.T(t, throwaway...)
 
 	return tensor.Transpose(t, throwaway...)
+}
 
-	// DEPRECATED
-	// the reason for this is because the .T() method of a Tensor
-	// will use the axes in the .transposedWith field
-	// Later when .UT() is called, the .transposedWith field is recycled into the pool
-	// throwaway := tensor.BorrowInts(len(op.pattern))
-	// copy(throwaway, op.pattern)
+func (op transposeOp) ownsResult() {}
 
-	// t.T(throwaway...)
-	// ret := t.Materialize()
-	// t.UT()
+func (op transposeOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
+	if err := checkArity(op, len(inputs)); err != nil {
+		return nil, err
+	}
+	src, ok1 := inputs[0].(*tensor.Dense)
+	dst, ok2 := prealloc.(*tensor.Dense)
+	if !ok1 || !ok2 || src.Dtype() != dst.Dtype() || src.Size() != dst.Size() ||
+		denseBasePtr(src) == denseBasePtr(dst) ||
+		src.RequiresIterator() || dst.RequiresIterator() ||
+		!src.DataOrder().IsRowMajor() || !src.DataOrder().IsContiguous() ||
+		!dst.DataOrder().IsRowMajor() || !dst.DataOrder().IsContiguous() ||
+		src.Dtype() != tensor.Float32 {
+		return op.Do(inputs...)
+	}
+	sh := src.Shape()
+	pat := op.pattern
+	if len(sh) == 4 && len(pat) == 4 {
+		sData := src.Float32s()
+		dData := dst.Float32s()
+		// Fast parallel BHWC <-> BCHW paths: [N, C, H, W] <-> [N, H, W, C].
+		if pat[0] == 0 && pat[1] == 2 && pat[2] == 3 && pat[3] == 1 {
+			n, c, h, w := sh[0], sh[1], sh[2], sh[3]
+			hw := h * w
+			parallelFor(n*hw, grainOf(max(1, c/4)), func(from, to int) {
+				for idx := from; idx < to; idx++ {
+					bi := idx / hw
+					p := idx % hw
+					baseS := bi*c*hw + p
+					dRow := dData[idx*c : (idx+1)*c]
+					for ch := 0; ch < c; ch++ {
+						dRow[ch] = sData[baseS+ch*hw]
+					}
+				}
+			})
+			return dst, nil
+		}
+		if pat[0] == 0 && pat[1] == 3 && pat[2] == 1 && pat[3] == 2 {
+			n, h, w, c := sh[0], sh[1], sh[2], sh[3]
+			hw := h * w
+			parallelFor(n*c, grainOf(max(1, hw/4)), func(from, to int) {
+				for idx := from; idx < to; idx++ {
+					bi := idx / c
+					ch := idx % c
+					baseS := bi*hw*c + ch
+					dRow := dData[idx*hw : (idx+1)*hw]
+					for p := 0; p < hw; p++ {
+						dRow[p] = sData[baseS+p*c]
+					}
+				}
+			})
+			return dst, nil
+		}
+	}
+	return op.Do(inputs...)
 }
 
 func (op transposeOp) ReturnsPtr() bool     { return false }
