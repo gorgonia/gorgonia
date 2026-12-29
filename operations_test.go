@@ -479,6 +479,31 @@ var sliceTests = []struct {
 	{"vec[:, 0]", tensor.Shape{2}, []tensor.Slice{nil, S(0)}, nil, nil, true},
 }
 
+// The shape of a slice has as many dimensions as its type, also if there is a single element
+func TestSlice_singleElement(t *testing.T) {
+	for _, tc := range []struct {
+		shape, expected tensor.Shape
+		slices          []tensor.Slice
+	}{
+		{tensor.Shape{1, 1}, tensor.Shape{1}, []tensor.Slice{S(0)}},
+		{tensor.Shape{1, 2}, tensor.Shape{1}, []tensor.Slice{nil, S(1)}},
+		{tensor.Shape{2, 1}, tensor.Shape{1}, []tensor.Slice{S(1)}},
+		{tensor.Shape{1, 1, 2}, tensor.Shape{1, 1}, []tensor.Slice{nil, nil, S(1)}},
+		{tensor.Shape{1, 1, 1}, tensor.Shape{1, 1, 1}, []tensor.Slice{nil}},
+		{tensor.Shape{1, 1, 1}, tensor.Shape{1, 1, 1}, []tensor.Slice{S(0, 3, 3)}},
+		{tensor.Shape{2}, scalarShape, []tensor.Slice{S(1)}},
+	} {
+		t.Run(fmt.Sprintf("%v%v", tc.shape, tc.slices), func(t *testing.T) {
+			g := NewGraph()
+			x := NodeFromAny(g, tensor.New(tensor.WithShape(tc.shape...), tensor.Of(Float32)))
+			sliced, err := Slice(x, tc.slices...)
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, sliced.Shape())
+			require.Equal(t, sliced.Shape().Dims(), sliced.Dims())
+		})
+	}
+}
+
 func TestSlice(t *testing.T) {
 	defer runtime.GC()
 	for _, sts := range sliceTests {
