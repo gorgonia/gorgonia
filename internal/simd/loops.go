@@ -82,6 +82,37 @@ func GELUDiff(out, x, g []float32) {
 	}
 }
 
+// SiLU computes out = x·σ(x) = x / (1 + exp(-x)) (also known as Swish).
+func SiLU(out, x []float32) {
+	out = out[:len(x)]
+	n := len(x) &^ 3
+	if n > 0 {
+		silu(n, &out[0], &x[0])
+	}
+	if n < len(x) {
+		var in, tmp [4]float32
+		copy(in[:], x[n:])
+		silu(4, &tmp[0], &in[0])
+		copy(out[n:], tmp[:])
+	}
+}
+
+// SiLUDiff computes out = g·σ(x)·(1 + x·(1 - σ(x))), the gradient of the input of SiLU.
+func SiLUDiff(out, x, g []float32) {
+	out, g = out[:len(x)], g[:len(x)]
+	n := len(x) &^ 3
+	if n > 0 {
+		siluDiff(n, &out[0], &x[0], &g[0])
+	}
+	if n < len(x) {
+		var in, grad, tmp [4]float32
+		copy(in[:], x[n:])
+		copy(grad[:], g[n:])
+		siluDiff(4, &tmp[0], &in[0], &grad[0])
+		copy(out[n:], tmp[:])
+	}
+}
+
 // ReLU computes out[i] = max(x[i], 0), propagating NaN.
 func ReLU(out, x []float32) {
 	out = out[:len(x)]

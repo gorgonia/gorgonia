@@ -30,6 +30,8 @@ var (
 type QWeights struct {
 	id          uint64
 	pw          *qgemm.PackedWeights
+	groupPW     []*qgemm.PackedWeights // non-nil when groups > 1
+	groups      int                    // <= 1 means groups = 1
 	shape       tensor.Shape
 	hasNegScale bool
 }
@@ -40,11 +42,19 @@ type QWeights struct {
 // When any scale is negative, the returned weights reject fused ReLU ops
 // because ReLU(s*x) != s*ReLU(x) for s < 0.
 func (qw *QWeights) WithOutputScale(scale *tensor.Dense) (*QWeights, error) {
-	if qw == nil || qw.pw == nil {
+	if qw == nil || (qw.pw == nil && len(qw.groupPW) == 0) {
 		return nil, errors.Errorf("QWeights.WithOutputScale: nil weights")
 	}
-	if scale == nil || scale.Dtype() != Float32 || scale.Size() != qw.pw.M {
-		return nil, errors.Errorf("QWeights.WithOutputScale: expected float32 scale of size %d", qw.pw.M)
+	outCh := 0
+	if qw.pw != nil {
+		outCh = qw.pw.M
+	} else {
+		for _, gpw := range qw.groupPW {
+			outCh += gpw.M
+		}
+	}
+	if scale == nil || scale.Dtype() != Float32 || scale.Size() != outCh {
+		return nil, errors.Errorf("QWeights.WithOutputScale: expected float32 scale of size %d", outCh)
 	}
 	sRM, err := rowMajor(scale)
 	if err != nil {
@@ -60,23 +70,41 @@ func (qw *QWeights) WithOutputScale(scale *tensor.Dense) (*QWeights, error) {
 			hasNeg = true
 		}
 	}
-	newScales := append([]float32(nil), qw.pw.Scales...)
-	newBias := append([]float32(nil), qw.pw.Bias...)
-	for i := 0; i < qw.pw.M; i++ {
-		newScales[i] *= sData[i]
-		newBias[i] *= sData[i]
+	scalePW := func(src *qgemm.PackedWeights, s []float32) *qgemm.PackedWeights {
+		newScales := append([]float32(nil), src.Scales...)
+		newBias := append([]float32(nil), src.Bias...)
+		for i := 0; i < src.M; i++ {
+			newScales[i] *= s[i]
+			newBias[i] *= s[i]
+		}
+		return &qgemm.PackedWeights{
+			M:      src.M,
+			K:      src.K,
+			KPad:   src.KPad,
+			Scales: newScales,
+			Bias:   newBias,
+			Data:   src.Data,
+		}
 	}
-	newPW := &qgemm.PackedWeights{
-		M:      qw.pw.M,
-		K:      qw.pw.K,
-		KPad:   qw.pw.KPad,
-		Scales: newScales,
-		Bias:   newBias,
-		Data:   qw.pw.Data,
+	if qw.pw != nil {
+		return &QWeights{
+			id:          qwSeq.Add(1),
+			pw:          scalePW(qw.pw, sData),
+			groups:      1,
+			shape:       qw.shape.Clone(),
+			hasNegScale: hasNeg,
+		}, nil
+	}
+	newGroups := make([]*qgemm.PackedWeights, len(qw.groupPW))
+	off := 0
+	for g, gpw := range qw.groupPW {
+		newGroups[g] = scalePW(gpw, sData[off:off+gpw.M])
+		off += gpw.M
 	}
 	return &QWeights{
 		id:          qwSeq.Add(1),
-		pw:          newPW,
+		groupPW:     newGroups,
+		groups:      qw.groups,
 		shape:       qw.shape.Clone(),
 		hasNegScale: hasNeg,
 	}, nil
@@ -151,15 +179,86 @@ func PackQWeights(w, bias *tensor.Dense) (*QWeights, error) {
 		}
 	}
 	return &QWeights{
-		id:    qwSeq.Add(1),
-		pw:    qgemm.PackWeightsF32(wData, bData, m, k),
-		shape: sh.Clone(),
+		id:     qwSeq.Add(1),
+		pw:     qgemm.PackWeightsF32(wData, bData, m, k),
+		groups: 1,
+		shape:  sh.Clone(),
 	}, nil
 }
 
-// QConv2d performs quantized 2D convolution (groups=1, dynamic per-image INT8
-// activation quantization x static per-channel INT8 weights) with fused bias
-// and optional trailing ReLU.
+// PackQGroupedWeights quantizes 4D grouped Conv2d weights of shape
+// [OC, IC/groups, KH, KW] and optional bias [OC] into per-group pre-packed
+// INT8 SDOT panels for use with QConv2d. When groups == 1 it behaves identically
+// to PackQWeights.
+func PackQGroupedWeights(w, bias *tensor.Dense, groups int) (*QWeights, error) {
+	if groups <= 1 {
+		if groups < 1 {
+			return nil, errors.Errorf("PackQGroupedWeights: groups must be >= 1, got %d", groups)
+		}
+		return PackQWeights(w, bias)
+	}
+	if w == nil || w.Dtype() != Float32 {
+		return nil, errors.Errorf("PackQGroupedWeights requires float32 weights")
+	}
+	sh := w.Shape()
+	if sh.Dims() != 4 {
+		return nil, errors.Errorf("PackQGroupedWeights expects 4D weights, got %v", sh)
+	}
+	oc, gic, kh, kw := sh[0], sh[1], sh[2], sh[3]
+	if oc <= 0 || oc%groups != 0 || gic <= 0 || kh <= 0 || kw <= 0 {
+		return nil, errors.Errorf("PackQGroupedWeights invalid shape %v for groups=%d", sh, groups)
+	}
+	goc := oc / groups
+	ks := gic * kh * kw
+	if ks > maxQGemmK {
+		return nil, errors.Errorf("PackQGroupedWeights: reduction dimension %d exceeds int32 accumulator limit %d", ks, maxQGemmK)
+	}
+	wRM, err := rowMajor(w)
+	if err != nil {
+		return nil, errors.Wrap(err, "PackQGroupedWeights weights layout")
+	}
+	wData := wRM.Float32s()
+	for _, v := range wData {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return nil, errors.Errorf("PackQGroupedWeights: weights contain non-finite value %v", v)
+		}
+	}
+	var bData []float32
+	if bias != nil {
+		if bias.Dtype() != Float32 || bias.Size() != oc {
+			return nil, errors.Errorf("PackQGroupedWeights bias shape %v does not match out channels %d", bias.Shape(), oc)
+		}
+		bRM, err := rowMajor(bias)
+		if err != nil {
+			return nil, errors.Wrap(err, "PackQGroupedWeights bias layout")
+		}
+		bData = bRM.Float32s()
+		for _, v := range bData {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				return nil, errors.Errorf("PackQGroupedWeights: bias contains non-finite value %v", v)
+			}
+		}
+	}
+	groupPWs := make([]*qgemm.PackedWeights, groups)
+	for g := 0; g < groups; g++ {
+		wSlice := wData[g*goc*ks : (g+1)*goc*ks]
+		var bSlice []float32
+		if bData != nil {
+			bSlice = bData[g*goc : (g+1)*goc]
+		}
+		groupPWs[g] = qgemm.PackWeightsF32(wSlice, bSlice, goc, ks)
+	}
+	return &QWeights{
+		id:      qwSeq.Add(1),
+		groupPW: groupPWs,
+		groups:  groups,
+		shape:   sh.Clone(),
+	}, nil
+}
+
+// QConv2d performs quantized 2D convolution (groups >= 1 via PackQWeights or
+// PackQGroupedWeights, dynamic INT8 activation quantization x static
+// per-channel INT8 weights) with fused bias and optional trailing ReLU.
 func QConv2d(im *Node, qw *QWeights, pad, stride, dilation []int, relu bool) (*Node, error) {
 	if err := checkFloat32Node("QConv2d", im); err != nil {
 		return nil, err
@@ -205,6 +304,9 @@ func QConv2dAddReLU(im, residual *Node, qw *QWeights, pad, stride, dilation []in
 	}
 	if qw == nil || qw.shape.Dims() != 4 {
 		return nil, errors.Errorf("QConv2dAddReLU requires 4D QWeights")
+	}
+	if qw.hasNegScale {
+		return nil, errors.Errorf("QConv2dAddReLU: fused ReLU is incompatible with negative folded output scales")
 	}
 	op := qConv2dOp{
 		qw:       qw,
@@ -261,8 +363,12 @@ func (op qConv2dOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	}
 	im := s[0]
 	f := op.qw.shape
-	if im.Dims() != 4 || im[1] != f[1] {
-		return nil, errors.Errorf("QConv2d shape mismatch: im=%v filter=%v", im, f)
+	groups := op.qw.groups
+	if groups < 1 {
+		groups = 1
+	}
+	if im.Dims() != 4 || im[1] != f[1]*groups {
+		return nil, errors.Errorf("QConv2d shape mismatch: im=%v filter=%v groups=%d", im, f, groups)
 	}
 	numH := im[2] + 2*op.pad[0] - op.dilation[0]*(f[2]-1) - 1
 	numW := im[3] + 2*op.pad[1] - op.dilation[1]*(f[3]-1) - 1
@@ -417,10 +523,73 @@ func qConvForward(op qConv2dOp, out []float32, imTensor, resTensor *tensor.Dense
 	sh := imTensor.Shape()
 	f := op.qw.shape
 	n, ic, h, w := sh[0], sh[1], sh[2], sh[3]
-	oc, kh, kw := f[0], f[2], f[3]
+	oc, gic, kh, kw := f[0], f[1], f[2], f[3]
+	groups := op.qw.groups
+	if groups < 1 {
+		groups = 1
+	}
 	oh := (h+2*op.pad[0]-op.dilation[0]*(kh-1)-1)/op.stride[0] + 1
 	ow := (w+2*op.pad[1]-op.dilation[1]*(kw-1)-1)/op.stride[1] + 1
 	size := oh * ow
+
+	if groups > 1 {
+		goc := oc / groups
+		ks := gic * kh * kw
+		imF32 := imTensor.Float32s()
+		var resF32 []float32
+		if resTensor != nil {
+			resF32 = resTensor.Float32s()
+		}
+		inGroupElems := gic * h * w
+		hw := h * w
+		stripH := oh
+		if rowBytes := ks * ow; rowBytes > 0 && ks*size > qConvMaxColsBytes {
+			stripH = qConvMaxColsBytes / rowBytes
+			if stripH < 1 {
+				stripH = 1
+			}
+			if stripH > oh {
+				stripH = oh
+			}
+		}
+		parallelFor(n*groups, 1, func(from, to int) {
+			imI8Buf, imI8Idx := borrowQBufI8(&qImI8Pools, inGroupElems)
+			imI8 := *imI8Buf
+			colsBuf, colsIdx := borrowQBufI8(&qColsI8Pools, ks*stripH*ow)
+			for idx := from; idx < to; idx++ {
+				bi := idx / groups
+				gi := idx % groups
+				srcF32 := imF32[(bi*ic+gi*gic)*hw : (bi*ic+(gi+1)*gic)*hw]
+				gScale := qgemm.QuantizeSymF32(imI8, srcF32)
+				outStart := (bi*oc + gi*goc) * size
+				outEnd := (bi*oc + (gi+1)*goc) * size
+				dst := out[outStart:outEnd]
+				var res []float32
+				if resF32 != nil {
+					res = resF32[outStart:outEnd]
+				}
+				pw := op.qw.groupPW[gi]
+				for yStart := 0; yStart < oh; yStart += stripH {
+					yEnd := yStart + stripH
+					if yEnd > oh {
+						yEnd = oh
+					}
+					stripSize := (yEnd - yStart) * ow
+					cols := (*colsBuf)[:ks*stripSize]
+					im2colsStripI8(gic, h, w, kh, kw, oh, ow, op.pad, op.stride, op.dilation, imI8, cols, yStart, yEnd)
+					if res != nil {
+						qgemm.GemmPackedAddReLUPar(pw, cols, stripSize, false, gScale, stripSize, dst[yStart*ow:], size, res[yStart*ow:], size, nil)
+					} else {
+						qgemm.GemmPacked(pw, cols, stripSize, false, gScale, stripSize, dst[yStart*ow:], size, op.relu)
+					}
+				}
+			}
+			qColsI8Pools[colsIdx].Put(colsBuf)
+			qImI8Pools[imI8Idx].Put(imI8Buf)
+		})
+		return
+	}
+
 	ks := ic * kh * kw
 	inPerBatch := ic * h * w
 

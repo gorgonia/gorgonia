@@ -3,7 +3,8 @@
 //
 // Format detection inspects file magic bytes rather than trusting the filename
 // extension alone, dispatching PyTorch ZIP checkpoints (.pth, .pt, .bin) to
-// gorgonia.org/gorgonia/encoding/pytorch.
+// gorgonia.org/gorgonia/encoding/pytorch and Hugging Face .safetensors files to
+// gorgonia.org/gorgonia/encoding/safetensors.
 package weights
 
 import (
@@ -11,9 +12,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	G "gorgonia.org/gorgonia"
 	"gorgonia.org/gorgonia/encoding/pytorch"
+	"gorgonia.org/gorgonia/encoding/safetensors"
 	"gorgonia.org/tensor"
 )
 
@@ -88,6 +91,27 @@ func LoadReader(r io.ReaderAt, size int64, opts ...LoadOption) (map[string]*tens
 		}
 		defer arch.Close()
 		return arch.Tensors(cfg.subtree...)
+	}
+
+	if safetensors.IsSafetensors(r, size) {
+		all, err := safetensors.LoadReader(r, size)
+		if err != nil {
+			return nil, err
+		}
+		if len(cfg.subtree) == 0 {
+			return all, nil
+		}
+		prefix := strings.Join(cfg.subtree, ".") + "."
+		sub := make(map[string]*tensor.Dense)
+		for k, v := range all {
+			if rest, ok := strings.CutPrefix(k, prefix); ok {
+				sub[rest] = v
+			}
+		}
+		if len(sub) == 0 {
+			return nil, fmt.Errorf("weights: safetensors subtree %q not found", strings.Join(cfg.subtree, "."))
+		}
+		return sub, nil
 	}
 
 	return nil, fmt.Errorf("weights: unsupported weight file format (magic %x)", magic)

@@ -612,3 +612,151 @@ func TestFP16AttnVScaleAndTmpU16Pool(t *testing.T) {
 	require.Len(t, *b2, 180)
 	qTmpU16Pools[idx2].Put(b2)
 }
+
+func TestQGroupedConv2d(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	mk := func(shape ...int) *tensor.Dense {
+		n := 1
+		for _, d := range shape {
+			n *= d
+		}
+		buf := make([]float32, n)
+		for i := range buf {
+			buf[i] = (rng.Float32()*2 - 1) * 0.5
+		}
+		return tensor.New(tensor.WithShape(shape...), tensor.WithBacking(buf))
+	}
+
+	// Validation for groups < 1, bad shapes/divisibility/NaN/bias, negative-scale ReLU guard, and groups == 1 equivalence.
+	_, err := PackQGroupedWeights(mk(8, 8, 3, 3), mk(8), 0)
+	require.Error(t, err)
+	_, err = PackQGroupedWeights(mk(8, 8, 3, 3), mk(8), -2)
+	require.Error(t, err)
+	_, err = PackQGroupedWeights(mk(30, 8, 3, 3), mk(30), 4) // oc not divisible by groups
+	require.Error(t, err)
+	_, err = PackQGroupedWeights(mk(8, 8, 3), mk(8), 2) // non-4D weights
+	require.Error(t, err)
+	_, err = PackQGroupedWeights(mk(8, 8, 3, 3), mk(4), 2) // wrong bias length
+	require.Error(t, err)
+	nanW := mk(8, 4, 3, 3)
+	nanW.Float32s()[0] = float32(math.NaN())
+	_, err = PackQGroupedWeights(nanW, mk(8), 2)
+	require.Error(t, err)
+
+	// Negative per-channel output scale must reject fused ReLU and AddReLU.
+	{
+		qwNeg, err := PackQGroupedWeights(mk(16, 4, 3, 3), mk(16), 2)
+		require.NoError(t, err)
+		negScale := tensor.New(tensor.WithShape(16), tensor.WithBacking([]float32{-1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}))
+		qwNeg, err = qwNeg.WithOutputScale(negScale)
+		require.NoError(t, err)
+		mNeg := NewEagerMachine(EvalMode())
+		gNeg := mNeg.Graph()
+		imNeg := NodeFromAny(gNeg, mk(1, 8, 6, 6))
+		resNeg := NodeFromAny(gNeg, mk(1, 16, 6, 6))
+		_, err = QConv2d(imNeg, qwNeg, []int{1, 1}, []int{1, 1}, nil, true)
+		require.Error(t, err)
+		_, err = QConv2dAddReLU(imNeg, resNeg, qwNeg, []int{1, 1}, []int{1, 1}, nil)
+		require.Error(t, err)
+	}
+
+	w1, b1 := mk(16, 8, 3, 3), mk(16)
+	qw1a, err := PackQWeights(w1, b1)
+	require.NoError(t, err)
+	qw1b, err := PackQGroupedWeights(w1, b1, 1)
+	require.NoError(t, err)
+	im1 := mk(1, 8, 6, 6)
+	m1 := NewEagerMachine(EvalMode())
+	g1 := m1.Graph()
+	y1a, err := QConv2d(NodeFromAny(g1, im1), qw1a, []int{1, 1}, []int{1, 1}, nil, false)
+	require.NoError(t, err)
+	y1b, err := QConv2d(NodeFromAny(g1, im1), qw1b, []int{1, 1}, []int{1, 1}, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, y1a.Value().(*tensor.Dense).Float32s(), y1b.Value().(*tensor.Dense).Float32s())
+
+	for _, tc := range []struct {
+		name         string
+		n, ic, oc, g int
+		h, w, kh, kw int
+		pad, stride  []int
+		relu         bool
+		addRes       bool
+		scaleOut     bool
+		forceStrips  bool
+	}{
+		{"g4_3x3", 1, 64, 64, 4, 8, 32, 3, 3, []int{1, 1}, []int{1, 1}, false, false, false, false},
+		{"g8_5x5_relu", 2, 128, 128, 8, 6, 16, 5, 5, []int{2, 2}, []int{1, 1}, true, false, false, false},
+		{"g4_3x3_add_relu", 1, 32, 32, 4, 8, 16, 3, 3, []int{1, 1}, []int{1, 1}, true, true, false, false},
+		{"g4_3x3_scale", 1, 32, 32, 4, 6, 12, 3, 3, []int{1, 1}, []int{1, 1}, false, false, true, false},
+		{"g4_3x3_strips", 1, 32, 32, 4, 12, 16, 3, 3, []int{1, 1}, []int{1, 1}, false, true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.forceStrips {
+				old := qConvMaxColsBytes
+				qConvMaxColsBytes = 4096
+				defer func() { qConvMaxColsBytes = old }()
+			}
+			im := mk(tc.n, tc.ic, tc.h, tc.w)
+			wt := mk(tc.oc, tc.ic/tc.g, tc.kh, tc.kw)
+			bi := mk(tc.oc)
+
+			m := NewEagerMachine(EvalMode())
+			g := m.Graph()
+			var ref *Node
+			var res *tensor.Dense
+			var err error
+			if tc.addRes {
+				res = mk(tc.n, tc.oc, tc.h, tc.w)
+				c, cErr := GroupedConv2d(NodeFromAny(g, im), NodeFromAny(g, wt), NodeFromAny(g, bi), tc.pad, tc.stride, nil, tc.g)
+				require.NoError(t, cErr)
+				ref, err = AddReLU(c, NodeFromAny(g, res))
+			} else if tc.relu {
+				ref, err = GroupedConv2dReLU(NodeFromAny(g, im), NodeFromAny(g, wt), NodeFromAny(g, bi), tc.pad, tc.stride, nil, tc.g)
+			} else {
+				ref, err = GroupedConv2d(NodeFromAny(g, im), NodeFromAny(g, wt), NodeFromAny(g, bi), tc.pad, tc.stride, nil, tc.g)
+			}
+			require.NoError(t, err)
+			want := ref.Value().(*tensor.Dense).Clone().(*tensor.Dense)
+
+			qw, err := PackQGroupedWeights(wt, bi, tc.g)
+			require.NoError(t, err)
+			if tc.scaleOut {
+				sc := mk(tc.oc)
+				qw, err = qw.WithOutputScale(sc)
+				require.NoError(t, err)
+				// Scale want per output channel to match.
+				wData := want.Float32s()
+				scData := sc.Float32s()
+				plane := tc.h * tc.w
+				for biIdx := 0; biIdx < tc.n; biIdx++ {
+					for o := 0; o < tc.oc; o++ {
+						base := (biIdx*tc.oc + o) * plane
+						for p := 0; p < plane; p++ {
+							wData[base+p] *= scData[o]
+						}
+					}
+				}
+			}
+
+			var gotNode *Node
+			if tc.addRes {
+				gotNode, err = QConv2dAddReLU(NodeFromAny(g, im), NodeFromAny(g, res), qw, tc.pad, tc.stride, nil)
+			} else {
+				gotNode, err = QConv2d(NodeFromAny(g, im), qw, tc.pad, tc.stride, nil, tc.relu)
+			}
+			require.NoError(t, err)
+			got := gotNode.Value().(*tensor.Dense)
+			require.Equal(t, want.Shape(), got.Shape())
+
+			wSlice, gSlice := want.Float32s(), got.Float32s()
+			var diffSq, normSq float64
+			for i := range wSlice {
+				d := float64(wSlice[i] - gSlice[i])
+				diffSq += d * d
+				normSq += float64(wSlice[i]) * float64(wSlice[i])
+			}
+			relErr := math.Sqrt(diffSq) / (math.Sqrt(normSq) + 1e-12)
+			require.Less(t, relErr, 0.025, "grouped QConv2d relative error too high: %v", relErr)
+		})
+	}
+}

@@ -46,6 +46,42 @@ func geluDiff(n int, out, x, g *float32) {
 	}
 }
 
+func silu(n int, out, x *float32) {
+	dst := unsafe.Slice(out, n)
+	for i, v := range unsafe.Slice(x, n) {
+		vf := float64(v)
+		var sig float64
+		if vf >= 0 {
+			sig = 1.0 / (1.0 + math.Exp(-vf))
+		} else {
+			e := math.Exp(vf)
+			sig = e / (1.0 + e)
+		}
+		dst[i] = float32(vf * sig)
+	}
+}
+
+func siluDiff(n int, out, x, g *float32) {
+	dst, grad := unsafe.Slice(out, n), unsafe.Slice(g, n)
+	for i, v := range unsafe.Slice(x, n) {
+		vf := float64(v)
+		var sig float64
+		if vf >= 0 {
+			sig = 1.0 / (1.0 + math.Exp(-vf))
+		} else {
+			e := math.Exp(vf)
+			sig = e / (1.0 + e)
+		}
+		clamped := vf
+		if clamped > 87 {
+			clamped = 87
+		} else if clamped < -87 {
+			clamped = -87
+		}
+		dst[i] = float32(float64(grad[i]) * sig * (1.0 + clamped*(1.0-sig)))
+	}
+}
+
 func dots8(h, n int, pa *float32, strideA int, pb *float32, strideB int, sums *[8]float32) {
 	a, b := unsafe.Slice(pa, (h-1)*strideA+n+7), unsafe.Slice(pb, (h-1)*strideB+n)
 	*sums = [8]float32{}
