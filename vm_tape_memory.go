@@ -37,12 +37,14 @@ func WithMemoryReuse(keep ...*Node) VMOpt {
 	return f
 }
 
-// WithResultReuse is an option for *tapeMachine only, in addition to WithMemoryReuse. It lets a run write to the memory of the
-// results of the previous one, including those of the nodes passed to WithMemoryReuse. To use a result for longer, copy it.
+// WithResultReuse is an option for *tapeMachine only. It enables WithMemoryReuse and lets a run write to the memory of the
+// previous run's results for the nodes passed to WithMemoryReuse (inputs, constants, scalars, watched nodes, input gradients,
+// and unlisted results are unaffected). To keep a result across runs—or before feeding it back into an input via Let—copy it.
 func WithResultReuse() VMOpt {
 	f := func(m VM) {
 		switch v := m.(type) {
 		case *tapeMachine:
+			v.reuseMem = true
 			v.reuseResults = true
 		default:
 			panic(nyi("WithResultReuse", v))
@@ -270,7 +272,7 @@ func newMemReuse(m *tapeMachine) *memReuse {
 			continue
 		}
 		w := instr.writes().id
-		if offered[w] || writers[w] != 1 || shared[find(w)] {
+		if w < 0 || offered[w] || writers[w] != 1 || shared[find(w)] {
 			continue
 		}
 		n := m.nodeFromInstr(instr)

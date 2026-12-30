@@ -606,7 +606,27 @@ func TestWithResultReuse(t *testing.T) {
 			m.Reset()
 		}
 		require.NoError(t, m.Close())
+		for _, b := range m.mem.blocks {
+			require.False(t, b.data.IsValid(), "block backing should be released after Close")
+		}
+		for _, o := range m.mem.offers {
+			require.Nil(t, o.value, "offer cached value should be cleared after Close")
+		}
+		// Running again after Close reallocates cleanly.
+		require.NoError(t, m.RunAll())
+		require.Equal(t, []float64{9, 36, 81}, early.Value().Data())
+		require.NoError(t, m.Close())
 	}
+
+	// WithResultReuse alone enables memory reuse rather than acting as a silent no-op.
+	g := NewGraph()
+	x := NewVector(g, Float64, WithName("x"), WithShape(3), WithValue(tensor.New(tensor.WithBacking([]float64{1, 2, 3}))))
+	out := Must(Add(Must(Square(x)), x))
+	m := NewTapeMachine(g, WithResultReuse())
+	defer m.Close()
+	require.NotNil(t, m.mem)
+	require.NoError(t, m.RunAll())
+	require.Equal(t, []float64{2, 6, 12}, out.Value().Data())
 }
 
 // Sums, maxima and sizes never share memory with the input, so they don't keep it from being reused.
@@ -728,4 +748,43 @@ func TestWithMemoryReuse_changedSlice(t *testing.T) {
 		}
 		require.NoError(t, m.Close())
 	}
+
+	// Growing the slice on the same machine must resize maxPoolOp.mask instead of panicking.
+	g := NewGraph()
+	x := NodeFromAny(g, tensor.New(tensor.WithShape(6, 1, 2, 2), tensor.WithBacking(tensor.Range(Float32, 0, 24))), WithName("x"))
+	slice := Must(Slice(x, S(0, 2)))
+	pool := Must(MaxPool2D(slice, tensor.Shape{2, 2}, []int{0, 0}, []int{1, 1}))
+	out := Must(Square(pool))
+	m := NewTapeMachine(g, WithMemoryReuse(out))
+	defer m.Close()
+	for _, size := range []int{2, 6} {
+		require.NoError(t, UnsafeLet(slice, S(0, size)))
+		require.NoError(t, m.RunAll())
+		var want []float32
+		for j := 0; j < size; j++ {
+			f := float32(4*j + 3)
+			want = append(want, f*f)
+		}
+		require.Equal(t, want, out.Value().Data(), "size %d", size)
+		m.Reset()
+	}
+}
+
+func TestMaxPoolOp_UsePreallocDoChecks(t *testing.T) {
+	op := newMaxPoolOp(tensor.Shape{2, 1, 2, 2}, tensor.Shape{2, 2}, []int{0, 0}, []int{1, 1})
+	in := tensor.New(tensor.WithShape(2, 1, 2, 2), tensor.WithBacking(tensor.Range(Float32, 0, 8)))
+
+	wrongShape := tensor.New(tensor.WithShape(3, 1, 1, 1), tensor.Of(Float32))
+	_, err := op.UsePreallocDo(wrongShape, in)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "Expected prealloc to have shape")
+
+	wrongDtype := tensor.New(tensor.WithShape(2, 1, 1, 1), tensor.Of(Float64))
+	_, err = op.UsePreallocDo(wrongDtype, in)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "Expected prealloc to have dtype")
+
+	intIn := tensor.New(tensor.WithShape(2, 1, 2, 2), tensor.WithBacking(tensor.Range(Int32, 0, 8)))
+	_, err = op.Do(intIn)
+	require.Error(t, err)
 }

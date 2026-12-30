@@ -594,7 +594,9 @@ func (m *EagerMachine) borrowNoGrad(dt tensor.Dtype, shape tensor.Shape) Value {
 // EagerMachine's NoGrad and Backward buffer reuse pools and the tape machine's
 // WithMemoryReuse for custom ops.
 //
-// UsePreallocDo has to overwrite everything in prealloc, whatever it contained.
+// UsePreallocDo has to overwrite everything in prealloc, whatever it contained,
+// and must return an error if prealloc's shape or dtype does not match the
+// result so the VM can fall back to Do.
 // The op must not hold on to prealloc, to its inputs, or to the result of Do or
 // UsePreallocDo, because their memory is used again for other results, also in
 // later runs.
