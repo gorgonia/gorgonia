@@ -109,6 +109,110 @@ func TestGELU(t *testing.T) {
 	}
 }
 
+func TestSiLU(t *testing.T) {
+	var x []float32
+	for v := float32(-30); v <= 30; v += 0.0037 {
+		x = append(x, v)
+	}
+	x = append(x, 0, float32(math.Copysign(0, -1)), 100, -100, 1e10, -1e10, 1e-30, 3e38, -3e38)
+	g, out, diff := make([]float32, len(x)), make([]float32, len(x)), make([]float32, len(x))
+	for i := range g {
+		g[i] = float32((i%7)-3) * 0.75
+	}
+	SiLU(out, x)
+	SiLUDiff(diff, x, g)
+	refSiLU := func(v float32) (val, d float64) {
+		vf := float64(v)
+		sig := 1.0 / (1.0 + math.Exp(-vf))
+		if vf < 0 {
+			e := math.Exp(vf)
+			sig = e / (1.0 + e)
+		}
+		clamped := vf
+		if clamped > 87 {
+			clamped = 87
+		} else if clamped < -87 {
+			clamped = -87
+		}
+		return vf * sig, sig * (1 + clamped*(1-sig))
+	}
+	for i, v := range x {
+		want, wantD := refSiLU(v)
+		if math.Abs(float64(out[i])-want) > 3e-7*math.Max(1, math.Abs(want)) {
+			t.Errorf("SiLU(%v): want %v, got %v", v, want, out[i])
+		}
+		wantDiff := float64(g[i]) * wantD
+		if math.Abs(float64(diff[i])-wantDiff) > 1e-6*math.Max(1, math.Abs(wantDiff)) {
+			t.Errorf("SiLUDiff(%v, g=%v): want %v, got %v", v, g[i], wantDiff, diff[i])
+		}
+	}
+
+	// Length sweep including n=0..3 (tail-only path) and non-multiples of 4 with sentinel guard.
+	r := rand.New(rand.NewSource(7))
+	for n := 0; n <= 17; n++ {
+		in := random(r, n)
+		gr := random(r, n)
+		o := make([]float32, n+3)
+		d := make([]float32, n+3)
+		for i := range o {
+			o[i], d[i] = -99, -99
+		}
+		SiLU(o[:n], in)
+		SiLUDiff(d[:n], in, gr)
+		for i, v := range in {
+			want, wantD := refSiLU(v)
+			if math.Abs(float64(o[i])-want) > 3e-7*math.Max(1, math.Abs(want)) {
+				t.Fatalf("n=%d i=%d SiLU(%v): want %v, got %v", n, i, v, want, o[i])
+			}
+			if math.Abs(float64(d[i])-float64(gr[i])*wantD) > 1e-6*math.Max(1, math.Abs(float64(gr[i])*wantD)) {
+				t.Fatalf("n=%d i=%d SiLUDiff(%v): want %v, got %v", n, i, v, float64(gr[i])*wantD, d[i])
+			}
+		}
+		for i := n; i < len(o); i++ {
+			if o[i] != -99 || d[i] != -99 {
+				t.Fatalf("n=%d wrote past end at %d", n, i)
+			}
+		}
+	}
+
+	// NaN, +Inf, -Inf at every lane position in [0..3] for both SiLU and SiLUDiff.
+	nan := float32(math.NaN())
+	posInf, negInf := float32(math.Inf(1)), float32(math.Inf(-1))
+	for pos := 0; pos < 4; pos++ {
+		in := []float32{1, -1, 0.5, -0.5}
+		gr := []float32{1.5, -2.0, 0.5, 3.0}
+		outS, outD := make([]float32, 4), make([]float32, 4)
+
+		in[pos] = nan
+		SiLU(outS, in)
+		SiLUDiff(outD, in, gr)
+		if !math.IsNaN(float64(outS[pos])) || !math.IsNaN(float64(outD[pos])) {
+			t.Errorf("pos=%d NaN: SiLU=%v SiLUDiff=%v", pos, outS[pos], outD[pos])
+		}
+
+		in[pos] = posInf
+		SiLU(outS, in)
+		SiLUDiff(outD, in, gr)
+		if !math.IsInf(float64(outS[pos]), 1) {
+			t.Errorf("pos=%d +Inf SiLU=%v, want +Inf", pos, outS[pos])
+		}
+		if math.Abs(float64(outD[pos])-float64(gr[pos])) > 1e-6 {
+			t.Errorf("pos=%d +Inf SiLUDiff=%v, want %v", pos, outD[pos], gr[pos])
+		}
+
+		in[pos] = negInf
+		SiLU(outS, in)
+		SiLUDiff(outD, in, gr)
+		// IEEE 754: (-Inf) * sigmoid(-Inf) = (-Inf) * 0 = NaN (matches PyTorch F.silu)
+		if !math.IsNaN(float64(outS[pos])) {
+			t.Errorf("pos=%d -Inf SiLU=%v, want NaN", pos, outS[pos])
+		}
+		if outD[pos] != 0 {
+			t.Errorf("pos=%d -Inf SiLUDiff=%v, want 0", pos, outD[pos])
+		}
+	}
+}
+
 func TestReLU(t *testing.T) {
 	r := rand.New(rand.NewSource(1))
 	for n := 0; n < 70; n++ {

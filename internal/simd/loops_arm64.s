@@ -1322,3 +1322,91 @@ dw4p_rx:
 	SUBS $16, R0
 	BNE  dw4p_loop
 	RET
+
+// SIGMOID_V0 computes V7 = sigmoid(V0) using smConst<> loaded into V24..V31, V14, V15 and zero in V20.
+// Clobbers V1..V6, V8. Preserves V0.
+#define SIGMOID_V0 \
+	FABS(0, 1); \
+	FSUB(1, 20, 1); \
+	FCMGT(1, 24, 8); \
+	FMAX(24, 1, 1); \
+	FMUL(25, 1, 2); \
+	FRINTN(2, 2); \
+	FMLS(26, 2, 1); \
+	FMLS(27, 2, 1); \
+	VORR V14.B16, V14.B16, V3.B16; \
+	FMLA(1, 15, 3); \
+	VORR V31.B16, V31.B16, V4.B16; \
+	FMLA(1, 3, 4); \
+	VORR V30.B16, V30.B16, V3.B16; \
+	FMLA(1, 4, 3); \
+	VORR V29.B16, V29.B16, V4.B16; \
+	FMLA(1, 3, 4); \
+	VORR V28.B16, V28.B16, V3.B16; \
+	FMLA(1, 4, 3); \
+	VORR V28.B16, V28.B16, V4.B16; \
+	FMLA(1, 3, 4); \
+	FCVTNS(2, 2); \
+	VSHL $23, V2.S4, V2.S4; \
+	VADD V2.S4, V4.S4, V4.S4; \
+	VBIC(8, 4, 4); \
+	FADD(28, 4, 5); \
+	FDIV(5, 28, 5); \
+	FMUL(4, 5, 6); \
+	SIGN(0, 7); \
+	VBSL V5.B16, V6.B16, V7.B16
+
+#define LOAD_SMCONST \
+	MOVD    $smConst<>(SB), R5; \
+	VLD1R.P 4(R5), [V24.S4]; \
+	VLD1R.P 4(R5), [V25.S4]; \
+	VLD1R.P 4(R5), [V26.S4]; \
+	VLD1R.P 4(R5), [V27.S4]; \
+	VLD1R.P 4(R5), [V28.S4]; \
+	VLD1R.P 4(R5), [V29.S4]; \
+	VLD1R.P 4(R5), [V30.S4]; \
+	VLD1R.P 4(R5), [V31.S4]; \
+	VLD1R.P 4(R5), [V14.S4]; \
+	VLD1R.P 4(R5), [V15.S4]; \
+	VEOR    V20.B16, V20.B16, V20.B16
+
+// func silu(n int, out, x *float32)
+TEXT ·silu(SB), NOSPLIT, $0-24
+	MOVD n+0(FP), R0
+	MOVD out+8(FP), R1
+	MOVD x+16(FP), R2
+	LOAD_SMCONST
+
+silu_loop:
+	VLD1.P 16(R2), [V0.S4]
+	SIGMOID_V0
+	FMUL(0, 7, 7)
+	VST1.P [V7.S4], 16(R1)
+	SUBS $4, R0
+	BNE  silu_loop
+	RET
+
+// func siluDiff(n int, out, x, grad *float32)
+TEXT ·siluDiff(SB), NOSPLIT, $0-32
+	MOVD n+0(FP), R0
+	MOVD out+8(FP), R1
+	MOVD x+16(FP), R2
+	MOVD grad+24(FP), R3
+	LOAD_SMCONST
+	FSUB(24, 20, 21) // V21 = +87.0
+
+siludiff_loop:
+	VLD1.P 16(R2), [V0.S4]
+	SIGMOID_V0
+	FSUB(7, 28, 8)   // V8 = 1 - sigmoid(x)
+	FMAX(24, 0, 1)
+	FMIN(21, 1, 1)   // V1 = clamp(x, -87, 87)
+	VORR V28.B16, V28.B16, V9.B16
+	FMLA(1, 8, 9)    // V9 = 1 + clamp(x)*(1 - sigmoid(x))
+	FMUL(7, 9, 7)    // V7 = sigmoid(x) * V9
+	VLD1.P 16(R3), [V1.S4]
+	FMUL(1, 7, 7)
+	VST1.P [V7.S4], 16(R1)
+	SUBS $4, R0
+	BNE  siludiff_loop
+	RET

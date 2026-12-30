@@ -23,6 +23,16 @@ func gelu(n int, out, x *float32)
 //go:noescape
 func geluDiff(n int, out, x, grad *float32)
 
+// silu needs n to be a positive multiple of 4.
+//
+//go:noescape
+func silu(n int, out, x *float32)
+
+// siluDiff needs n to be a positive multiple of 4.
+//
+//go:noescape
+func siluDiff(n int, out, x, grad *float32)
+
 // dots8 needs h to be positive, and n to be a positive multiple of 4.
 //
 //go:noescape

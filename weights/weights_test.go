@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -163,5 +165,42 @@ func TestLoad_UnsupportedFormat(t *testing.T) {
 	p := filepath.Join(dir, "bad.bin")
 	require.NoError(t, os.WriteFile(p, []byte("hello world"), 0o600))
 	_, err := Load(p)
+	require.Error(t, err)
+}
+
+func TestLoadSafetensorsAndSubtree(t *testing.T) {
+	var data bytes.Buffer
+	for _, v := range []float32{1.5, -2.5, 3.0} {
+		_ = binary.Write(&data, binary.LittleEndian, math.Float32bits(v))
+	}
+	for _, v := range []float32{4.0, 5.0} {
+		_ = binary.Write(&data, binary.LittleEndian, math.Float32bits(v))
+	}
+	hdr := map[string]any{
+		"model.layer.weight": map[string]any{"dtype": "F32", "shape": []int{3}, "data_offsets": []int64{0, 12}},
+		"other.bias":         map[string]any{"dtype": "F32", "shape": []int{2}, "data_offsets": []int64{12, 20}},
+	}
+	hdrBytes, err := json.Marshal(hdr)
+	require.NoError(t, err)
+	var raw bytes.Buffer
+	_ = binary.Write(&raw, binary.LittleEndian, uint64(len(hdrBytes)))
+	raw.Write(hdrBytes)
+	raw.Write(data.Bytes())
+
+	// Use a generic .bin extension to prove magic-byte dispatch works.
+	p := filepath.Join(t.TempDir(), "model.bin")
+	require.NoError(t, os.WriteFile(p, raw.Bytes(), 0o600))
+
+	all, err := Load(p)
+	require.NoError(t, err)
+	require.Len(t, all, 2)
+	assert.Equal(t, []float32{1.5, -2.5, 3.0}, all["model.layer.weight"].Float32s())
+
+	sub, err := Load(p, WithSubtree("model", "layer"))
+	require.NoError(t, err)
+	require.Len(t, sub, 1)
+	assert.Equal(t, []float32{1.5, -2.5, 3.0}, sub["weight"].Float32s())
+
+	_, err = Load(p, WithSubtree("missing"))
 	require.Error(t, err)
 }
