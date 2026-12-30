@@ -13,7 +13,7 @@ import (
 //
 // The shape of w is (outputs, inputs), like in PyTorch. bias is a vector with an element for each output, or nil. It runs on the CPU only.
 func Linear(x, w, bias *Node) (*Node, error) {
-	op := linearOp{d: x.Dims(), bias: bias != nil}
+	op := linearOp{d: x.Dims(), bias: bias != nil, serial: isSerialNode(x)}
 	if bias == nil {
 		return ApplyOp(op, x, w)
 	}
@@ -21,8 +21,9 @@ func Linear(x, w, bias *Node) (*Node, error) {
 }
 
 type linearOp struct {
-	d    int
-	bias bool
+	d      int
+	bias   bool
+	serial bool
 }
 
 func (op linearOp) Arity() int {
@@ -62,8 +63,8 @@ func (op linearOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, input
 
 func (op linearOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	return doKernel(op, prealloc, inputs,
-		func(out []float32, in []*tensor.Dense) { linear(out, in) },
-		func(out []float64, in []*tensor.Dense) { linear(out, in) })
+		func(out []float32, in []*tensor.Dense) { linear(out, in, op.serial) },
+		func(out []float64, in []*tensor.Dense) { linear(out, in, op.serial) })
 }
 
 func (op linearOp) ownsResult()           {}
@@ -150,7 +151,7 @@ func (op linearDiffOp) SymDiff(_ Nodes, _, _ *Node) (Nodes, error) {
 	return nil, nyi("SymDiff", op)
 }
 
-func linear[T float](out []T, in []*tensor.Dense) {
+func linear[T float](out []T, in []*tensor.Dense, serial bool) {
 	x, w := elemsOf[T](in[0]), elemsOf[T](in[1])
 	no, ni := in[1].Shape()[0], in[1].Shape()[1]
 	if no == 0 || len(out) == 0 {
@@ -164,7 +165,7 @@ func linear[T float](out []T, in []*tensor.Dense) {
 	if len(in) == 3 {
 		bias := elemsOf[T](in[2])
 		beta = 1
-		parallelFor(n, grainOf(no/4), func(from, to int) {
+		opPar(serial)(n, grainOf(no/4), func(from, to int) {
 			for i := from; i < to; i++ {
 				copy(chunk(out, i, no), bias)
 			}

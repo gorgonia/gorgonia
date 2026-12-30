@@ -61,6 +61,25 @@ func EvalMode() VMOpt {
 	}
 }
 
+// WithSerialOps disables intra-op parallelFor and quantized GEMM thread
+// dispatch on an EagerMachine (covering QLinear, QConv2d, QMultiHeadAttention,
+// MultiHeadAttention, GroupedConv2d, DepthwiseConv2dBHWC, Linear bias fill,
+// RMSNorm, LayerNorm, GELU, SiLU, Rectify, and AddReLU). Callers that already
+// parallelize across independent worker goroutines can use this option to avoid
+// nested worker-pool contention and goroutine oversubscription. Concurrency
+// inside external BLAS GEMM calls remains governed by the configured BLAS
+// implementation.
+func WithSerialOps() VMOpt {
+	return func(m VM) {
+		switch v := m.(type) {
+		case *EagerMachine:
+			v.serialOps = true
+		default:
+			panic(nyi("WithSerialOps", v))
+		}
+	}
+}
+
 // WithLogger creates a VM with the supplied logger.
 func WithLogger(logger *log.Logger) VMOpt {
 	f := func(m VM) {

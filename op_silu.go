@@ -12,9 +12,9 @@ import (
 
 // SiLU performs a pointwise x·σ(x) = x / (1 + exp(-x)) (also known as Swish).
 // It runs on the CPU only.
-func SiLU(x *Node) (*Node, error) { return ApplyOp(siluOp{}, x) }
+func SiLU(x *Node) (*Node, error) { return ApplyOp(siluOp{serial: isSerialNode(x)}, x) }
 
-type siluOp struct{}
+type siluOp struct{ serial bool }
 
 func (op siluOp) Arity() int { return 1 }
 
@@ -37,11 +37,11 @@ func (op siluOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	return doKernel(op, prealloc, inputs,
 		func(out []float32, in []*tensor.Dense) {
 			x := in[0].Float32s()
-			parallelFor(len(x), 4096, func(from, to int) { simd.SiLU(out[from:to], x[from:to]) })
+			opPar(op.serial)(len(x), 4096, func(from, to int) { simd.SiLU(out[from:to], x[from:to]) })
 		},
 		func(out []float64, in []*tensor.Dense) {
 			x := in[0].Float64s()
-			parallelFor(len(x), 2048, func(from, to int) {
+			opPar(op.serial)(len(x), 2048, func(from, to int) {
 				for i := from; i < to; i++ {
 					out[i] = x[i] * sigmoidF64(x[i])
 				}

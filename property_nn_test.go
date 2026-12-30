@@ -804,9 +804,9 @@ func checkEagerReleaseProperty(t testing.TB, data []byte) {
 		if viewNode != nil {
 			checkSliceCloseF32(t, "eager_release.sibling_view", wantView, viewNode.Value().(*tensor.Dense).Float32s(), 0, 0)
 		}
-		if len(mPool.origF32) != 0 || len(mPool.origF64) != 0 || len(mPool.owned) != 0 || len(mPool.aliasCount) != 0 {
-			t.Fatalf("tracking maps leaked after NoGrad exit: origF32=%d origF64=%d owned=%d alias=%d",
-				len(mPool.origF32), len(mPool.origF64), len(mPool.owned), len(mPool.aliasCount))
+		if len(mPool.owned) != 0 || len(mPool.aliasCount) != 0 {
+			t.Fatalf("tracking maps leaked after NoGrad exit: owned=%d alias=%d",
+				len(mPool.owned), len(mPool.aliasCount))
 		}
 	}
 }

@@ -333,30 +333,49 @@ func GemmPackedTransOutPerColPar(pw *PackedWeights, b []int8, ldb int, transB bo
 	if n > 0 && len(bScales) < n {
 		panic("qgemm: bScales length < n")
 	}
-	gemmPackedImpl(pw, b, ldb, transB, 1, bScales, n, c, ldc, true, nil, 0, relu, par)
+	gemmPackedImpl(pw, b, ldb, transB, 1, bScales, n, c, ldc, true, nil, 0, relu, par, false)
+}
+
+// GemmPackedTransOutPerColSerial is like GemmPackedTransOutPerColPar but runs
+// strictly single-threaded without spawning goroutines or waking a worker pool.
+func GemmPackedTransOutPerColSerial(pw *PackedWeights, b []int8, ldb int, transB bool, bScales []float32, n int, c []float32, ldc int, relu bool) {
+	if n > 0 && len(bScales) < n {
+		panic("qgemm: bScales length < n")
+	}
+	gemmPackedImpl(pw, b, ldb, transB, 1, bScales, n, c, ldc, true, nil, 0, relu, nil, true)
 }
 
 // GemmPackedPar is like GemmPacked, dispatching parallel work via par when non-nil
 // (allowing callers such as gorgonia to reuse their persistent worker pool with
 // zero goroutine creation overhead).
 func GemmPackedPar(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, n int, c []float32, ldc int, relu bool, par func(n, grain int, fn func(from, to int))) {
-	gemmPackedImpl(pw, b, ldb, transB, bScale, nil, n, c, ldc, false, nil, 0, relu, par)
+	gemmPackedImpl(pw, b, ldb, transB, bScale, nil, n, c, ldc, false, nil, 0, relu, par, false)
+}
+
+// GemmPackedSerial is like GemmPacked but runs strictly single-threaded.
+func GemmPackedSerial(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, n int, c []float32, ldc int, relu bool) {
+	gemmPackedImpl(pw, b, ldb, transB, bScale, nil, n, c, ldc, false, nil, 0, relu, nil, true)
 }
 
 // GemmPackedTransOutPar computes C[N, M] = (dequant(W[M, K] * B[K, N]) + bias)^T
 // directly in transposed [N, M] row-major layout (row stride ldc >= M) without
 // allocating an intermediate [M, N] buffer or running a post-GEMM transpose.
 func GemmPackedTransOutPar(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, n int, c []float32, ldc int, relu bool, par func(n, grain int, fn func(from, to int))) {
-	gemmPackedImpl(pw, b, ldb, transB, bScale, nil, n, c, ldc, true, nil, 0, relu, par)
+	gemmPackedImpl(pw, b, ldb, transB, bScale, nil, n, c, ldc, true, nil, 0, relu, par, false)
 }
 
 // GemmPackedAddReLUPar computes C[M, N] = ReLU(dequant(W[M, K] * B[K, N]) + bias + res[M, N])
 // in a single fused pass without allocating or writing an intermediate conv output.
 func GemmPackedAddReLUPar(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, n int, c []float32, ldc int, res []float32, ldres int, par func(n, grain int, fn func(from, to int))) {
-	gemmPackedImpl(pw, b, ldb, transB, bScale, nil, n, c, ldc, false, res, ldres, true, par)
+	gemmPackedImpl(pw, b, ldb, transB, bScale, nil, n, c, ldc, false, res, ldres, true, par, false)
 }
 
-func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, bScales []float32, n int, c []float32, ldc int, transOut bool, res []float32, ldres int, relu bool, par func(n, grain int, fn func(from, to int))) {
+// GemmPackedAddReLUSerial is like GemmPackedAddReLUPar but runs strictly single-threaded.
+func GemmPackedAddReLUSerial(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, n int, c []float32, ldc int, res []float32, ldres int) {
+	gemmPackedImpl(pw, b, ldb, transB, bScale, nil, n, c, ldc, false, res, ldres, true, nil, true)
+}
+
+func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale float32, bScales []float32, n int, c []float32, ldc int, transOut bool, res []float32, ldres int, relu bool, par func(n, grain int, fn func(from, to int)), serial bool) {
 	m, k := pw.M, pw.K
 	if m <= 0 || n <= 0 {
 		return
@@ -440,8 +459,75 @@ func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale fl
 		reluFlag = 1
 	}
 
+	kPad := pw.KPad
+	k4Total := kPad / 4
+
+	// Fast matrix-vector path for n == 1 (e.g. autoregressive decoding): avoids
+	// 12-column panel packing, 11 wasted columns of SDOT work, and worker-pool
+	// wakeup latency on small vectors.
+	if n == 1 && !hasRes {
+		cs := float32(1.0)
+		if perCol {
+			cs = bScales[0]
+		}
+		var bVec []int8
+		var bBuf *[]int8
+		var bIdx int
+		if transB && k == kPad && len(b) >= kPad {
+			bVec = b[:kPad]
+		} else {
+			bBuf, bIdx = borrowI8(kPad)
+			bVec = *bBuf
+			if transB {
+				copy(bVec[:k], b[:k])
+			} else {
+				for p := 0; p < k; p++ {
+					bVec[p] = b[p*ldb]
+				}
+			}
+			clear(bVec[k:kPad])
+		}
+		mTiles := (m + mr - 1) / mr
+		runGemv := func(tFrom, tTo int) {
+			var tmp [mr]float32
+			for t := tFrom; t < tTo; t++ {
+				i := t * mr
+				pa := &pw.Data[t*mr*kPad]
+				h := min(mr, m-i)
+				if transOut {
+					if h == mr {
+						kernI8Gemv(k4Total, pa, &bVec[0], &c[i], &rScales[i], &pw.Bias[i], &cs, reluFlag)
+						continue
+					}
+					kernI8Gemv(k4Total, pa, &bVec[0], &tmp[0], &rScales[i], &pw.Bias[i], &cs, reluFlag)
+					copy(c[i:i+h], tmp[:h])
+				} else {
+					kernI8Gemv(k4Total, pa, &bVec[0], &tmp[0], &rScales[i], &pw.Bias[i], &cs, reluFlag)
+					for y := 0; y < h; y++ {
+						c[(i+y)*ldc] = tmp[y]
+					}
+				}
+			}
+		}
+		gemvProcs := 1
+		if !serial && m*k >= 1<<19 {
+			gemvProcs = runtime.GOMAXPROCS(0)
+		}
+		if gemvProcs <= 1 || mTiles <= 4 {
+			runGemv(0, mTiles)
+		} else if par != nil {
+			par(mTiles, max(4, mTiles/(4*gemvProcs)), runGemv)
+		} else {
+			runParallel(gemvProcs, mTiles, max(4, mTiles/(4*gemvProcs)), runGemv)
+		}
+		if bBuf != nil {
+			putI8(bBuf, bIdx)
+		}
+		return
+	}
+
 	procs := 1
-	if m*n*k >= 1<<17 {
+	if !serial && m*n*k >= 1<<17 {
 		procs = runtime.GOMAXPROCS(0)
 	}
 	dispatch := func(total, grain int, fn func(from, to int)) {
@@ -456,8 +542,6 @@ func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale fl
 		runParallel(procs, total, grain, fn)
 	}
 
-	kPad := pw.KPad
-	k4Total := kPad / 4
 	singlePass := kPad <= kc
 	panels := (n + nr - 1) / nr
 

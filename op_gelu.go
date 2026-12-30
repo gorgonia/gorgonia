@@ -12,9 +12,9 @@ import (
 
 // GELU performs a pointwise x·Φ(x), where Φ is the cumulative distribution function of the normal distribution.
 // It's not the approximation with tanh. It runs on the CPU only.
-func GELU(x *Node) (*Node, error) { return ApplyOp(geluOp{}, x) }
+func GELU(x *Node) (*Node, error) { return ApplyOp(geluOp{serial: isSerialNode(x)}, x) }
 
-type geluOp struct{}
+type geluOp struct{ serial bool }
 
 func (op geluOp) Arity() int { return 1 }
 
@@ -37,11 +37,11 @@ func (op geluOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	return doKernel(op, prealloc, inputs,
 		func(out []float32, in []*tensor.Dense) {
 			x := in[0].Float32s()
-			parallelFor(len(x), 4096, func(from, to int) { simd.GELU(out[from:to], x[from:to]) })
+			opPar(op.serial)(len(x), 4096, func(from, to int) { simd.GELU(out[from:to], x[from:to]) })
 		},
 		func(out []float64, in []*tensor.Dense) {
 			x := in[0].Float64s()
-			parallelFor(len(x), 2048, func(from, to int) {
+			opPar(op.serial)(len(x), 2048, func(from, to int) {
 				for i := from; i < to; i++ {
 					out[i] = x[i] * normCDF(x[i])
 				}

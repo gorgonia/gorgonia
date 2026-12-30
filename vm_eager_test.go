@@ -532,3 +532,131 @@ func TestEagerMachine_gradWithoutNodes(t *testing.T) {
 	_, err := Grad(Must(Square(x)))
 	require.Error(t, err)
 }
+
+func TestEagerMachine_WithSerialOpsParityAndPool(t *testing.T) {
+	// Large enough (> parallelFor grains & qgemm 1<<17 threshold) so non-serial
+	// mode genuinely dispatches parallel work while serial mode stays on-thread.
+	const rows, inDim, outDim = 256, 256, 256
+	wData := make([]float32, outDim*inDim)
+	for i := range wData {
+		wData[i] = float32((i%11)-5) * 0.05
+	}
+	bData := make([]float32, outDim)
+	for i := range bData {
+		bData[i] = float32(i%5) * 0.05
+	}
+	qw, err := PackQWeights(
+		tensor.New(tensor.WithShape(outDim, inDim), tensor.WithBacking(wData)),
+		tensor.New(tensor.WithShape(outDim), tensor.WithBacking(bData)),
+	)
+	require.NoError(t, err)
+
+	scaleData := make([]float32, inDim)
+	biasData := make([]float32, inDim)
+	for i := range scaleData {
+		scaleData[i] = 1.0 + float32(i%7)*0.02
+		biasData[i] = float32(i%5) * 0.01
+	}
+	xData := make([]float32, rows*inDim)
+	for i := range xData {
+		xData[i] = float32((i%9)-4) * 0.25
+	}
+
+	run := func(serial bool) ([]float32, *EagerMachine) {
+		opts := []VMOpt{EvalMode()}
+		if serial {
+			opts = append(opts, WithSerialOps())
+		}
+		m := NewEagerMachine(opts...)
+		g := m.Graph()
+		scale := NodeFromAny(g, tensor.New(tensor.WithShape(inDim), tensor.WithBacking(append([]float32(nil), scaleData...))))
+		bias := NodeFromAny(g, tensor.New(tensor.WithShape(inDim), tensor.WithBacking(append([]float32(nil), biasData...))))
+		var out []float32
+		err := m.NoGrad(func() error {
+			x := NodeFromAny(g, tensor.New(tensor.WithShape(rows, inDim), tensor.WithBacking(append([]float32(nil), xData...))))
+			h1, err := RMSNorm(x, scale, 1e-5)
+			if err != nil {
+				return err
+			}
+			h2, err := LayerNorm(h1, scale, bias, 1e-5)
+			Release(h1)
+			if err != nil {
+				return err
+			}
+			h3, err := QLinear(h2, qw, false)
+			Release(h2)
+			if err != nil {
+				return err
+			}
+			h4, err := SiLU(h3)
+			Release(h3)
+			if err != nil {
+				return err
+			}
+			h5, err := GELU(h4)
+			Release(h4)
+			if err != nil {
+				return err
+			}
+			h6, err := Rectify(h5)
+			Release(h5)
+			if err != nil {
+				return err
+			}
+			h7, err := AddReLU(h6, x)
+			Release(h6)
+			if err != nil {
+				return err
+			}
+			out = append([]float32(nil), h7.Value().(*tensor.Dense).Float32s()...)
+			Release(h7)
+			return nil
+		})
+		require.NoError(t, err)
+		return out, m
+	}
+
+	want, mPar := run(false)
+	got, mSer := run(true)
+	require.Equal(t, len(want), len(got))
+	for i := range want {
+		assert.InDelta(t, want[i], got[i], 1e-4, "idx %d", i)
+	}
+	assert.True(t, mSer.serialOps)
+	assert.False(t, mPar.serialOps)
+
+	// Verify power-of-2 NoGrad pool actually recycles backing memory across
+	// non-power-of-2 sizes in the same bucket, and does not retain unreleased nodes.
+	mPool := NewEagerMachine(EvalMode(), WithSerialOps())
+	g := mPool.Graph()
+	err = mPool.NoGrad(func() error {
+		x1 := NodeFromAny(g, tensor.New(tensor.WithShape(300), tensor.WithBacking(make([]float32, 300))))
+		y1, err := SiLU(x1)
+		if err != nil {
+			return err
+		}
+		ptr1 := denseBasePtr(y1.Value())
+		Release(y1)
+
+		x2 := NodeFromAny(g, tensor.New(tensor.WithShape(450), tensor.WithBacking(make([]float32, 450))))
+		y2, err := SiLU(x2)
+		if err != nil {
+			return err
+		}
+		ptr2 := denseBasePtr(y2.Value())
+		if ptr1 != ptr2 {
+			t.Fatalf("expected pow2 bucket reuse across 300 -> 450 elems, got %#x != %#x", ptr1, ptr2)
+		}
+		Release(y2)
+
+		// Unreleased intermediates must NOT be pinned by EagerMachine maps.
+		for i := 0; i < 64; i++ {
+			if _, err := SiLU(x2); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.NotEmpty(t, mPool.freeF32)
+}

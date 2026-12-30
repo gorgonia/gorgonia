@@ -30,7 +30,7 @@ func GroupedConv2dReLU(im, filter, bias *Node, pad, stride, dilation []int, grou
 }
 
 func groupedConv2d(im, filter, bias *Node, pad, stride, dilation []int, groups int, relu bool) (*Node, error) {
-	op := conv2dOp{pad: [2]int{0, 0}, stride: [2]int{1, 1}, dilation: [2]int{1, 1}, groups: groups, bias: bias != nil, relu: relu}
+	op := conv2dOp{pad: [2]int{0, 0}, stride: [2]int{1, 1}, dilation: [2]int{1, 1}, groups: groups, bias: bias != nil, relu: relu, serial: isSerialNode(im)}
 	for _, p := range []struct {
 		name string
 		from []int
@@ -56,6 +56,7 @@ type conv2dOp struct {
 	groups                int
 	bias                  bool
 	relu                  bool
+	serial                bool
 }
 
 func (op conv2dOp) Arity() int {
@@ -283,9 +284,10 @@ func convForward[T float](op conv2dOp, out []T, in []*tensor.Dense) {
 		}
 	}
 
+	par := opPar(op.serial)
 	if c.depthwise() {
 		ks, mult := c.kh*c.kw, c.oc/c.ic
-		parallelFor(c.n*c.oc, grainOf(size*ks/4), func(from, to int) {
+		par(c.n*c.oc, grainOf(size*ks/4), func(from, to int) {
 			for i := from; i < to; i++ {
 				n, o := i/c.oc, i%c.oc
 				dst := out[i*size : (i+1)*size]
@@ -327,8 +329,8 @@ func convForward[T float](op conv2dOp, out []T, in []*tensor.Dense) {
 	}
 
 	if pointwise {
-		parallelFor(c.n*g, 1, func(from, to int) {
-			parInner := c.n*g == 1
+		par(c.n*g, 1, func(from, to int) {
+			parInner := !op.serial && c.n*g == 1
 			for i := from; i < to; i++ {
 				src := im[i*gic*size : (i+1)*gic*size]
 				dst := out[i*goc*size : (i+1)*goc*size]
@@ -362,8 +364,8 @@ func convForward[T float](op conv2dOp, out []T, in []*tensor.Dense) {
 		}
 	}
 
-	parallelFor(c.n*g, 1, func(from, to int) {
-		parInner := c.n*g == 1
+	par(c.n*g, 1, func(from, to int) {
+		parInner := !op.serial && c.n*g == 1
 		colsBuf := borrowCols[T](ks * stripH * c.ow)
 		for i := from; i < to; i++ {
 			imSlice := im[i*gic*c.h*c.w : (i+1)*gic*c.h*c.w]

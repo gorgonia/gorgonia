@@ -42,6 +42,7 @@ type Node struct {
 	// value bondage
 	// inputs are bound to values directly
 	boundTo Value
+	origBuf any    // full-capacity backing slice for NoGrad pool reuse (GC'd with node if unreleased)
 	dataOn  Device // where is the data on
 
 	// to track derivations
