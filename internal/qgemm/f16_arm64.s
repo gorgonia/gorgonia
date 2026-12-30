@@ -173,9 +173,9 @@ paf_loop:
 paf_done:
 	RET
 
-// func packBF16_16(k int, dst *uint16, src *float32, ldb int)
+// func packFP16B_16(k int, dst *uint16, src *float32, ldb int)
 // Converts k rows x 16 cols of float32 (row stride ldb) into contiguous [k, 16] float16.
-TEXT ·packBF16_16(SB), NOSPLIT, $0-32
+TEXT ·packFP16B_16(SB), NOSPLIT, $0-32
 	MOVD k+0(FP), R0
 	MOVD dst+8(FP), R1
 	MOVD src+16(FP), R2
@@ -198,9 +198,9 @@ pbf_loop:
 pbf_done:
 	RET
 
-// func packBF16Scaled_16(k int, dst *uint16, src *float32, ldb int, scale float32)
+// func packFP16BScaled_16(k int, dst *uint16, src *float32, ldb int, scale float32)
 // Scales k rows x 16 cols of float32 by scale and converts to contiguous [k, 16] float16.
-TEXT ·packBF16Scaled_16(SB), NOSPLIT, $0-36
+TEXT ·packFP16BScaled_16(SB), NOSPLIT, $0-36
 	MOVD  k+0(FP), R0
 	MOVD  dst+8(FP), R1
 	MOVD  src+16(FP), R2

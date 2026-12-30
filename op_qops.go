@@ -809,7 +809,7 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 		allKPacked := *allKPBuf
 		kScales := make([]float32, op.nHeads)
 
-		vPerHead := qgemm.PackedBF16Size(sk, headDim)
+		vPerHead := qgemm.PackedFP16BSize(sk, headDim)
 		var allVF16Buf *[]uint16
 		var allVF16Idx int
 		var allVF16 []uint16
@@ -858,7 +858,7 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 						}
 					}
 					if inSc, outSc, ok := fp16AttnVScale(vMax); ok {
-						qgemm.PackBF16ScaledInto(allVF16[h*vPerHead:(h+1)*vPerHead], v[off:], dModel, sk, headDim, inSc)
+						qgemm.PackFP16BScaledInto(allVF16[h*vPerHead:(h+1)*vPerHead], v[off:], dModel, sk, headDim, inSc)
 						vOutScales[h] = outSc
 						useFP16[h] = true
 					}
@@ -988,8 +988,8 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 					}
 				}
 				if inSc, outSc, ok := fp16AttnVScale(vMax); ok {
-					vBuf, vIdx := borrowQTmpU16(qgemm.PackedBF16Size(sk, headDim))
-					qgemm.PackBF16ScaledInto(*vBuf, v[off:], dModel, sk, headDim, inSc)
+					vBuf, vIdx := borrowQTmpU16(qgemm.PackedFP16BSize(sk, headDim))
+					qgemm.PackFP16BScaledInto(*vBuf, v[off:], dModel, sk, headDim, inSc)
 					qgemm.GemmF16PrepackedB(scores, sk, *vBuf, sq, headDim, sk, outSc, out[off:], dModel)
 					qTmpU16Pools[vIdx].Put(vBuf)
 					continue

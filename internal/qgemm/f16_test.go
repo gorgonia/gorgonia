@@ -62,7 +62,7 @@ func TestFloat32ToF16(t *testing.T) {
 		}
 		rows := len(samples) / 16
 		hw := make([]uint16, len(samples))
-		packBF16_16(rows, &hw[0], &samples[0], 16)
+		packFP16B_16(rows, &hw[0], &samples[0], 16)
 		for i, v := range samples {
 			sw := float32ToF16(v)
 			if sw != hw[i] {
@@ -130,8 +130,8 @@ func TestGemmF16(t *testing.T) {
 
 		// Verify concurrent GemmF16PrepackedB on shared read-only packedB (-race).
 		if k > 0 && m >= 2 {
-			packedB := make([]uint16, PackedBF16Size(k, n))
-			PackBF16Into(packedB, b, ldb, k, n)
+			packedB := make([]uint16, PackedFP16BSize(k, n))
+			PackFP16BInto(packedB, b, ldb, k, n)
 			gotPar := make([]float32, m*ldc)
 			var wg sync.WaitGroup
 			mid := m / 2
@@ -173,8 +173,8 @@ func TestGemmF16(t *testing.T) {
 			inSc := float32(math.Ldexp(1.0, shift))
 			outSc := float32(math.Ldexp(1.0, -shift))
 
-			packedB := make([]uint16, PackedBF16Size(sk, n))
-			PackBF16ScaledInto(packedB, b, n, sk, n, inSc)
+			packedB := make([]uint16, PackedFP16BSize(sk, n))
+			PackFP16BScaledInto(packedB, b, n, sk, n, inSc)
 			got := make([]float32, m*n)
 			GemmF16PrepackedB(a, sk, packedB, m, n, sk, outSc, got, n)
 			for idx, g := range got {

@@ -51,7 +51,8 @@ func TestQConv2dParity(t *testing.T) {
 		{"conv3x3_pad1_s1", 1, 19, 25, 29, 37, 3, 3, []int{1, 1}, []int{1, 1}, nil, true, false},
 		{"conv3x3_pad1_s2_relu", 2, 24, 33, 35, 48, 3, 3, []int{1, 1}, []int{2, 2}, nil, true, true},
 		{"conv3x3_dil2", 1, 16, 20, 22, 24, 3, 3, []int{2, 2}, []int{1, 1}, []int{2, 2}, true, false},
-		{"conv3x3_large_k_over_kc", 1, 128, 11, 13, 40, 3, 3, []int{1, 1}, []int{1, 1}, nil, true, true}, // K=1152 > kc=1024
+		{"conv3x3_large_k", 1, 128, 11, 13, 40, 3, 3, []int{1, 1}, []int{1, 1}, nil, true, true},
+		{"conv3x3_over_kc_4608", 1, 520, 5, 5, 24, 3, 3, []int{1, 1}, []int{1, 1}, nil, true, true}, // K=4680 > kc=4608
 		{"conv7x7_s2_stem", 1, 3, 64, 64, 64, 7, 7, []int{3, 3}, []int{2, 2}, nil, true, true},
 	}
 
@@ -113,7 +114,8 @@ func TestQLinearParity(t *testing.T) {
 	}{
 		{"small_no_relu", 17, 63, 45, true, false, false},
 		{"detr_ff1_relu", 100, 256, 2048, true, true, false},
-		{"detr_ff2_large_k", 100, 2048, 256, true, false, false}, // K=2048 > kc=1024
+		{"detr_ff2_large_k", 100, 2048, 256, true, false, false},
+		{"linear_over_kc_4608", 16, 4700, 32, true, true, false}, // K=4700 > kc=4608
 		{"nobias_relu", 33, 128, 96, false, true, false},
 		{"zero_input", 16, 64, 32, true, true, true},
 	}
@@ -185,7 +187,8 @@ func TestQConv2dAddReLUParity(t *testing.T) {
 	}{
 		{"pointwise_bottleneck", 1, 64, 25, 29, 256, 1, 1, []int{0, 0}, []int{1, 1}},
 		{"pointwise_unaligned", 2, 19, 13, 17, 37, 1, 1, []int{0, 0}, []int{1, 1}},
-		{"conv3x3_large_k", 1, 128, 11, 13, 40, 3, 3, []int{1, 1}, []int{1, 1}}, // K=1152 > kc
+		{"conv3x3_large_k", 1, 128, 11, 13, 40, 3, 3, []int{1, 1}, []int{1, 1}},
+		{"conv3x3_over_kc_4608", 1, 520, 5, 5, 24, 3, 3, []int{1, 1}, []int{1, 1}}, // K=4680 > kc=4608
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

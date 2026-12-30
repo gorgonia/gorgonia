@@ -18,7 +18,7 @@ func kernelF16(k int, a, b *uint16, c *float32, ldc, accum int)
 func packAF16_8(k4 int, dst *uint16, src *float32, lda int)
 
 //go:noescape
-func packBF16_16(k int, dst *uint16, src *float32, ldb int)
+func packFP16B_16(k int, dst *uint16, src *float32, ldb int)
 
 //go:noescape
-func packBF16Scaled_16(k int, dst *uint16, src *float32, ldb int, scale float32)
+func packFP16BScaled_16(k int, dst *uint16, src *float32, ldb int, scale float32)

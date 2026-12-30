@@ -79,34 +79,34 @@ func float32ToF16(f float32) uint16 {
 	return sign | uint16((exp+15)<<10) | uint16(mant)
 }
 
-// PackedBF16Size returns the uint16 buffer length required by PackBF16Into for
+// PackedFP16BSize returns the uint16 buffer length required by PackFP16BInto for
 // a [k, n] matrix.
-func PackedBF16Size(k, n int) int {
+func PackedFP16BSize(k, n int) int {
 	if k <= 0 || n <= 0 {
 		return 0
 	}
 	return ((n + nrF16 - 1) / nrF16) * k * nrF16
 }
 
-// PackBF16Into converts row-major B[k, n] (float32, row stride ldb) into packed
-// FP16 panels of width nrF16=16 inside dst (len >= PackedBF16Size(k, n)).
-func PackBF16Into(dst []uint16, b []float32, ldb, k, n int) {
-	PackBF16ScaledInto(dst, b, ldb, k, n, 1.0)
+// PackFP16BInto converts row-major B[k, n] (float32, row stride ldb) into packed
+// FP16 panels of width nrF16=16 inside dst (len >= PackedFP16BSize(k, n)).
+func PackFP16BInto(dst []uint16, b []float32, ldb, k, n int) {
+	PackFP16BScaledInto(dst, b, ldb, k, n, 1.0)
 }
 
-// PackBF16ScaledInto scales row-major B[k, n] (float32, row stride ldb) by
+// PackFP16BScaledInto scales row-major B[k, n] (float32, row stride ldb) by
 // scale and converts into packed FP16 panels of width nrF16=16 inside dst.
 // Using an exact power-of-two scale normalizes arbitrary-magnitude B into
 // binary16's normal range without rounding error.
-func PackBF16ScaledInto(dst []uint16, b []float32, ldb, k, n int, scale float32) {
+func PackFP16BScaledInto(dst []uint16, b []float32, ldb, k, n int, scale float32) {
 	if k <= 0 || n <= 0 {
 		return
 	}
-	if len(dst) < PackedBF16Size(k, n) {
-		panic("qgemm: PackBF16Into dst buffer too small")
+	if len(dst) < PackedFP16BSize(k, n) {
+		panic("qgemm: PackFP16BInto dst buffer too small")
 	}
 	if ldb < n || len(b) < (k-1)*ldb+n {
-		panic("qgemm: PackBF16Into b buffer too small or ldb < n")
+		panic("qgemm: PackFP16BInto b buffer too small or ldb < n")
 	}
 	panels := (n + nrF16 - 1) / nrF16
 	for p := 0; p < panels; p++ {
@@ -115,9 +115,9 @@ func PackBF16ScaledInto(dst []uint16, b []float32, ldb, k, n int, scale float32)
 		pDst := dst[p*k*nrF16 : (p+1)*k*nrF16]
 		if HasFP16 && w == nrF16 {
 			if scale == 1.0 {
-				packBF16_16(k, &pDst[0], &b[j], ldb)
+				packFP16B_16(k, &pDst[0], &b[j], ldb)
 			} else {
-				packBF16Scaled_16(k, &pDst[0], &b[j], ldb, scale)
+				packFP16BScaled_16(k, &pDst[0], &b[j], ldb, scale)
 			}
 		} else {
 			clear(pDst)
@@ -133,8 +133,8 @@ func PackBF16ScaledInto(dst []uint16, b []float32, ldb, k, n int, scale float32)
 }
 
 // GemmF16PrepackedB computes C[M, N] = outScale * (A[M, K] * B[K, N]) using
-// pre-packed FP16 B panels produced by PackBF16Into / PackBF16ScaledInto.
-// Reduction over K is blocked into kBlockF16=64 chunks widened and accumulated
+// pre-packed FP16 B panels produced by PackFP16BInto / PackFP16BScaledInto.
+// Reduction over K is blocked into kBlockF16=32 chunks widened and accumulated
 // in float32 to preserve probability mass on long sequences. Safe to call
 // concurrently on the same read-only packedB with disjoint C slices.
 func GemmF16PrepackedB(a []float32, lda int, packedB []uint16, m, n, k int, outScale float32, c []float32, ldc int) {
@@ -156,7 +156,7 @@ func GemmF16PrepackedB(a []float32, lda int, packedB []uint16, m, n, k int, outS
 	if lda < k || len(a) < (m-1)*lda+k {
 		panic("qgemm: GemmF16PrepackedB input a too small or lda < k")
 	}
-	if len(packedB) < PackedBF16Size(k, n) {
+	if len(packedB) < PackedFP16BSize(k, n) {
 		panic("qgemm: GemmF16PrepackedB packedB too small")
 	}
 
@@ -228,7 +228,7 @@ func GemmF16PrepackedB(a []float32, lda int, packedB []uint16, m, n, k int, outS
 }
 
 // GemmF16Single computes C[M, N] = A[M, K] * B[K, N] on the calling goroutine
-// using ARMv8.2-A FEAT_FP16 (FMLA.8H, 8 MACs/inst) with kBlockF16=64 float32
+// using ARMv8.2-A FEAT_FP16 (FMLA.8H, 8 MACs/inst) with kBlockF16=32 float32
 // accumulation and float32 inputs/output. Caller must verify HasFP16 is true.
 func GemmF16Single(a []float32, lda int, b []float32, ldb int, m, n, k int, c []float32, ldc int) {
 	if m <= 0 || n <= 0 {
@@ -247,9 +247,9 @@ func GemmF16Single(a []float32, lda int, b []float32, ldb int, m, n, k int, c []
 		return
 	}
 
-	pbBuf, pbIdx := borrowU16(PackedBF16Size(k, n))
+	pbBuf, pbIdx := borrowU16(PackedFP16BSize(k, n))
 	packedB := *pbBuf
-	PackBF16Into(packedB, b, ldb, k, n)
+	PackFP16BInto(packedB, b, ldb, k, n)
 	GemmF16PrepackedB(a, lda, packedB, m, n, k, 1.0, c, ldc)
 	putU16(pbBuf, pbIdx)
 }
