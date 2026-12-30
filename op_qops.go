@@ -979,7 +979,7 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 				simd.SoftmaxRow(row, row)
 			}
 
-			// 4. Attn @ V_h: use ARMv8.2-A FP16 (FMLA.8H with kBlock=64 FP32
+			// 4. Attn @ V_h: use ARMv8.2-A FP16 (FMLA.8H with kBlock=32 FP32
 			// accumulation and power-of-two V normalization) when available and sq >= 8.
 			if qgemm.HasFP16 && sq >= 8 {
 				var vMax float32

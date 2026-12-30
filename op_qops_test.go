@@ -240,6 +240,8 @@ func TestQMultiHeadAttentionParity(t *testing.T) {
 		{"self_packed_detr_enc", 197, 197, 256, 8, true},
 		{"self_packed_unaligned", 37, 37, 64, 4, true},
 		{"cross_detr_dec", 100, 197, 256, 8, false},
+		{"self_packed_tiled_l2", 400, 400, 128, 2, true},
+		{"cross_tiled_l2", 400, 400, 64, 2, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -436,6 +438,96 @@ func TestQMultiHeadAttentionPeakedDistribution(t *testing.T) {
 		return nil
 	}))
 	assertRelClose(t, "peaked_attention", want, got, 1e-2)
+}
+
+func TestQMultiHeadAttentionTiledEdgeCases(t *testing.T) {
+	rng := rand.New(rand.NewSource(101))
+	sq, sk, d, nHeads := 400, 400, 64, 2
+	scale := float32(1.0 / math.Sqrt(float64(d/nHeads)))
+
+	t.Run("zero_k_tiled", func(t *testing.T) {
+		qData := fillRandF32(rng, sq*d, 1.0)
+		kData := make([]float32, sk*d)
+		vData := fillRandF32(rng, sk*d, 1.0)
+		m := NewEagerMachine(EvalMode())
+		var want, got []float32
+		require.NoError(t, m.NoGrad(func() error {
+			qN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sq, d), tensor.WithBacking(qData)))
+			kN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sk, d), tensor.WithBacking(kData)))
+			vN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sk, d), tensor.WithBacking(vData)))
+			refN, err := MultiHeadAttention(qN, kN, vN, nHeads, scale)
+			if err != nil {
+				return err
+			}
+			want = append([]float32(nil), refN.Value().(*tensor.Dense).Float32s()...)
+			qOut, err := QMultiHeadAttention(qN, kN, vN, nHeads, scale)
+			if err != nil {
+				return err
+			}
+			got = append([]float32(nil), qOut.Value().(*tensor.Dense).Float32s()...)
+			return nil
+		}))
+		assertRelClose(t, "zero_k_tiled", want, got, 2e-2)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		vScale float32
+	}{
+		{"small_v_scale", 1e-6},
+		{"large_v_scale", 1e4},
+		{"zero_v", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qData := fillRandF32(rng, sq*d, 1.0)
+			kData := fillRandF32(rng, sk*d, 1.0)
+			vData := fillRandF32(rng, sk*d, tc.vScale)
+			m := NewEagerMachine(EvalMode())
+			var want, got []float32
+			require.NoError(t, m.NoGrad(func() error {
+				qN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sq, d), tensor.WithBacking(qData)))
+				kN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sk, d), tensor.WithBacking(kData)))
+				vN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sk, d), tensor.WithBacking(vData)))
+				refN, err := MultiHeadAttention(qN, kN, vN, nHeads, scale)
+				if err != nil {
+					return err
+				}
+				want = append([]float32(nil), refN.Value().(*tensor.Dense).Float32s()...)
+				qOut, err := QMultiHeadAttention(qN, kN, vN, nHeads, scale)
+				if err != nil {
+					return err
+				}
+				got = append([]float32(nil), qOut.Value().(*tensor.Dense).Float32s()...)
+				return nil
+			}))
+			tol := 2e-2
+			if tc.vScale == 0 {
+				tol = 1e-6
+			}
+			assertRelClose(t, tc.name, want, got, tol)
+		})
+	}
+
+	t.Run("nan_v_fallback_tiled", func(t *testing.T) {
+		qData := fillRandF32(rng, sq*d, 1.0)
+		kData := fillRandF32(rng, sk*d, 1.0)
+		vData := fillRandF32(rng, sk*d, 1.0)
+		vData[0] = float32(math.NaN())
+		m := NewEagerMachine(EvalMode())
+		require.NoError(t, m.NoGrad(func() error {
+			qN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sq, d), tensor.WithBacking(qData)))
+			kN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sk, d), tensor.WithBacking(kData)))
+			vN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sk, d), tensor.WithBacking(vData)))
+			qOut, err := QMultiHeadAttention(qN, kN, vN, nHeads, scale)
+			if err != nil {
+				return err
+			}
+			got := qOut.Value().(*tensor.Dense).Float32s()
+			require.True(t, math.IsNaN(float64(got[0])), "expected NaN propagation in head 0")
+			require.False(t, math.IsNaN(float64(got[d/nHeads])), "head 1 must remain finite")
+			return nil
+		}))
+	})
 }
 
 func TestQOpsNaNPropagationAcross65536(t *testing.T) {
