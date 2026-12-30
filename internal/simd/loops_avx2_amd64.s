@@ -98,7 +98,11 @@ DATA loopConst<>+704(SB)/8, $0x3ecc422a3ecc422a // 1/sqrt(2*pi) = 0.398942280401
 DATA loopConst<>+712(SB)/8, $0x3ecc422a3ecc422a
 DATA loopConst<>+720(SB)/8, $0x3ecc422a3ecc422a
 DATA loopConst<>+728(SB)/8, $0x3ecc422a3ecc422a
-GLOBL loopConst<>(SB), RODATA|NOPTR, $736
+DATA loopConst<>+736(SB)/8, $0xc2a00000c2a00000 // -80.0, the exp of less makes Φ(-|x|) a denormal number, and those are very slow
+DATA loopConst<>+744(SB)/8, $0xc2a00000c2a00000
+DATA loopConst<>+752(SB)/8, $0xc2a00000c2a00000
+DATA loopConst<>+760(SB)/8, $0xc2a00000c2a00000
+GLOBL loopConst<>(SB), RODATA|NOPTR, $768
 
 // func geluAVX2(n int, out, x *float32)
 TEXT ·geluAVX2(SB), NOSPLIT, $0-24
@@ -114,7 +118,8 @@ loop8:
 	VMULPS Y0, Y0, Y2
 	VMULPS loopConst<>+64(SB), Y2, Y2
 	// r = t - n*log(2), exp(r) is the series up to r^6/720, and n is added to the exponent
-	VMOVUPS loopConst<>+160(SB), Y3
+	VCMPPS $1, loopConst<>+736(SB), Y2, Y6
+	VMOVUPS loopConst<>+736(SB), Y3
 	VMAXPS Y2, Y3, Y3
 	VMOVAPS Y3, Y2
 	VMULPS loopConst<>+224(SB), Y2, Y4
@@ -131,6 +136,7 @@ loop8:
 	VFMADD213PS loopConst<>+0(SB), Y2, Y5
 	VPSLLD $23, Y4, Y4
 	VPADDD Y4, Y5, Y5
+	VANDNPS Y5, Y6, Y5
 	// t = 1/(1+k*|x|)
 	VMULPS loopConst<>+448(SB), Y1, Y1
 	VADDPS loopConst<>+0(SB), Y1, Y1
@@ -161,7 +167,8 @@ loop4:
 	VMULPS X0, X0, X2
 	VMULPS loopConst<>+64(SB), X2, X2
 	// r = t - n*log(2), exp(r) is the series up to r^6/720, and n is added to the exponent
-	VMOVUPS loopConst<>+160(SB), X3
+	VCMPPS $1, loopConst<>+736(SB), X2, X6
+	VMOVUPS loopConst<>+736(SB), X3
 	VMAXPS X2, X3, X3
 	VMOVAPS X3, X2
 	VMULPS loopConst<>+224(SB), X2, X4
@@ -178,6 +185,7 @@ loop4:
 	VFMADD213PS loopConst<>+0(SB), X2, X5
 	VPSLLD $23, X4, X4
 	VPADDD X4, X5, X5
+	VANDNPS X5, X6, X5
 	// t = 1/(1+k*|x|)
 	VMULPS loopConst<>+448(SB), X1, X1
 	VADDPS loopConst<>+0(SB), X1, X1
@@ -215,7 +223,8 @@ loop8:
 	VMULPS Y0, Y0, Y2
 	VMULPS loopConst<>+64(SB), Y2, Y2
 	// r = t - n*log(2), exp(r) is the series up to r^6/720, and n is added to the exponent
-	VMOVUPS loopConst<>+160(SB), Y3
+	VCMPPS $1, loopConst<>+736(SB), Y2, Y6
+	VMOVUPS loopConst<>+736(SB), Y3
 	VMAXPS Y2, Y3, Y3
 	VMOVAPS Y3, Y2
 	VMULPS loopConst<>+224(SB), Y2, Y4
@@ -232,6 +241,7 @@ loop8:
 	VFMADD213PS loopConst<>+0(SB), Y2, Y5
 	VPSLLD $23, Y4, Y4
 	VPADDD Y4, Y5, Y5
+	VANDNPS Y5, Y6, Y5
 	// t = 1/(1+k*|x|)
 	VMULPS loopConst<>+448(SB), Y1, Y1
 	VADDPS loopConst<>+0(SB), Y1, Y1
@@ -247,7 +257,7 @@ loop8:
 	VMOVUPS loopConst<>+0(SB), Y4
 	VSUBPS Y6, Y4, Y4
 	VBLENDVPS Y0, Y6, Y4, Y7
-	// exp was cut off at -87, so a large x has to be cut off too, or their product would be large instead of 0
+	// x is limited to [-16, 16], as 0*Inf would be NaN
 	VMOVUPS loopConst<>+640(SB), Y1
 	VMINPS Y0, Y1, Y1
 	VMOVUPS loopConst<>+672(SB), Y2
@@ -270,7 +280,8 @@ loop4:
 	VMULPS X0, X0, X2
 	VMULPS loopConst<>+64(SB), X2, X2
 	// r = t - n*log(2), exp(r) is the series up to r^6/720, and n is added to the exponent
-	VMOVUPS loopConst<>+160(SB), X3
+	VCMPPS $1, loopConst<>+736(SB), X2, X6
+	VMOVUPS loopConst<>+736(SB), X3
 	VMAXPS X2, X3, X3
 	VMOVAPS X3, X2
 	VMULPS loopConst<>+224(SB), X2, X4
@@ -287,6 +298,7 @@ loop4:
 	VFMADD213PS loopConst<>+0(SB), X2, X5
 	VPSLLD $23, X4, X4
 	VPADDD X4, X5, X5
+	VANDNPS X5, X6, X5
 	// t = 1/(1+k*|x|)
 	VMULPS loopConst<>+448(SB), X1, X1
 	VADDPS loopConst<>+0(SB), X1, X1
@@ -302,7 +314,7 @@ loop4:
 	VMOVUPS loopConst<>+0(SB), X4
 	VSUBPS X6, X4, X4
 	VBLENDVPS X0, X6, X4, X7
-	// exp was cut off at -87, so a large x has to be cut off too, or their product would be large instead of 0
+	// x is limited to [-16, 16], as 0*Inf would be NaN
 	VMOVUPS loopConst<>+640(SB), X1
 	VMINPS X0, X1, X1
 	VMOVUPS loopConst<>+672(SB), X2

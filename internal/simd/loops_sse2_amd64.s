@@ -98,7 +98,11 @@ DATA loopConst<>+704(SB)/8, $0x3ecc422a3ecc422a // 1/sqrt(2*pi) = 0.398942280401
 DATA loopConst<>+712(SB)/8, $0x3ecc422a3ecc422a
 DATA loopConst<>+720(SB)/8, $0x3ecc422a3ecc422a
 DATA loopConst<>+728(SB)/8, $0x3ecc422a3ecc422a
-GLOBL loopConst<>(SB), RODATA|NOPTR, $736
+DATA loopConst<>+736(SB)/8, $0xc2a00000c2a00000 // -80.0, the exp of less makes Φ(-|x|) a denormal number, and those are very slow
+DATA loopConst<>+744(SB)/8, $0xc2a00000c2a00000
+DATA loopConst<>+752(SB)/8, $0xc2a00000c2a00000
+DATA loopConst<>+760(SB)/8, $0xc2a00000c2a00000
+GLOBL loopConst<>(SB), RODATA|NOPTR, $768
 
 // func geluSSE2(n int, out, x *float32)
 TEXT ·geluSSE2(SB), NOSPLIT, $0-24
@@ -118,7 +122,10 @@ loop4:
 	MOVUPS loopConst<>+64(SB), X15
 	MULPS X15, X2
 	// r = t - n*log(2), exp(r) is the series up to r^6/720, and n is added to the exponent
-	MOVUPS loopConst<>+160(SB), X3
+	MOVAPS X2, X6
+	MOVUPS loopConst<>+736(SB), X15
+	CMPPS X15, X6, $1
+	MOVUPS loopConst<>+736(SB), X3
 	MAXPS X2, X3
 	MOVAPS X3, X2
 	MOVUPS loopConst<>+224(SB), X15
@@ -153,6 +160,8 @@ loop4:
 	ADDPS X15, X5
 	PSLLL $23, X4
 	PADDL X4, X5
+	ANDNPS X5, X6
+	MOVAPS X6, X5
 	// t = 1/(1+k*|x|)
 	MOVUPS loopConst<>+448(SB), X15
 	MULPS X15, X1
@@ -211,7 +220,10 @@ loop4:
 	MOVUPS loopConst<>+64(SB), X15
 	MULPS X15, X2
 	// r = t - n*log(2), exp(r) is the series up to r^6/720, and n is added to the exponent
-	MOVUPS loopConst<>+160(SB), X3
+	MOVAPS X2, X6
+	MOVUPS loopConst<>+736(SB), X15
+	CMPPS X15, X6, $1
+	MOVUPS loopConst<>+736(SB), X3
 	MAXPS X2, X3
 	MOVAPS X3, X2
 	MOVUPS loopConst<>+224(SB), X15
@@ -246,6 +258,8 @@ loop4:
 	ADDPS X15, X5
 	PSLLL $23, X4
 	PADDL X4, X5
+	ANDNPS X5, X6
+	MOVAPS X6, X5
 	// t = 1/(1+k*|x|)
 	MOVUPS loopConst<>+448(SB), X15
 	MULPS X15, X1
@@ -275,7 +289,7 @@ loop4:
 	ANDPS X7, X6
 	ANDNPS X4, X7
 	ORPS X6, X7
-	// exp was cut off at -87, so a large x has to be cut off too, or their product would be large instead of 0
+	// x is limited to [-16, 16], as 0*Inf would be NaN
 	MOVUPS loopConst<>+640(SB), X1
 	MINPS X0, X1
 	MOVUPS loopConst<>+672(SB), X2
