@@ -445,10 +445,10 @@ func (op repeatOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal Value,
 	switch iv := inputs[0].(type) {
 	case Scalar:
 		s := iv.Data()
-		pt.Memset(s)
-		retVal = pt
-		return
-		t = tensor.New(tensor.FromScalar(s))
+		if err = pt.Memset(s); err != nil {
+			return nil, errors.Wrapf(err, "Failed to repeat scalar %v", iv.Dtype())
+		}
+		return pt, nil
 	case tensor.Tensor:
 		if iv.Shape().IsScalarEquiv() {
 			dense, ok := iv.(*tensor.Dense)
@@ -608,7 +608,19 @@ func (op *sliceOp) Do(inputs ...Value) (retVal Value, err error) {
 			return nil, errors.Wrapf(err, sliceFail, slices)
 		}
 		if v.IsScalar() {
-			retVal, _ = anyToScalar(v.ScalarValue())
+			if op.d == 1 {
+				retVal, _ = anyToScalar(v.ScalarValue())
+			} else {
+				var shp tensor.Shape
+				if shp, err = op.InferShape(T.Shape()); err != nil {
+					return nil, err
+				}
+				out := tensor.New(tensor.Of(T.Dtype()), tensor.WithShape(shp...), tensor.WithEngine(T.Engine()))
+				if err = out.Memset(v.ScalarValue()); err != nil {
+					return nil, errors.Wrapf(err, doFail, op)
+				}
+				retVal = out
+			}
 		} else {
 			retVal = v.(tensor.View).Materialize()
 		}
@@ -638,7 +650,23 @@ func (op *sliceOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error)
 	if err != nil {
 		return nil, errors.Wrapf(err, sliceFail, slices)
 	}
-	if v.IsScalar() || !v.Shape().Eq(out.Shape()) || !v.DataOrder().HasSameOrder(out.DataOrder()) {
+	if v.IsScalar() {
+		if op.d == 1 {
+			return op.Do(inputs...)
+		}
+		shp, err := op.InferShape(in.Shape())
+		if err != nil {
+			return nil, err
+		}
+		if !shp.Eq(out.Shape()) {
+			return op.Do(inputs...)
+		}
+		if err = out.Memset(v.ScalarValue()); err != nil {
+			return nil, errors.Wrapf(err, doFail, op)
+		}
+		return out, nil
+	}
+	if !v.Shape().Eq(out.Shape()) || !v.DataOrder().HasSameOrder(out.DataOrder()) {
 		return op.Do(inputs...)
 	}
 	if err = tensor.Copy(out, v); err != nil {
@@ -758,6 +786,25 @@ func (op sliceIncrOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (
 	return
 }
 
+func addSliceIncr(v tensor.Tensor, incr Value) error {
+	switch i := incr.(type) {
+	case Scalar:
+		_, err := tensor.Add(v, i.Data(), tensor.UseUnsafe())
+		return err
+	case *tensor.Dense:
+		// If v is a scalar view (or i is scalar-equiv while v is scalar-equiv),
+		// pass the Go scalar so v stays the left operand and is updated in-place.
+		if i.Shape().IsScalarEquiv() && (v.IsScalar() || i.IsScalar() || v.Shape().IsScalarEquiv()) {
+			_, err := tensor.Add(v, i.Get(0), tensor.UseUnsafe())
+			return err
+		}
+		_, err := tensor.Add(v, i, tensor.UseUnsafe())
+		return err
+	default:
+		return errors.Errorf(nyiTypeFail, "sliceIncrOp", incr)
+	}
+}
+
 func (op sliceIncrOp) Do(inputs ...Value) (retVal Value, err error) {
 	machineLogf("Doing %v", op)
 	enterLogScope()
@@ -783,13 +830,8 @@ func (op sliceIncrOp) Do(inputs ...Value) (retVal Value, err error) {
 		if v, err = grad.Slice(slices...); err != nil {
 			return nil, errors.Wrapf(err, sliceFail, slices)
 		}
-		switch i := incr.(type) {
-		case *F64:
-			tensor.Add(v, i.any(), tensor.UseUnsafe())
-		case *F32:
-			tensor.Add(v, i.any(), tensor.UseUnsafe())
-		case *tensor.Dense:
-			tensor.Add(v, i, tensor.UseUnsafe())
+		if err = addSliceIncr(v, incr); err != nil {
+			return nil, errors.Wrapf(err, doFail, op)
 		}
 		retVal = grad
 	case Scalar:
@@ -822,13 +864,8 @@ func (op sliceIncrOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal Val
 		if v, err = T.Slice(slices...); err != nil {
 			return nil, errors.Wrapf(err, sliceFail, slices)
 		}
-		switch i := incr.(type) {
-		case *F64:
-			tensor.Add(v, i.any(), tensor.UseUnsafe())
-		case *F32:
-			tensor.Add(v, i.any(), tensor.UseUnsafe())
-		case *tensor.Dense:
-			tensor.Add(v, i, tensor.UseUnsafe())
+		if err = addSliceIncr(v, incr); err != nil {
+			return nil, errors.Wrapf(err, doFail, op)
 		}
 		retVal = T
 	case Scalar:
@@ -970,12 +1007,14 @@ func (op transposeOp) Do(inputs ...Value) (retVal Value, err error) {
 
 	t := inputs[0].(tensor.Tensor)
 
-	if d, ok := t.(*tensor.Dense); ok && op.OwnsResult() && (d.Dtype() == Float32 || d.Dtype() == Float64) {
+	if d, ok := t.(*tensor.Dense); ok && op.OwnsResult() &&
+		(d.Dtype() == Float32 || d.Dtype() == Float64) &&
+		!d.RequiresIterator() && d.DataOrder().IsRowMajor() && d.DataOrder().IsContiguous() {
 		var shp tensor.Shape
 		if shp, err = op.InferShape(d.Shape()); err != nil {
 			return nil, err
 		}
-		out := tensor.New(tensor.Of(d.Dtype()), tensor.WithShape(shp...))
+		out := tensor.New(tensor.Of(d.Dtype()), tensor.WithShape(shp...), tensor.WithEngine(d.Engine()))
 		if op.direct(out, d) {
 			return out, nil
 		}
@@ -1019,9 +1058,15 @@ func (op transposeOp) direct(dst, src *tensor.Dense) bool {
 		return false
 	}
 	sh := src.Shape()
+	dsh := dst.Shape()
 	pat := op.pattern
-	if len(sh) != 4 || len(pat) != 4 {
+	if len(sh) != 4 || len(dsh) != 4 || len(pat) != 4 {
 		return false
+	}
+	for i, p := range pat {
+		if dsh[i] != sh[p] {
+			return false
+		}
 	}
 	switch src.Dtype() {
 	case tensor.Float32:

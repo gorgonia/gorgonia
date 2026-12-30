@@ -161,3 +161,31 @@ func TestAveragePool1D(t *testing.T) {
 	require.NoError(t, m.RunAll())
 	require.Equal(t, []float32{1.5, 3.5, 5.5}, y.Value().Data())
 }
+
+func TestAveragePool2D_transposedAndUnsupportedDtype(t *testing.T) {
+	// Transposed input (non-contiguous view) should match a contiguous copy.
+	raw := tensor.New(tensor.WithShape(1, 2, 4, 3), tensor.WithBacking(tensor.Range(Float32, 0, 24)))
+	view := raw.Clone().(*tensor.Dense)
+	require.NoError(t, view.T(0, 1, 3, 2)) // shape (1, 2, 3, 4), non-contiguous
+	contig := tensor.New(tensor.WithShape(1, 2, 3, 4), tensor.Of(Float32))
+	require.NoError(t, tensor.Copy(contig, view))
+
+	op := newAvgPoolOp(tensor.Shape{1, 2, 3, 4}, tensor.Shape{2, 2}, []int{0, 0}, []int{1, 1})
+	want, err := op.Do(contig)
+	require.NoError(t, err)
+	got, err := op.Do(view)
+	require.NoError(t, err)
+	require.Equal(t, want.Data(), got.Data())
+
+	// Unsupported dtype (e.g. int32) should return an error instead of silent zeros.
+	ints := tensor.New(tensor.WithShape(1, 1, 3, 3), tensor.WithBacking(tensor.Range(Int32, 0, 9)))
+	_, err = op.Do(ints)
+	require.Error(t, err)
+
+	// EagerMachine error in ApplyOp must not panic on nil retVal.groups.
+	em := NewEagerMachine()
+	g := em.Graph()
+	bad := NodeFromAny(g, ints)
+	_, err = AveragePool2D(bad, tensor.Shape{2, 2}, []int{0, 0}, []int{1, 1})
+	require.Error(t, err)
+}

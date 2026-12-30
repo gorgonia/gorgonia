@@ -504,6 +504,88 @@ func TestSlice_singleElement(t *testing.T) {
 	}
 }
 
+// Single-element slices of multi-dimensional tensors must return a tensor of the
+// inferred shape (not a boxed scalar) and propagate non-zero gradients on every VM.
+func TestSlice_singleElementValueAndGrad(t *testing.T) {
+	t.Run("tape reshape and sum", func(t *testing.T) {
+		g := NewGraph()
+		x := NodeFromAny(g, tensor.New(tensor.WithShape(1, 3), tensor.WithBacking([]float32{10, 20, 30})), WithName("x"))
+		s, err := Slice(x, nil, S(0))
+		require.NoError(t, err)
+		y, err := Reshape(s, tensor.Shape{1, 1})
+		require.NoError(t, err)
+		cost := Must(Sum(y))
+		grads, err := Grad(cost, x)
+		require.NoError(t, err)
+
+		m := NewTapeMachine(g)
+		defer m.Close()
+		require.NoError(t, m.RunAll())
+		assert.Equal(t, []float32{10}, s.Value().Data())
+		assert.Equal(t, tensor.Shape{1}, s.Value().Shape())
+		assert.Equal(t, []float32{1, 0, 0}, grads[0].Value().Data())
+	})
+
+	t.Run("tape 2x1 slice sum and stepped slice", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			shape    tensor.Shape
+			backing  []float64
+			slices   []tensor.Slice
+			wantVal  []float64
+			wantGrad []float64
+		}{
+			{"plain", tensor.Shape{2, 1}, []float64{3, 7}, []tensor.Slice{S(1)}, []float64{7}, []float64{0, 1}},
+			{"stepped", tensor.Shape{4, 1}, []float64{3, 5, 7, 9}, []tensor.Slice{S(0, 4, 4)}, []float64{3}, []float64{1, 0, 0, 0}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				g := NewGraph()
+				x := NodeFromAny(g, tensor.New(tensor.WithShape(tc.shape...), tensor.WithBacking(tc.backing)), WithName("x"))
+				y, err := Slice(x, tc.slices...)
+				require.NoError(t, err)
+				cost := Must(Sum(y))
+				grads, err := Grad(cost, x)
+				require.NoError(t, err)
+
+				m := NewTapeMachine(g)
+				defer m.Close()
+				require.NoError(t, m.RunAll())
+				assert.Equal(t, tc.wantVal, y.Value().Data())
+				assert.Equal(t, tc.wantGrad, grads[0].Value().Data())
+			})
+		}
+	})
+
+	t.Run("eager", func(t *testing.T) {
+		m := NewEagerMachine()
+		g := m.Graph()
+		x := NodeFromAny(g, tensor.New(tensor.WithShape(1, 3), tensor.WithBacking([]float32{10, 20, 30})), RequiresGrad())
+		s, err := Slice(x, nil, S(0))
+		require.NoError(t, err)
+		cost := Must(Sum(s))
+		require.NoError(t, m.Backward(cost))
+		assert.Equal(t, []float32{10}, s.Value().Data())
+		grad, err := x.Grad()
+		require.NoError(t, err)
+		assert.Equal(t, []float32{1, 0, 0}, grad.Data())
+	})
+
+	t.Run("lisp", func(t *testing.T) {
+		g := NewGraph()
+		x := NodeFromAny(g, tensor.New(tensor.WithShape(1, 3), tensor.WithBacking([]float32{10, 20, 30})), WithName("x"))
+		s, err := Slice(x, nil, S(0))
+		require.NoError(t, err)
+		_ = Must(Sum(s))
+		m := NewLispMachine(g)
+		defer m.Close()
+		require.NoError(t, m.RunAll())
+		assert.Equal(t, []float32{10}, s.Value().Data())
+		grad, err := x.Grad()
+		require.NoError(t, err)
+		assert.Equal(t, []float32{1, 0, 0}, grad.Data())
+	})
+}
+
 func TestSlice(t *testing.T) {
 	defer runtime.GC()
 	for _, sts := range sliceTests {

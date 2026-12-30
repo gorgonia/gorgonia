@@ -68,9 +68,12 @@ func AveragePool2D(x *Node, kernel tensor.Shape, pad, stride []int) (*Node, erro
 
 	op := newAvgPoolOp(xShape, kernel, pad, stride)
 	retVal, err := ApplyOp(op, x)
+	if err != nil {
+		return nil, err
+	}
 	retVal.groups = retVal.groups.Upsert(group)
 
-	return retVal, err
+	return retVal, nil
 }
 
 type avgPoolOp struct {
@@ -145,7 +148,9 @@ func (op *avgPoolOp) Do(inputs ...Value) (retVal Value, err error) {
 	}
 	inShp := in.Shape()
 	out = tensor.New(tensor.Of(in.Dtype()), tensor.WithShape(op.calcShape(inShp)...), tensor.WithEngine(in.Engine()))
-	op.do(out, in)
+	if err = op.do(out, in); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -174,7 +179,9 @@ func (op *avgPoolOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 	}
 
 	if p, ok := prealloc.(tensor.Tensor); ok {
-		op.do(p, in)
+		if err = op.do(p, in); err != nil {
+			return nil, err
+		}
 		return p, nil
 	}
 	return nil, errors.Errorf("Expected prealloc to be a tensor")
@@ -244,25 +251,37 @@ func (op *avgPoolOp) calcShape(s tensor.Shape) tensor.Shape {
 
 // do prepares the data, and then dispatches it to the correct (computation) kernel.
 // out is the preallocated tensor
-func (op *avgPoolOp) do(out, in tensor.Tensor) {
-	outShape := out.Shape()
-	outStride := out.Strides()[1]
-	inShape := in.Shape()
-	inStride := in.Strides()[1]
+func (op *avgPoolOp) do(out, in tensor.Tensor) error {
+	inRM, err := rowMajor(in)
+	if err != nil {
+		return err
+	}
+	outDense, ok := out.(*tensor.Dense)
+	if !ok || outDense.RequiresIterator() || !outDense.DataOrder().IsRowMajor() || !outDense.DataOrder().IsContiguous() {
+		return errors.Errorf("Expected contiguous row-major output tensor for avgPoolOp")
+	}
+
+	outShape := outDense.Shape()
+	outStride := outDense.Strides()[1]
+	inShape := inRM.Shape()
+	inStride := inRM.Strides()[1]
 
 	b, c, h, w := outShape[0], outShape[1], outShape[2], outShape[3]
 	inH, inW := inShape[2], inShape[3]
 
-	switch in.Dtype() {
+	switch inRM.Dtype() {
 	case tensor.Float64:
 		op.f64s(b, c, h, w, inH, inW,
 			outStride, inStride,
-			out.Data().([]float64), in.Data().([]float64))
+			outDense.Float64s(), inRM.Float64s())
 	case tensor.Float32:
 		op.f32s(b, c, h, w, inH, inW,
 			outStride, inStride,
-			out.Data().([]float32), in.Data().([]float32))
+			outDense.Float32s(), inRM.Float32s())
+	default:
+		return errors.Errorf(nyiFail, "avgPoolOp", inRM.Dtype())
 	}
+	return nil
 }
 
 func (op *avgPoolOp) f32s(batches, channels, outH, outW, inH, inW,
@@ -383,7 +402,9 @@ func (op *avgPoolDiffOp) Do(inputs ...Value) (Value, error) {
 
 	// out is the gradient of in
 	out = tensor.New(tensor.Of(in.Dtype()), tensor.WithShape(in.Shape().Clone()...), tensor.WithEngine(in.Engine()))
-	op.do(out, in, pooled, pooledGrad)
+	if err = op.do(out, in, pooled, pooledGrad); err != nil {
+		return nil, err
+	}
 
 	return out, nil
 }
@@ -412,7 +433,9 @@ func (op *avgPoolDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, 
 		return nil, err
 	}
 	if p, ok := prealloc.(tensor.Tensor); ok {
-		op.do(p, in, pooled, pooledGrad)
+		if err = op.do(p, in, pooled, pooledGrad); err != nil {
+			return nil, err
+		}
 		return prealloc, nil
 	}
 	return nil, errors.Errorf("Cannot do with PreallocDo - expected PreAlloc to be tensor")
@@ -446,29 +469,37 @@ func (op *avgPoolDiffOp) checkInput(inputs ...Value) (in, pooled, pooledGrad ten
 	return
 }
 
-func (op *avgPoolDiffOp) do(inGrad, in, pooled, pooledGrad tensor.Tensor) {
-	inShape := inGrad.Shape()
-	pooledShape := pooled.Shape()
-	pooledStride := pooled.Strides()[1]
-	inStride := in.Strides()[1]
+func (op *avgPoolDiffOp) do(inGrad, in, pooled, pooledGrad tensor.Tensor) error {
+	pgRM, err := rowMajor(pooledGrad)
+	if err != nil {
+		return err
+	}
+	inGradDense, ok := inGrad.(*tensor.Dense)
+	if !ok || inGradDense.RequiresIterator() || !inGradDense.DataOrder().IsRowMajor() || !inGradDense.DataOrder().IsContiguous() {
+		return errors.Errorf("Expected contiguous row-major gradient tensor for avgPoolDiffOp")
+	}
+
+	inShape := inGradDense.Shape()
+	pooledShape := pgRM.Shape()
+	pooledStride := pgRM.Strides()[1]
+	inStride := inGradDense.Strides()[1]
 
 	b, c, h, w := pooledShape[0], pooledShape[1], pooledShape[2], pooledShape[3]
 	inH, inW := inShape[2], inShape[3]
 
-	switch in.Dtype() {
+	switch inGradDense.Dtype() {
 	case tensor.Float32:
-		inGradData := inGrad.Data().([]float32)
-		pooledGradData := pooledGrad.Data().([]float32)
 		op.f32s(b, c, h, w, inH, inW,
 			inStride, pooledStride,
-			inGradData, pooledGradData)
+			inGradDense.Float32s(), pgRM.Float32s())
 	case tensor.Float64:
-		inGradData := inGrad.Data().([]float64)
-		pooledGradData := pooledGrad.Data().([]float64)
 		op.f64s(b, c, h, w, inH, inW,
 			inStride, pooledStride,
-			inGradData, pooledGradData)
+			inGradDense.Float64s(), pgRM.Float64s())
+	default:
+		return errors.Errorf(nyiFail, "avgPoolDiffOp", inGradDense.Dtype())
 	}
+	return nil
 }
 
 // in is the "bottom", while out is the "top" (bottom being the unpooled, and top being the pooled)

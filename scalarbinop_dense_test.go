@@ -165,3 +165,21 @@ func TestScalarBinOp_BoxedInBoxedOut(t *testing.T) {
 	require.True(t, ok, "expected *B (boxed Scalar), got %T", ret.Value())
 	assert.True(t, bool(*bv))
 }
+
+func TestScalarBinOp_DenseIntDivByZero(t *testing.T) {
+	a := denseScalar(t, tensor.Int32, []int32{5})
+	b := denseScalar(t, tensor.Int32, []int32{0})
+
+	g := NewGraph()
+	na := NodeFromAny(g, a, WithName("a"))
+	nb := NodeFromAny(g, b, WithName("b"))
+	_, err := Div(na, nb)
+	require.NoError(t, err)
+
+	m := NewTapeMachine(g)
+	defer m.Close()
+	assert.NotPanics(t, func() {
+		err = m.RunAll()
+	})
+	require.Error(t, err)
+}

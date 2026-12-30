@@ -134,6 +134,7 @@ func (m *tapeMachine) dontBindDV()  { m.runFlags &= (^(uint16(1) << spare3)) }
 // and reseting the registry
 func (m *tapeMachine) Reset() {
 	m.pc = 0
+	m.closureQueue = nil
 	m.ExternMetadata.Reset()
 
 	for i := range m.gpumem {
@@ -269,7 +270,9 @@ func (m *tapeMachine) finish() error {
 	if err := m.ExternMetadata.DoWork(); err != nil {
 		return err
 	}
-	for _, closure := range m.closureQueue {
+	closures := m.closureQueue
+	m.closureQueue = nil
+	for _, closure := range closures {
 		if err := closure(); err != nil {
 			return err
 		}

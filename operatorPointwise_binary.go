@@ -175,7 +175,11 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 		case mulOpType:
 			r = NewI(a.any() * b.any())
 		case divOpType:
-			r = NewI(a.any() / b.any())
+			if b.any() == 0 {
+				err = errors.Errorf("division by zero")
+			} else {
+				r = NewI(a.any() / b.any())
+			}
 		// case powOpType:
 		// 	r = math.Pow(a, b)
 		case ltOpType:
@@ -211,7 +215,11 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 		case mulOpType:
 			r = NewI32(a.any() * b.any())
 		case divOpType:
-			r = NewI32(a.any() / b.any())
+			if b.any() == 0 {
+				err = errors.Errorf("division by zero")
+			} else {
+				r = NewI32(a.any() / b.any())
+			}
 		// case powOpType:
 		// 	r = math.Pow(a, b)
 		case ltOpType:
@@ -247,7 +255,11 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 		case mulOpType:
 			r = NewI64(a.any() * b.any())
 		case divOpType:
-			r = NewI64(a.any() / b.any())
+			if b.any() == 0 {
+				err = errors.Errorf("division by zero")
+			} else {
+				r = NewI64(a.any() / b.any())
+			}
 		// case powOpType:
 		// 	r = math.Pow(a, b)
 		case ltOpType:
@@ -283,7 +295,11 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 		case mulOpType:
 			r = NewU8(a.any() * b.any())
 		case divOpType:
-			r = NewU8(a.any() / b.any())
+			if b.any() == 0 {
+				err = errors.Errorf("division by zero")
+			} else {
+				r = NewU8(a.any() / b.any())
+			}
 		// case powOpType:
 		// 	r = math.Pow(a, b)
 		case ltOpType:

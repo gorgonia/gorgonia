@@ -60,6 +60,13 @@ func TestTransposeOp_direct(t *testing.T) {
 			})
 		}
 	}
+
+	// A preallocated buffer with the same element count but wrong shape must not be accepted.
+	x := tensor.New(tensor.WithShape(2, 3, 4, 5), tensor.WithBacking(tensor.Range(Float32, 0, 120)))
+	wrongShape := tensor.New(tensor.WithShape(2, 3, 4, 5), tensor.Of(Float32))
+	y, err := transposeOp{pattern: []int{0, 2, 3, 1}, d: 4}.UsePreallocDo(wrongShape, x)
+	require.NoError(t, err)
+	require.Equal(t, tensor.Shape{2, 4, 5, 3}, y.Shape())
 }
 
 func benchmarkTensorOp(b *testing.B, f func(x *Node) (*Node, error)) {
