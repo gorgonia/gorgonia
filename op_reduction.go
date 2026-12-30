@@ -100,6 +100,8 @@ func reductionDo(op Op, s string, f func(*tensor.Dense, ...int) (*tensor.Dense, 
 }
 
 type maxOp struct {
+	maxProcs
+
 	along axes
 	d     int
 }
@@ -162,12 +164,18 @@ func (op maxOp) SymDiff(inputs Nodes, output, gradNode *Node) (retVal Nodes, err
 	return
 }
 
+func (op *maxOp) WithMaxProcs(n int) Op {
+	retVal := *op
+	retVal.maxProcs = newMaxProcs(n)
+	return &retVal
+}
+
 func (op maxOp) Do(inputs ...Value) (retVal Value, err error) {
-	return reductionDo(op, "max", maxAlong, op.along, inputs...)
+	return reductionDo(op, "max", op.maxAlong, op.along, inputs...)
 }
 
 // maxAlong is like t.Max(along...). It's faster for float32s if the axes are the last ones, as the elements are read only once then.
-func maxAlong(t *tensor.Dense, along ...int) (*tensor.Dense, error) {
+func (p maxProcs) maxAlong(t *tensor.Dense, along ...int) (*tensor.Dense, error) {
 	kept, ok := lastAxes(t.Dims(), along)
 	if !ok || !simd.Available || !isPlainFloat32s(t) {
 		return t.Max(along...)
@@ -179,7 +187,7 @@ func maxAlong(t *tensor.Dense, along ...int) (*tensor.Dense, error) {
 	if len(in) > 3<<17 { // for less, reading memory is the limit, and more goroutines don't help
 		grain = 1 + 65536/size
 	}
-	parallelFor(len(out), grain, func(from, to int) { simd.MaxRows(out[from:to], in[from*size:to*size]) })
+	p.parallelFor(len(out), grain, func(from, to int) { simd.MaxRows(out[from:to], in[from*size:to*size]) })
 	return tensor.New(tensor.WithShape(shape...), tensor.WithBacking(out)), nil
 }
 

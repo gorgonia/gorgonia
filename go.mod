@@ -17,7 +17,7 @@ require (
 	gopkg.in/cheggaaa/pb.v1 v1.0.28
 	gorgonia.org/cu v0.9.4
 	gorgonia.org/dawson v1.2.0
-	gorgonia.org/tensor v0.9.25-0.20261229031704-8fda3f20d5b0
+	gorgonia.org/tensor v0.9.25-0.20270101070551-a34d040eb928
 	gorgonia.org/vecf32 v0.9.1-0.20261228221526-90d41cb39c88
 	gorgonia.org/vecf64 v0.9.1-0.20261228220846-cd898527cadd
 )

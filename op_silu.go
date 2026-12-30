@@ -13,7 +13,11 @@ import (
 // SiLU performs a pointwise x·σ(x) = x / (1 + exp(-x)) (also known as Swish).
 func SiLU(x *Node) (*Node, error) { return ApplyOp(siluOp{serial: isSerialNode(x)}, x) }
 
-type siluOp struct{ serial bool }
+type siluOp struct {
+	maxProcs
+
+	serial bool
+}
 
 func (op siluOp) Arity() int { return 1 }
 
@@ -30,17 +34,19 @@ func (op siluOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	return s[0].Clone(), nil
 }
 
+func (op siluOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op siluOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op siluOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	return doKernel(op, prealloc, inputs,
 		func(out []float32, in []*tensor.Dense) {
 			x := in[0].Float32s()
-			opPar(op.serial)(len(x), 4096, func(from, to int) { simd.SiLU(out[from:to], x[from:to]) })
+			op.loops(op.serial).parallelFor(len(x), 4096, func(from, to int) { simd.SiLU(out[from:to], x[from:to]) })
 		},
 		func(out []float64, in []*tensor.Dense) {
 			x := in[0].Float64s()
-			opPar(op.serial)(len(x), 2048, func(from, to int) {
+			op.loops(op.serial).parallelFor(len(x), 2048, func(from, to int) {
 				for i := from; i < to; i++ {
 					out[i] = x[i] * sigmoidF64(x[i])
 				}
@@ -83,17 +89,19 @@ func (op siluDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	return s[0].Clone(), nil
 }
 
+func (op siluDiffOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op siluDiffOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op siluDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	return doKernel(op, prealloc, inputs,
 		func(out []float32, in []*tensor.Dense) {
 			x, g := in[0].Float32s(), in[1].Float32s()
-			parallelFor(len(x), 4096, func(from, to int) { simd.SiLUDiff(out[from:to], x[from:to], g[from:to]) })
+			op.parallelFor(len(x), 4096, func(from, to int) { simd.SiLUDiff(out[from:to], x[from:to], g[from:to]) })
 		},
 		func(out []float64, in []*tensor.Dense) {
 			x, g := in[0].Float64s(), in[1].Float64s()
-			parallelFor(len(x), 2048, func(from, to int) {
+			op.parallelFor(len(x), 2048, func(from, to int) {
 				for i := from; i < to; i++ {
 					s := sigmoidF64(x[i])
 					v := x[i]

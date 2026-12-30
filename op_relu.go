@@ -16,7 +16,11 @@ func AddReLU(a, b *Node) (*Node, error) {
 	return ApplyOp(addReluOp{serial: isSerialNode(a)}, a, b)
 }
 
-type addReluOp struct{ serial bool }
+type addReluOp struct {
+	maxProcs
+
+	serial bool
+}
 
 func (op addReluOp) Arity() int { return 2 }
 
@@ -36,17 +40,19 @@ func (op addReluOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	return s[0].Clone(), nil
 }
 
+func (op addReluOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op addReluOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op addReluOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	return doKernel(op, prealloc, inputs,
 		func(out []float32, in []*tensor.Dense) {
 			a, b := in[0].Float32s(), in[1].Float32s()
-			opPar(op.serial)(len(a), 65536, func(from, to int) { simd.AddReLU(out[from:to], a[from:to], b[from:to]) })
+			op.loops(op.serial).parallelFor(len(a), 65536, func(from, to int) { simd.AddReLU(out[from:to], a[from:to], b[from:to]) })
 		},
 		func(out []float64, in []*tensor.Dense) {
 			a, b := in[0].Float64s(), in[1].Float64s()
-			opPar(op.serial)(len(a), 65536, func(from, to int) {
+			op.loops(op.serial).parallelFor(len(a), 65536, func(from, to int) {
 				for i := from; i < to; i++ {
 					if v := a[i] + b[i]; v < 0 {
 						out[i] = 0
@@ -90,7 +96,7 @@ func (op addReluOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) err
 	if err != nil {
 		return err
 	}
-	grad, err := (reluDiffOp{}).Do(sum, ydv.d)
+	grad, err := reluDiffOp{reluOp: reluOp{maxProcs: op.maxProcs, serial: op.serial}}.Do(sum, ydv.d)
 	if err != nil {
 		return err
 	}
@@ -100,7 +106,11 @@ func (op addReluOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) err
 	return addDeriv(bdv, grad)
 }
 
-type reluOp struct{ serial bool }
+type reluOp struct {
+	maxProcs
+
+	serial bool
+}
 
 func (op reluOp) Arity() int { return 1 }
 
@@ -116,6 +126,8 @@ func (op reluOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	}
 	return s[0].Clone(), nil
 }
+
+func (op reluOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
 
 func (op reluOp) Do(inputs ...Value) (Value, error) {
 	if err := checkArity(op, len(inputs)); err != nil {
@@ -161,9 +173,9 @@ func (op reluOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	return doKernel(op, prealloc, inputs,
 		func(out []float32, in []*tensor.Dense) {
 			x := in[0].Float32s()
-			opPar(op.serial)(len(x), 65536, func(from, to int) { simd.ReLU(out[from:to], x[from:to]) })
+			op.loops(op.serial).parallelFor(len(x), 65536, func(from, to int) { simd.ReLU(out[from:to], x[from:to]) })
 		},
-		func(out []float64, in []*tensor.Dense) { reluForwardPar(opPar(op.serial), out, in[0].Float64s()) })
+		func(out []float64, in []*tensor.Dense) { reluForward(op.loops(op.serial), out, in[0].Float64s()) })
 }
 
 func (op reluOp) ownsResult()               {}
@@ -188,7 +200,7 @@ func (op reluOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) error 
 		return err
 	}
 	xdv, ydv := getDV(inputs[0], output)
-	grad, err := (reluDiffOp{}).Do(xdv.Value, ydv.d)
+	grad, err := reluDiffOp{reluOp: reluOp{maxProcs: op.maxProcs, serial: op.serial}}.Do(xdv.Value, ydv.d)
 	if err != nil {
 		return err
 	}
@@ -233,6 +245,8 @@ func (op reluDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	}
 	return s[0].Clone(), nil
 }
+
+func (op reluDiffOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
 
 func (op reluDiffOp) Do(inputs ...Value) (Value, error) {
 	if err := checkArity(op, len(inputs)); err != nil {
@@ -280,8 +294,8 @@ func (op reluDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 		return out, nil
 	}
 	return doKernel(op, prealloc, inputs,
-		func(out []float32, in []*tensor.Dense) { reluBackward(out, in[0].Float32s(), in[1].Float32s(), op.strict) },
-		func(out []float64, in []*tensor.Dense) { reluBackward(out, in[0].Float64s(), in[1].Float64s(), op.strict) })
+		func(out []float32, in []*tensor.Dense) { reluBackward(op.maxProcs, out, in[0].Float32s(), in[1].Float32s(), op.strict) },
+		func(out []float64, in []*tensor.Dense) { reluBackward(op.maxProcs, out, in[0].Float64s(), in[1].Float64s(), op.strict) })
 }
 
 func (op reluDiffOp) pass(v any) bool {
@@ -333,12 +347,8 @@ func (op reluDiffOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) er
 	return addDeriv(gdv, grad)
 }
 
-func reluForward[T float](out, x []T) {
-	reluForwardPar(parallelFor, out, x)
-}
-
-func reluForwardPar[T float](par func(int, int, func(int, int)), out, x []T) {
-	par(len(x), 8192, func(from, to int) {
+func reluForward[T float](p maxProcs, out, x []T) {
+	p.parallelFor(len(x), 8192, func(from, to int) {
 		o, s := out[from:to], x[from:to]
 		for i, v := range s {
 			if v < 0 {
@@ -350,8 +360,8 @@ func reluForwardPar[T float](par func(int, int, func(int, int)), out, x []T) {
 	})
 }
 
-func reluBackward[T float](out, x, g []T, strict bool) {
-	parallelFor(len(x), 8192, func(from, to int) {
+func reluBackward[T float](p maxProcs, out, x, g []T, strict bool) {
+	p.parallelFor(len(x), 8192, func(from, to int) {
 		o, s, grad := out[from:to], x[from:to], g[from:to]
 		if strict {
 			for i, v := range s {

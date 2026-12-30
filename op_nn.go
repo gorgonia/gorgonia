@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"hash"
 	"math"
-	"runtime"
-	"sync"
 	"time"
 
 	"github.com/chewxy/hm"
@@ -160,6 +158,8 @@ func (op randomOp) String() string {
 }
 
 type im2colOp struct {
+	maxProcs
+
 	h, w                 int // kernel height and width
 	padH, padW           int
 	strideH, strideW     int
@@ -197,6 +197,8 @@ func (op im2colOp) InferShape(shapes ...DimSizer) (retVal tensor.Shape, err erro
 	}
 	return nil, errors.Errorf("expected tensor.Shape. got %T instead", shapes[0])
 }
+
+func (op im2colOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
 
 func (op im2colOp) Do(inputs ...Value) (retVal Value, err error) {
 	if err = checkArity(op, len(inputs)); err != nil {
@@ -333,14 +335,12 @@ func (op im2colOp) do(prealloc, input Value) (retVal Value, err error) {
 	chanStride := h * w
 	inRowStride := inputStrides[2]
 
-	var wg sync.WaitGroup
-	workers := make(chan struct{}, runtime.NumCPU())
 	switch input.Dtype() {
 	case tensor.Float64:
 		imData := input.Data().([]float64)
 		colData := prealloc.Data().([]float64)
 
-		for i := 0; i < b; i++ {
+		op.runInParallel(0, b, func(i int) {
 			imStart := i * batchStrideIm
 			colStart := i * batchStrideCol
 			imEnd := imStart + batchStrideIm
@@ -352,14 +352,12 @@ func (op im2colOp) do(prealloc, input Value) (retVal Value, err error) {
 			if colEnd >= len(colData) {
 				colEnd = len(colData)
 			}
-			wg.Add(1)
-
-			go op.f64s(c, h, w, chanStride, inRowStride, retHeight, retWidth, imData[imStart:imEnd], colData[colStart:colEnd], &wg, workers)
-		}
+			op.f64s(c, h, w, chanStride, inRowStride, retHeight, retWidth, imData[imStart:imEnd], colData[colStart:colEnd])
+		})
 	case tensor.Float32:
 		imData := input.Data().([]float32)
 		colData := prealloc.Data().([]float32)
-		for i := 0; i < b; i++ {
+		op.runInParallel(0, b, func(i int) {
 			imStart := i * batchStrideIm
 			colStart := i * batchStrideCol
 			imEnd := imStart + batchStrideIm
@@ -371,19 +369,15 @@ func (op im2colOp) do(prealloc, input Value) (retVal Value, err error) {
 			if colEnd >= len(colData) {
 				colEnd = len(colData)
 			}
-			wg.Add(1)
-
-			go op.f32s(c, h, w, chanStride, inRowStride, retHeight, retWidth, imData[imStart:imEnd], colData[colStart:colEnd], &wg, workers)
-		}
+			op.f32s(c, h, w, chanStride, inRowStride, retHeight, retWidth, imData[imStart:imEnd], colData[colStart:colEnd])
+		})
 	default:
 		return nil, errors.Errorf(nyiFail, "im2col", input.Dtype())
 	}
-	wg.Wait()
 	return prealloc, nil
 }
 
-func (op im2colOp) f64s(chans, height, width, chanStride, inRowStride, retHeight, retWidth int, im, col []float64, wg *sync.WaitGroup, workers chan struct{}) {
-	workers <- struct{}{}
+func (op im2colOp) f64s(chans, height, width, chanStride, inRowStride, retHeight, retWidth int, im, col []float64) {
 	var colIdx, inputRow, inputCol int
 	for outputRow := 0; outputRow < retHeight; outputRow++ {
 		for outputCol := 0; outputCol < retWidth; outputCol++ {
@@ -409,12 +403,9 @@ func (op im2colOp) f64s(chans, height, width, chanStride, inRowStride, retHeight
 			}
 		}
 	}
-	<-workers
-	wg.Done()
 }
 
-func (op im2colOp) f32s(chans, height, width, chanStride, inRowStride, retHeight, retWidth int, im, col []float32, wg *sync.WaitGroup, workers chan struct{}) {
-	workers <- struct{}{}
+func (op im2colOp) f32s(chans, height, width, chanStride, inRowStride, retHeight, retWidth int, im, col []float32) {
 	var colIdx, inputRow, inputCol int
 	for outputRow := 0; outputRow < retHeight; outputRow++ {
 		for outputCol := 0; outputCol < retWidth; outputCol++ {
@@ -440,8 +431,6 @@ func (op im2colOp) f32s(chans, height, width, chanStride, inRowStride, retHeight
 			}
 		}
 	}
-	<-workers
-	wg.Done()
 }
 
 type col2imOp struct {
@@ -464,6 +453,8 @@ func (op col2imOp) Type() hm.Type {
 func (op col2imOp) InferShape(shapes ...DimSizer) (retVal tensor.Shape, err error) {
 	return tensor.Shape{op.unpaddedB, op.unpaddedC, op.unpaddedH, op.unpaddedW}, nil
 }
+
+func (op col2imOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
 
 func (op col2imOp) Do(inputs ...Value) (retVal Value, err error) {
 	if err = checkArity(op, len(inputs)); err != nil {
@@ -515,62 +506,28 @@ func (op col2imOp) do(prealloc, input Value) (retVal Value, err error) {
 	chanStride := retHeight * retWidth
 	batchStrideCol := h * w * s[3]
 
-	var imStart, imEnd, colStart, colEnd int
-	imEnd = imStart + batchStrideIm
-	colEnd = colStart + batchStrideCol
-
-	var wg sync.WaitGroup
-	workers := make(chan struct{}, runtime.NumCPU())
 	switch input.Dtype() {
 	case tensor.Float64:
 		colData := input.Data().([]float64)
 		imData := prealloc.Data().([]float64)
-		for i := 0; i < b; i++ {
-			wg.Add(1)
-			go op.f64s(c, retHeight, retWidth, chanStride, h, w, colData[colStart:colEnd], imData[imStart:imEnd], &wg, workers)
-
-			colStart += batchStrideCol
-			colEnd += batchStrideCol
-
-			imStart += batchStrideIm
-			imEnd += batchStrideIm
-
-			if imEnd > len(imData) {
-				imEnd = len(imData)
-			}
-			if colEnd > len(colData) {
-				colEnd = len(colData)
-			}
-		}
+		op.runInParallel(0, b, func(i int) {
+			im := imData[i*batchStrideIm : (i+1)*batchStrideIm]
+			op.f64s(c, retHeight, retWidth, chanStride, h, w, colData[i*batchStrideCol:(i+1)*batchStrideCol], im)
+		})
 	case tensor.Float32:
 		colData := input.Data().([]float32)
 		imData := prealloc.Data().([]float32)
-		for i := 0; i < b; i++ {
-			wg.Add(1)
-			go op.f32s(c, retHeight, retWidth, chanStride, h, w, colData[colStart:colEnd], imData[imStart:imEnd], &wg, workers)
-
-			colStart += batchStrideCol
-			colEnd += batchStrideCol
-
-			imStart += batchStrideIm
-			imEnd += batchStrideIm
-
-			if imEnd > len(imData) {
-				imEnd = len(imData)
-			}
-			if colEnd > len(colData) {
-				colEnd = len(colData)
-			}
-		}
+		op.runInParallel(0, b, func(i int) {
+			im := imData[i*batchStrideIm : (i+1)*batchStrideIm]
+			op.f32s(c, retHeight, retWidth, chanStride, h, w, colData[i*batchStrideCol:(i+1)*batchStrideCol], im)
+		})
 	default:
 		return nil, errors.Errorf(nyiFail, "col2im", input.Dtype())
 	}
-	wg.Wait()
 	return prealloc, nil
 }
 
-func (op col2imOp) f64s(chans, height, width, chanStride, retHeight, retWidth int, col, im []float64, wg *sync.WaitGroup, workers chan struct{}) {
-	workers <- struct{}{}
+func (op col2imOp) f64s(chans, height, width, chanStride, retHeight, retWidth int, col, im []float64) {
 	// memset im to 0
 	for i := 0; i < len(im); i++ {
 		im[i] = 0
@@ -599,12 +556,9 @@ func (op col2imOp) f64s(chans, height, width, chanStride, retHeight, retWidth in
 			}
 		}
 	}
-	<-workers
-	wg.Done()
 }
 
-func (op col2imOp) f32s(chans, height, width, chanStride, retHeight, retWidth int, col, im []float32, wg *sync.WaitGroup, workers chan struct{}) {
-	workers <- struct{}{}
+func (op col2imOp) f32s(chans, height, width, chanStride, retHeight, retWidth int, col, im []float32) {
 	// memset im to 0
 	for i := 0; i < len(im); i++ {
 		im[i] = 0
@@ -633,8 +587,6 @@ func (op col2imOp) f32s(chans, height, width, chanStride, retHeight, retWidth in
 			}
 		}
 	}
-	<-workers
-	wg.Done()
 }
 
 // It's important to note that this op actually produces TWO values - one argmax, which will be used
@@ -644,6 +596,8 @@ func (op col2imOp) f32s(chans, height, width, chanStride, retHeight, retWidth in
 // There are alternative ways of designing this op, but they all don't particularly seem nice.
 // Caffe's technique seemed the nicest.
 type maxPoolOp struct {
+	maxProcs
+
 	// Shape of Input
 	unpaddedB int
 	unpaddedC int
@@ -658,9 +612,12 @@ type maxPoolOp struct {
 
 	// execution state
 	// the mask is only allocated & filled when needed for differentiation
-	mask   tensor.Tensor
+	*maxPoolState
 	noMask bool
 }
+
+// maxPoolState is what an op leaves for its derivative. Copies of an op share it.
+type maxPoolState struct{ mask tensor.Tensor }
 
 func newMaxPoolOp(inputShape, kernel tensor.Shape, pad, stride []int) *maxPoolOp {
 	padNorth := pad[0]
@@ -676,6 +633,8 @@ func newMaxPoolOp(inputShape, kernel tensor.Shape, pad, stride []int) *maxPoolOp
 		padEast = pad[3]
 	}
 	return &maxPoolOp{
+		maxPoolState: new(maxPoolState),
+
 		// Shape of Input
 		unpaddedB: inputShape[0],
 		unpaddedC: inputShape[1],
@@ -708,6 +667,12 @@ func (op *maxPoolOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 		return op.calcShape(s), nil
 	}
 	return nil, errors.Errorf("Expected a shape")
+}
+
+func (op *maxPoolOp) WithMaxProcs(n int) Op {
+	limited := *op
+	limited.maxProcs = newMaxProcs(n)
+	return &limited
 }
 
 func (op *maxPoolOp) Do(inputs ...Value) (retVal Value, err error) {
@@ -904,7 +869,7 @@ func (op *maxPoolOp) f32sNoMask(batches, channels, outH, outW, inH, inW,
 		}
 	}
 
-	parallelFor(totalPlanes, 1, func(from, to int) {
+	op.parallelFor(totalPlanes, 1, func(from, to int) {
 		for plane := from; plane < to; plane++ {
 			inPlane := inData[plane*inStride:]
 			outPlane := outData[plane*outStride:]
@@ -996,7 +961,7 @@ func (op *maxPoolOp) f32s(batches, channels, outH, outW, inH, inW,
 
 	totalPlanes := batches * channels
 	is3x3 := op.h == 3 && op.w == 3
-	parallelFor(totalPlanes, 1, func(from, to int) {
+	op.parallelFor(totalPlanes, 1, func(from, to int) {
 		for plane := from; plane < to; plane++ {
 			inPlane := inData[plane*inStride:]
 			outPlane := outData[plane*outStride:]
@@ -1107,7 +1072,7 @@ func (op *maxPoolOp) f64s(batches, channels, outH, outW, inH, inW,
 	}
 
 	totalPlanes := batches * channels
-	parallelFor(totalPlanes, 1, func(from, to int) {
+	op.parallelFor(totalPlanes, 1, func(from, to int) {
 		for plane := from; plane < to; plane++ {
 			inPlane := inData[plane*inStride:]
 			outPlane := outData[plane*outStride:]
@@ -1159,6 +1124,10 @@ func (op *maxPoolDiffOp) Type() hm.Type {
 func (op *maxPoolDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	s := inputs[0].(tensor.Shape).Clone()
 	return s, nil
+}
+
+func (op *maxPoolDiffOp) WithMaxProcs(n int) Op {
+	return &maxPoolDiffOp{op.maxPoolOp.WithMaxProcs(n).(*maxPoolOp)}
 }
 
 func (op *maxPoolDiffOp) Do(inputs ...Value) (Value, error) {
@@ -1349,6 +1318,8 @@ func (op *clampOp) String() string   { return fmt.Sprintf("ConstClamp{%f, %f}()"
 // 	γ(x - μ) / σ + β
 // γ is the scaling factor and β is the offset factor. These are created by BatchNorm()
 type BatchNormOp struct {
+	maxProcs
+
 	momentum float64 // momentum for the moving average
 	epsilon  float64 // small variance to be added to avoid dividing by 0
 	dims     int     // 2 or 4. defaults to 4
@@ -1385,6 +1356,12 @@ func (op *BatchNormOp) InferShape(ns ...DimSizer) (tensor.Shape, error) {
 	}
 
 	return ns[0].(tensor.Shape).Clone(), nil
+}
+
+func (op *BatchNormOp) WithMaxProcs(n int) Op {
+	limited := *op
+	limited.maxProcs = newMaxProcs(n)
+	return &limited
 }
 
 // Do performs the batchnorm computation on the values
@@ -1552,7 +1529,7 @@ func (op *BatchNormOp) updateStatsF64(batchSize, channels, spatialDim int, input
 	n := spatialDim * batchSize
 
 	if spatialDim == 1 { // image size = 1
-		runInParallel(0, channels, func(c int) {
+		op.runInParallel(0, channels, func(c int) {
 			for s := 0; s < batchSize; s++ {
 				i := s*channels + c
 
@@ -1573,7 +1550,7 @@ func (op *BatchNormOp) updateStatsF64(batchSize, channels, spatialDim int, input
 			runningVar[c] = (momentum*unbiasedVar + (1-momentum)*runningVar[c])
 		})
 	} else { // image size > 1
-		runInParallel(0, channels, func(c int) {
+		op.runInParallel(0, channels, func(c int) {
 			for s := 0; s < batchSize; s++ {
 				for d := 0; d < spatialDim; d++ {
 					i := s*channels*spatialDim + c*spatialDim + d
@@ -1614,7 +1591,7 @@ func (op *BatchNormOp) calculateAlphaAndBetaF64(batchSize, channels, spatialDim 
 	alpha = op.alpha.Float64s()
 	beta = op.beta.Float64s()
 
-	runInParallel(0, channels, func(c int) {
+	op.runInParallel(0, channels, func(c int) {
 		var invStd, mean float64
 
 		if op.training {
@@ -1657,7 +1634,7 @@ func (op *BatchNormOp) f64s(input, output *tensor.Dense) (err error) {
 	outputF64s := output.Float64s()
 
 	if spatialDim == 1 {
-		runInParallel(0, batchSize, func(s int) {
+		op.runInParallel(0, batchSize, func(s int) {
 			for c := 0; c < channels; c++ {
 				i := s*channels + c
 
@@ -1665,7 +1642,7 @@ func (op *BatchNormOp) f64s(input, output *tensor.Dense) (err error) {
 			}
 		})
 	} else {
-		runInParallel(0, channels, func(c int) {
+		op.runInParallel(0, channels, func(c int) {
 			for s := 0; s < batchSize; s++ {
 				for d := 0; d < spatialDim; d++ {
 					i := s*channels*spatialDim + c*spatialDim + d
@@ -1695,7 +1672,7 @@ func (op *BatchNormOp) updateStatsF32(batchSize, channels, spatialDim int, input
 	n := spatialDim * batchSize
 
 	if spatialDim == 1 { // image size = 1
-		runInParallel(0, channels, func(c int) {
+		op.runInParallel(0, channels, func(c int) {
 			for s := 0; s < batchSize; s++ {
 				i := s*channels + c
 
@@ -1716,7 +1693,7 @@ func (op *BatchNormOp) updateStatsF32(batchSize, channels, spatialDim int, input
 			runningVar[c] = (momentum*unbiasedVar + (1-momentum)*(runningVar[c]))
 		})
 	} else { // image size > 1
-		runInParallel(0, channels, func(c int) {
+		op.runInParallel(0, channels, func(c int) {
 			for s := 0; s < batchSize; s++ {
 				for d := 0; d < spatialDim; d++ {
 					i := s*channels*spatialDim + c*spatialDim + d
@@ -1758,7 +1735,7 @@ func (op *BatchNormOp) calculateAlphaAndBetaF32(batchSize, channels, spatialDim 
 	alpha = op.alpha.Float32s()
 	beta = op.beta.Float32s()
 
-	runInParallel(0, channels, func(c int) {
+	op.runInParallel(0, channels, func(c int) {
 		var invStd, mean float32
 
 		if op.training {
@@ -1804,7 +1781,7 @@ func (op *BatchNormOp) f32s(input, output *tensor.Dense) (err error) {
 	outputF32s := output.Float32s()
 
 	if spatialDim == 1 {
-		runInParallel(0, batchSize, func(s int) {
+		op.runInParallel(0, batchSize, func(s int) {
 			for c := 0; c < channels; c++ {
 				i := s*channels + c
 
@@ -1813,7 +1790,7 @@ func (op *BatchNormOp) f32s(input, output *tensor.Dense) (err error) {
 		})
 
 	} else {
-		runInParallel(0, channels, func(c int) {
+		op.runInParallel(0, channels, func(c int) {
 			for s := 0; s < batchSize; s++ {
 				for d := 0; d < spatialDim; d++ {
 					i := s*channels*spatialDim + c*spatialDim + d
@@ -1849,6 +1826,10 @@ func (op *batchnormDiffOp) InferShape(ns ...DimSizer) (tensor.Shape, error) {
 	originalShape := ns[0].(tensor.Shape).Clone()
 
 	return originalShape, nil
+}
+
+func (op *batchnormDiffOp) WithMaxProcs(n int) Op {
+	return &batchnormDiffOp{op.BatchNormOp.WithMaxProcs(n).(*BatchNormOp)}
 }
 
 func (op *batchnormDiffOp) Do(values ...Value) (Value, error) {
@@ -1931,7 +1912,7 @@ func (op *batchnormDiffOp) f64s(input, prealloc, outGrad *tensor.Dense) (err err
 	n := batchSize * spatialDim
 
 	if spatialDim == 1 {
-		runInParallel(0, channels, func(c int) {
+		op.runInParallel(0, channels, func(c int) {
 			dotp := float64(0.0)
 			sum := 0.0
 
@@ -1976,7 +1957,7 @@ func (op *batchnormDiffOp) f64s(input, prealloc, outGrad *tensor.Dense) (err err
 			}
 		})
 	} else {
-		runInParallel(0, channels, func(c int) {
+		op.runInParallel(0, channels, func(c int) {
 			dotp := float64(0.0)
 			sum := 0.0
 
@@ -2042,7 +2023,7 @@ func (op *batchnormDiffOp) f32s(input, prealloc, outGrad *tensor.Dense) (err err
 	n := batchSize * spatialDim
 
 	if spatialDim == 1 {
-		runInParallel(0, channels, func(c int) {
+		op.runInParallel(0, channels, func(c int) {
 			dotp := float32(0.0)
 			sum := float32(0.0)
 
@@ -2087,7 +2068,7 @@ func (op *batchnormDiffOp) f32s(input, prealloc, outGrad *tensor.Dense) (err err
 			}
 		})
 	} else {
-		runInParallel(0, channels, func(c int) {
+		op.runInParallel(0, channels, func(c int) {
 			dotp := float32(0.0)
 			sum := float32(0.0)
 
@@ -2135,7 +2116,7 @@ func (op *batchnormDiffOp) f32s(input, prealloc, outGrad *tensor.Dense) (err err
 	return nil
 }
 
-type globalAveragePoolOp struct{}
+type globalAveragePoolOp struct{ maxProcs }
 
 func (g *globalAveragePoolOp) Arity() int {
 	return 1
@@ -2166,21 +2147,27 @@ func (g *globalAveragePoolOp) InferShape(inputs ...DimSizer) (tensor.Shape, erro
 	return tensor.Shape{b, c, 1, 1}, nil
 }
 
+func (op *globalAveragePoolOp) WithMaxProcs(n int) Op {
+	limited := *op
+	limited.maxProcs = newMaxProcs(n)
+	return &limited
+}
+
 func (g *globalAveragePoolOp) Do(inputs ...Value) (Value, error) { return doAlloc(g, inputs) }
 
 func (g *globalAveragePoolOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	return doKernel(g, prealloc, inputs,
-		func(out []float32, in []*tensor.Dense) { averageChunks(out, in[0].Float32s()) },
-		func(out []float64, in []*tensor.Dense) { averageChunks(out, in[0].Float64s()) })
+		func(out []float32, in []*tensor.Dense) { averageChunks(g.maxProcs, out, in[0].Float32s()) },
+		func(out []float64, in []*tensor.Dense) { averageChunks(g.maxProcs, out, in[0].Float64s()) })
 }
 
 // averageChunks sets each element of out to the average of a chunk of in. All chunks have the same size.
-func averageChunks[T float](out, in []T) {
+func averageChunks[T float](p maxProcs, out, in []T) {
 	if len(out) == 0 {
 		return
 	}
 	size := len(in) / len(out)
-	parallelFor(len(out), grainOf(size), func(from, to int) {
+	p.parallelFor(len(out), grainOf(size), func(from, to int) {
 		for i := from; i < to; i++ {
 			out[i] = sumOf(chunk(in, i, size)) / T(size)
 		}

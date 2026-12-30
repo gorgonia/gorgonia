@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"hash"
 	"math"
-	"runtime"
 	"sync"
 
 	"github.com/chewxy/hm"
@@ -39,6 +38,8 @@ func GRN(x, gamma, beta *Node, eps float32) (*Node, error) {
 }
 
 type grnOp struct {
+	maxProcs
+
 	eps float32
 }
 
@@ -77,6 +78,8 @@ func (op grnOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	return xs.Clone(), nil
 }
 
+func (op grnOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op grnOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op grnOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
@@ -84,7 +87,7 @@ func (op grnOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 		func(out []float32, in []*tensor.Dense) {
 			sh := in[0].Shape()
 			n, hw, c := sh[0], sh[1]*sh[2], sh[3]
-			grnForwardF32(out, in[0].Float32s(), in[1].Float32s(), in[2].Float32s(), n, hw, c, op.eps)
+			grnForwardF32(op.maxProcs, out, in[0].Float32s(), in[1].Float32s(), in[2].Float32s(), n, hw, c, op.eps)
 		},
 		func(out []float64, in []*tensor.Dense) { panic("GRN only supports float32") })
 }
@@ -116,11 +119,11 @@ func borrowGRNF64(n int) (*[]float64, int) {
 	return &b, idx
 }
 
-func grnForwardF32(out, x, gamma, beta []float32, n, hw, c int, eps float32) {
+func grnForwardF32(p maxProcs, out, x, gamma, beta []float32, n, hw, c int, eps float32) {
 	if n == 0 || hw == 0 || c == 0 {
 		return
 	}
-	chunks := runtime.GOMAXPROCS(0)
+	chunks := p.procs()
 	if hw*c < 16384 || chunks < 1 {
 		chunks = 1
 	} else {
@@ -148,7 +151,7 @@ func grnForwardF32(out, x, gamma, beta []float32, n, hw, c int, eps float32) {
 			}
 		} else {
 			clear(partials[:chunks*c])
-			parallelFor(chunks, 1, func(from, to int) {
+			p.parallelFor(chunks, 1, func(from, to int) {
 				for p := from; p < to; p++ {
 					r0 := p * hw / chunks
 					r1 := (p + 1) * hw / chunks
@@ -193,7 +196,7 @@ func grnForwardF32(out, x, gamma, beta []float32, n, hw, c int, eps float32) {
 				simd.MulAddVecF32(oBatch[r*c:(r+1)*c], xBatch[r*c:(r+1)*c], scale, beta)
 			}
 		} else {
-			parallelFor(hw, rowGrain, func(r0, r1 int) {
+			p.parallelFor(hw, rowGrain, func(r0, r1 int) {
 				for r := r0; r < r1; r++ {
 					simd.MulAddVecF32(oBatch[r*c:(r+1)*c], xBatch[r*c:(r+1)*c], scale, beta)
 				}

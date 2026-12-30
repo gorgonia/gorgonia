@@ -636,6 +636,8 @@ func (op elemUnaryOp) do(a Value, opts ...tensor.FuncOpt) (retVal Value, err err
 /* LINEAR ALGEBRA RELATED OPERATIONS */
 
 type linAlgBinOp struct {
+	maxProcs
+
 	āBinaryOperator
 	transA, transB bool
 }
@@ -744,8 +746,10 @@ func (op linAlgBinOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (
 	}
 
 	o := op.āBinaryOperator
-	return āBinOpDiffs[o](ctx, op.transA, op.transB, inputs[0], inputs[1], output)
+	return āBinOpDiffs[o](ctx, op.maxProcs, op.transA, op.transB, inputs[0], inputs[1], output)
 }
+
+func (op linAlgBinOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
 
 func (op linAlgBinOp) Do(inputs ...Value) (retVal Value, err error) { return op.do(inputs) }
 func (op linAlgBinOp) ReturnsPtr() bool                             { return true }
@@ -870,7 +874,13 @@ func (op linAlgBinOp) do(inputs []Value, opts ...tensor.FuncOpt) (retVal Value, 
 
 	switch op.āBinaryOperator {
 	case matMulOperator:
-		retVal, err = tensor.MatMul(a, b, opts...)
+		var c tensor.Tensor
+		if c, err = tensor.MatMul(op.limit(a), b, opts...); err == nil {
+			if len(opts) == 0 { // otherwise c is a tensor of the caller
+				op.unlimit(c, a)
+			}
+			retVal = c
+		}
 	case matVecMulOperator:
 		retVal, err = tensor.MatVecMul(a, b, opts...)
 	case vecDotOperator:
@@ -885,7 +895,7 @@ func (op linAlgBinOp) do(inputs []Value, opts ...tensor.FuncOpt) (retVal Value, 
 		retVal, err = tensor.Outer(a, b, opts...)
 	case batchedMatMulOperator:
 		// checks were done when the op was created
-		retVal, err = batchedMatMul(a, b, nil, op.transA, op.transB, false)
+		retVal, err = batchedMatMul(op.maxProcs, a, b, nil, op.transA, op.transB, false)
 	}
 
 	if err != nil {
@@ -901,10 +911,12 @@ func (op linAlgBinOp) preallocBatchMatMul(incr bool, prealloc Value, inputs ...V
 	}
 	a, b := inputs[0].(tensor.Tensor), inputs[1].(tensor.Tensor)
 	c := prealloc.(tensor.Tensor)
-	return batchedMatMul(a, b, c, op.transA, op.transB, incr)
+	return batchedMatMul(op.maxProcs, a, b, c, op.transA, op.transB, incr)
 }
 
 type tensordotOp struct {
+	maxProcs
+
 	aAxes   []int
 	bAxes   []int
 	aDims   int
@@ -982,6 +994,8 @@ func (op tensordotOp) InferShape(ds ...DimSizer) (tensor.Shape, error) {
 	return tensor.Shape(shapeBacking), nil
 }
 
+func (op tensordotOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op tensordotOp) Do(vals ...Value) (Value, error) {
 	if err := checkArity(op, len(vals)); err != nil {
 		return nil, errors.Wrap(err, "tensordot")
@@ -992,7 +1006,12 @@ func (op tensordotOp) Do(vals ...Value) (Value, error) {
 		return nil, errors.Wrap(err, "tensordot - valuesToTensors failed")
 	}
 
-	return tensor.Contract(ts[0], ts[1], op.aAxes, op.bAxes)
+	retVal, err := tensor.Contract(op.limit(ts[0]), ts[1], op.aAxes, op.bAxes)
+	if err != nil {
+		return nil, err
+	}
+	op.unlimit(retVal, ts[0])
+	return retVal, nil
 }
 
 func (op tensordotOp) ReturnsPtr() bool { return true }
@@ -1150,7 +1169,7 @@ func (op tensordotOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) e
 					odvdDense.Reshape(1, odvdDenseVecDims)
 				}
 
-				tensordot, err = otherdvvDense.MatMul(odvdDense)
+				tensordot, err = op.limit(otherdvvDense).(*tensor.Dense).MatMul(odvdDense)
 
 				// Undo Reshape
 				if otherdvvDenseReshaped {
@@ -1162,7 +1181,7 @@ func (op tensordotOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) e
 				}
 
 			default:
-				tensordot, err = otherdvvDense.TensorMul(odvdDense, dOtherAxes, dOutputAxes)
+				tensordot, err = op.limit(otherdvvDense).(*tensor.Dense).TensorMul(odvdDense, dOtherAxes, dOutputAxes)
 
 			}
 

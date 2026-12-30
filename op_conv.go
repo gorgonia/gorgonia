@@ -52,6 +52,8 @@ func groupedConv2d(im, filter, bias *Node, pad, stride, dilation []int, groups i
 }
 
 type conv2dOp struct {
+	maxProcs
+
 	pad, stride, dilation [2]int
 	groups                int
 	bias                  bool
@@ -101,6 +103,8 @@ func (op conv2dOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	}
 	return tensor.Shape{im[0], filter[0], c.oh, c.ow}, nil
 }
+
+func (op conv2dOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
 
 func (op conv2dOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
@@ -190,6 +194,8 @@ func (op conv2dDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	}
 	return tensor.Shape(op.shape[:]).Clone(), nil
 }
+
+func (op conv2dDiffOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
 
 func (op conv2dDiffOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
@@ -284,10 +290,10 @@ func convForward[T float](op conv2dOp, out []T, in []*tensor.Dense) {
 		}
 	}
 
-	par := opPar(op.serial)
+	p := op.loops(op.serial)
 	if c.depthwise() {
 		ks, mult := c.kh*c.kw, c.oc/c.ic
-		par(c.n*c.oc, grainOf(size*ks/4), func(from, to int) {
+		p.parallelFor(c.n*c.oc, grainOf(size*ks/4), func(from, to int) {
 			for i := from; i < to; i++ {
 				n, o := i/c.oc, i%c.oc
 				dst := out[i*size : (i+1)*size]
@@ -309,9 +315,10 @@ func convForward[T float](op conv2dOp, out []T, in []*tensor.Dense) {
 	ks := gic * c.kh * c.kw
 	pointwise := c.kh == 1 && c.kw == 1 && c.stride == [2]int{1, 1} && c.pad == [2]int{0, 0}
 
+	inner := op.inEach(c.n * g)
 	fillChannels := func(dst []T, chOffset int, parallel bool) {
 		if parallel {
-			parallelFor(goc, grainOf(size/4), func(from, to int) {
+			p.parallelFor(goc, grainOf(size/4), func(from, to int) {
 				for o := from; o < to; o++ {
 					fill(dst[o*size:(o+1)*size], chOffset+o)
 				}
@@ -329,18 +336,18 @@ func convForward[T float](op conv2dOp, out []T, in []*tensor.Dense) {
 	}
 
 	if pointwise {
-		par(c.n*g, 1, func(from, to int) {
-			parInner := !op.serial && c.n*g == 1
+		p.parallelFor(c.n*g, 1, func(from, to int) {
+			parInner := c.n*g == 1
 			for i := from; i < to; i++ {
 				src := im[i*gic*size : (i+1)*gic*size]
 				dst := out[i*goc*size : (i+1)*goc*size]
 				if bias != nil {
 					fillChannels(dst, (i%g)*goc, parInner)
 				}
-				gemm(false, false, goc, size, gic, 1, filter[(i%g)*goc*gic:(i%g+1)*goc*gic], src, beta, dst)
+				gemm(inner, false, false, goc, size, gic, 1, filter[(i%g)*goc*gic:(i%g+1)*goc*gic], src, beta, dst)
 				if op.relu {
 					if parInner {
-						parallelFor(len(dst), 65536, func(a, b int) { applyReLU(dst[a:b]) })
+						p.parallelFor(len(dst), 65536, func(a, b int) { applyReLU(dst[a:b]) })
 					} else {
 						applyReLU(dst)
 					}
@@ -364,8 +371,8 @@ func convForward[T float](op conv2dOp, out []T, in []*tensor.Dense) {
 		}
 	}
 
-	par(c.n*g, 1, func(from, to int) {
-		parInner := !op.serial && c.n*g == 1
+	p.parallelFor(c.n*g, 1, func(from, to int) {
+		parInner := c.n*g == 1
 		colsBuf := borrowCols[T](ks * stripH * c.ow)
 		for i := from; i < to; i++ {
 			imSlice := im[i*gic*c.h*c.w : (i+1)*gic*c.h*c.w]
@@ -381,12 +388,12 @@ func convForward[T float](op conv2dOp, out []T, in []*tensor.Dense) {
 				}
 				stripSize := (yEnd - yStart) * c.ow
 				cols := (*colsBuf)[:ks*stripSize]
-				im2colsStrip(c, gic, imSlice, cols, yStart, yEnd, parInner)
-				gemmStrided(false, false, goc, stripSize, ks, 1, filt, cols, beta, dst[yStart*c.ow:], size)
+				im2colsStrip(p, c, gic, imSlice, cols, yStart, yEnd, parInner)
+				gemmStrided(inner, false, false, goc, stripSize, ks, 1, filt, cols, beta, dst[yStart*c.ow:], size)
 				if op.relu {
 					colOff := yStart * c.ow
 					if parInner {
-						parallelFor(goc, grainOf(stripSize/4), func(a, b int) {
+						p.parallelFor(goc, grainOf(stripSize/4), func(a, b int) {
 							for o := a; o < b; o++ {
 								applyReLU(dst[o*size+colOff : o*size+colOff+stripSize])
 							}
@@ -429,7 +436,7 @@ func convBackward[T float](op conv2dDiffOp, out []T, in []*tensor.Dense) {
 	switch {
 	case c.depthwise() && op.wrt == 0:
 		ks, mult := c.kh*c.kw, c.oc/c.ic
-		parallelFor(c.n*c.ic, grainOf(size*ks*mult/4), func(from, to int) {
+		op.parallelFor(c.n*c.ic, grainOf(size*ks*mult/4), func(from, to int) {
 			for i := from; i < to; i++ {
 				n, ic := i/c.ic, i%c.ic
 				dst := out[i*imSize : (i+1)*imSize]
@@ -445,7 +452,7 @@ func convBackward[T float](op conv2dDiffOp, out []T, in []*tensor.Dense) {
 		})
 	case c.depthwise():
 		ks, mult := c.kh*c.kw, c.oc/c.ic
-		parallelFor(c.oc, grainOf(size*ks*c.n/4), func(from, to int) {
+		op.parallelFor(c.oc, grainOf(size*ks*c.n/4), func(from, to int) {
 			for o := from; o < to; o++ {
 				dst := chunk(out, o, ks)
 				clear(dst)
@@ -462,10 +469,11 @@ func convBackward[T float](op conv2dDiffOp, out []T, in []*tensor.Dense) {
 		g := c.groups
 		gic, goc := c.ic/g, c.oc/g
 		ks := gic * c.kh * c.kw
-		parallelFor(c.n*g, 1, func(from, to int) {
+		inner := op.inEach(c.n * g)
+		op.parallelFor(c.n*g, 1, func(from, to int) {
 			cols := make([]T, ks*size)
 			for i := from; i < to; i++ {
-				gemm(true, false, ks, size, goc, 1, other[(i%g)*goc*ks:(i%g+1)*goc*ks], grad[i*goc*size:(i+1)*goc*size], 0, cols)
+				gemm(inner, true, false, ks, size, goc, 1, other[(i%g)*goc*ks:(i%g+1)*goc*ks], grad[i*goc*size:(i+1)*goc*size], 0, cols)
 				cols2im(c, gic, cols, out[i*gic*imSize:(i+1)*gic*imSize])
 			}
 		})
@@ -480,7 +488,8 @@ func convBackward[T float](op conv2dDiffOp, out []T, in []*tensor.Dense) {
 		}
 		sums := make([][]T, parts)
 		sums[0] = out
-		parallelFor(parts, 1, func(from, to int) {
+		inner := op.inEach(parts)
+		op.parallelFor(parts, 1, func(from, to int) {
 			cols := make([]T, ks*size)
 			for p := from; p < to; p++ {
 				if p > 0 {
@@ -489,8 +498,8 @@ func convBackward[T float](op conv2dDiffOp, out []T, in []*tensor.Dense) {
 					clear(out)
 				}
 				for i := p * c.n / parts * g; i < (p+1)*c.n/parts*g; i++ {
-					im2cols(c, gic, other[i*gic*imSize:(i+1)*gic*imSize], cols, false)
-					gemm(false, true, goc, ks, size, 1, grad[i*goc*size:(i+1)*goc*size], cols, 1, sums[p][(i%g)*goc*ks:(i%g+1)*goc*ks])
+					im2colsStrip(inner, c, gic, other[i*gic*imSize:(i+1)*gic*imSize], cols, 0, c.oh, false)
+					gemm(inner, false, true, goc, ks, size, 1, grad[i*goc*size:(i+1)*goc*size], cols, 1, sums[p][(i%g)*goc*ks:(i%g+1)*goc*ks])
 				}
 			}
 		})
@@ -542,13 +551,9 @@ func returnCols[T float](buf *[]T) {
 	}
 }
 
-// im2cols writes the elements of the image (with ic channels) that each element of the kernel is multiplied with, for all output positions, to a row of cols.
-func im2cols[T float](c convSizes, ic int, im, cols []T, parallel bool) {
-	im2colsStrip(c, ic, im, cols, 0, c.oh, parallel)
-}
-
-// im2colsStrip fills cols for output rows [yStart, yEnd).
-func im2colsStrip[T float](c convSizes, ic int, im, cols []T, yStart, yEnd int, parallel bool) {
+// im2colsStrip writes the elements of the image (with ic channels) that each element of the kernel is multiplied with, for the output rows
+// [yStart, yEnd), to a row of cols.
+func im2colsStrip[T float](p maxProcs, c convSizes, ic int, im, cols []T, yStart, yEnd int, parallel bool) {
 	stripH := yEnd - yStart
 	stripSize := stripH * c.ow
 	total := ic * c.kh * c.kw
@@ -596,7 +601,7 @@ func im2colsStrip[T float](c convSizes, ic int, im, cols []T, yStart, yEnd int, 
 		}
 	}
 	if parallel {
-		parallelFor(total, grainOf(stripSize/4), runRange)
+		p.parallelFor(total, grainOf(stripSize/4), runRange)
 		return
 	}
 	runRange(0, total)

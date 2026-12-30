@@ -22,6 +22,8 @@ func Embedding(weight, indices *Node) (*Node, error) {
 }
 
 type embeddingOp struct {
+	maxProcs
+
 	idxDims int
 	serial  bool
 }
@@ -81,6 +83,8 @@ func (op embeddingOp) check(inputs []Value) (weight *tensor.Dense, indices []int
 	return weight, indices, shape, nil
 }
 
+func (op embeddingOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op embeddingOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op embeddingOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
@@ -99,9 +103,9 @@ func (op embeddingOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, err
 	d := weight.Shape()[1]
 	switch dt {
 	case tensor.Float32:
-		embeddingGather(out.Float32s(), weight.Float32s(), indices, d, op.serial)
+		embeddingGather(op.loops(op.serial), out.Float32s(), weight.Float32s(), indices, d)
 	case tensor.Float64:
-		embeddingGather(out.Float64s(), weight.Float64s(), indices, d, op.serial)
+		embeddingGather(op.loops(op.serial), out.Float64s(), weight.Float64s(), indices, d)
 	default:
 		return nil, errors.Errorf(nyiFail, op, dt)
 	}
@@ -224,8 +228,8 @@ func (op embeddingDiffOp) String() string {
 func (op embeddingDiffOp) DiffWRT(inputs int) []bool                  { return make([]bool, inputs) }
 func (op embeddingDiffOp) SymDiff(_ Nodes, _, _ *Node) (Nodes, error) { return nil, nyi("SymDiff", op) }
 
-func embeddingGather[T float](out, weight []T, indices []int, d int, serial bool) {
-	opPar(serial)(len(indices), grainOf(d), func(from, to int) {
+func embeddingGather[T float](p maxProcs, out, weight []T, indices []int, d int) {
+	p.parallelFor(len(indices), grainOf(d), func(from, to int) {
 		for i := from; i < to; i++ {
 			id := indices[i]
 			copy(out[i*d:(i+1)*d], weight[id*d:(id+1)*d])

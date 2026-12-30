@@ -12,6 +12,8 @@ import (
 )
 
 type sparsemaxOp struct {
+	maxProcs
+
 	axis int
 }
 
@@ -80,6 +82,12 @@ func (op *sparsemaxOp) checkInput(inputs ...Value) (tensor.Tensor, error) {
 	return in, nil
 }
 
+func (op *sparsemaxOp) WithMaxProcs(n int) Op {
+	limited := *op
+	limited.maxProcs = newMaxProcs(n)
+	return &limited
+}
+
 func (op *sparsemaxOp) Do(inputs ...Value) (Value, error) {
 	inputTensor, err := op.checkInput(inputs...)
 	if err != nil {
@@ -92,10 +100,12 @@ func (op *sparsemaxOp) Do(inputs ...Value) (Value, error) {
 		axes := make([]int, inputTensor.Dims())
 		axes[op.axis] = 1
 
-		inputTensor, err = tensor.Transpose(inputTensor, axes...)
+		transposed, err := tensor.Transpose(op.limit(inputTensor), axes...)
 		if err != nil {
 			return nil, fmt.Errorf("error tranposing the input tensor: %w", err)
 		}
+		op.unlimit(transposed, inputTensor)
+		inputTensor = transposed
 	}
 
 	var output interface{}

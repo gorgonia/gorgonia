@@ -31,7 +31,7 @@ func TestMaxAlong(t *testing.T) {
 		t.Helper()
 		want, err := x.Max(along...)
 		require.NoError(t, err)
-		got, err := maxAlong(x, along...)
+		got, err := maxProcs(0).maxAlong(x, along...)
 		require.NoError(t, err)
 		require.Equal(t, want.Shape(), got.Shape())
 		require.Equal(t, want.Dtype(), got.Dtype())
@@ -93,7 +93,7 @@ func TestMaxAlong(t *testing.T) {
 		along []int
 	}{{x, []int{1}}, {masked, []int{1, 1}}, {masked, []int{2}}} {
 		_, want := c.x.Max(c.along...)
-		_, err := maxAlong(c.x, c.along...)
+		_, err := maxProcs(0).maxAlong(c.x, c.along...)
 		require.Error(t, want)
 		require.EqualError(t, err, want.Error())
 	}

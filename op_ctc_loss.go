@@ -32,19 +32,27 @@ func CTCLoss(logProbs, targets, inputLengths, targetLengths *Node, reduction Red
 }
 
 type ctcLossOp struct {
+	maxProcs
+
 	dtype      tensor.Dtype
 	targetDims int
 	reduction  Reduction
 
+	*ctcLossState
+}
+
+// ctcLossState is what an op leaves for its derivative. Copies of an op share it.
+type ctcLossState struct {
 	logAlpha         *tensor.Dense
 	negLogLikelihood *tensor.Dense
 }
 
 func newCTCLossOp(dtype tensor.Dtype, targetDims int, reduction Reduction) *ctcLossOp {
 	op := &ctcLossOp{
-		dtype:      dtype,
-		targetDims: targetDims,
-		reduction:  reduction,
+		dtype:        dtype,
+		ctcLossState: new(ctcLossState),
+		targetDims:   targetDims,
+		reduction:    reduction,
 	}
 
 	return op
@@ -193,7 +201,7 @@ func (op *ctcLossOp) f64s(logProbsT, prealloc, targetsT, inputLengthsT, targetLe
 		tensor.WithShape(batchSize),
 	)
 
-	lpp, err := tensor.Transpose(logProbsT, 1, 0, 2)
+	lpp, err := tensor.Transpose(op.limit(logProbsT), 1, 0, 2)
 	if err != nil {
 		return err
 	}
@@ -202,7 +210,7 @@ func (op *ctcLossOp) f64s(logProbsT, prealloc, targetsT, inputLengthsT, targetLe
 	lppA := lpp.(*tensor.Dense).Float64s()
 	negLogLikelihoodA := negLogLikelihood.Float64s()
 
-	runInParallel(0, batchSize, func(b int) {
+	op.runInParallel(0, batchSize, func(b int) {
 		inputLength := inputLengths[b]
 		targetLength := targetLengths[b]
 		targetWidth := 2*targetLength + 1
@@ -369,7 +377,7 @@ func (op *ctcLossOp) f32s(logProbsT, prealloc, targetsT, inputLengthsT, targetLe
 		tensor.WithShape(batchSize),
 	)
 
-	lpp, err := tensor.Transpose(logProbsT, 1, 0, 2)
+	lpp, err := tensor.Transpose(op.limit(logProbsT), 1, 0, 2)
 	if err != nil {
 		return err
 	}
@@ -378,7 +386,7 @@ func (op *ctcLossOp) f32s(logProbsT, prealloc, targetsT, inputLengthsT, targetLe
 	lppA := lpp.(*tensor.Dense).Float32s()
 	negLogLikelihoodA := negLogLikelihood.Float32s()
 
-	runInParallel(0, batchSize, func(b int) {
+	op.runInParallel(0, batchSize, func(b int) {
 		inputLength := inputLengths[b]
 		targetLength := targetLengths[b]
 		targetWidth := 2*targetLength + 1
@@ -478,6 +486,12 @@ func (op *ctcLossOp) f32s(logProbsT, prealloc, targetsT, inputLengthsT, targetLe
 	return nil
 }
 
+func (op *ctcLossOp) WithMaxProcs(n int) Op {
+	limited := *op
+	limited.maxProcs = newMaxProcs(n)
+	return &limited
+}
+
 func (op *ctcLossOp) Do(inputs ...Value) (retVal Value, err error) {
 	logProbsT := inputs[0].(*tensor.Dense)
 
@@ -545,6 +559,10 @@ func (op *ctcLossDiffOp) Type() hm.Type {
 }
 
 func (op *ctcLossDiffOp) OverwritesInput() int { return -1 }
+
+func (op *ctcLossDiffOp) WithMaxProcs(n int) Op {
+	return &ctcLossDiffOp{op.ctcLossOp.WithMaxProcs(n).(*ctcLossOp)}
+}
 
 func (op *ctcLossDiffOp) Do(inputs ...Value) (Value, error) {
 	input := inputs[0]
@@ -626,7 +644,7 @@ func (op *ctcLossDiffOp) f64s(logProbsT, targetsT, inputLengthsT, targetLengthsT
 		return err
 	}
 
-	lppT, err := tensor.Transpose(logProbsT, 1, 0, 2) // NOTE: I think we can optimize memory usage here
+	lppT, err := tensor.Transpose(op.limit(logProbsT), 1, 0, 2) // NOTE: I think we can optimize memory usage here
 	if err != nil {
 		return err
 	}
@@ -642,7 +660,7 @@ func (op *ctcLossDiffOp) f64s(logProbsT, targetsT, inputLengthsT, targetLengthsT
 	lpp := lppT.(*tensor.Dense).Float64s()
 
 	// this can be parallelized
-	runInParallel(0, batchSize, func(b int) {
+	op.runInParallel(0, batchSize, func(b int) {
 		inputLength := inputLengths[b]
 		targetLength := targetLengths[b]
 		targetsOffset := targetBatchOffsets[b]
@@ -795,7 +813,7 @@ func (op *ctcLossDiffOp) f32s(logProbsT, targetsT, inputLengthsT, targetLengthsT
 		return err
 	}
 
-	lppT, err := tensor.Transpose(logProbsT, 1, 0, 2) // NOTE: I think we can optimize memory usage here
+	lppT, err := tensor.Transpose(op.limit(logProbsT), 1, 0, 2) // NOTE: I think we can optimize memory usage here
 	if err != nil {
 		return err
 	}
@@ -811,7 +829,7 @@ func (op *ctcLossDiffOp) f32s(logProbsT, targetsT, inputLengthsT, targetLengthsT
 	lpp := lppT.(*tensor.Dense).Float32s()
 
 	// this can be parallelized
-	runInParallel(0, batchSize, func(b int) {
+	op.runInParallel(0, batchSize, func(b int) {
 		inputLength := inputLengths[b]
 		targetLength := targetLengths[b]
 		targetsOffset := targetBatchOffsets[b]

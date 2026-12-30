@@ -541,7 +541,7 @@ func TestQOpsNaNPropagationAcross65536(t *testing.T) {
 		}
 		src[n-1] = float32(math.NaN())
 		dst := make([]int8, n)
-		sc := quantizeParallel(dst, src)
+		sc := quantizeParallel(0, dst, src)
 		require.True(t, math.IsNaN(float64(sc)), "quantizeParallel(n=%d) dropped NaN: scale=%v", n, sc)
 	}
 }

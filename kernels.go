@@ -1,7 +1,6 @@
 package gorgonia
 
 import (
-	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -25,21 +24,6 @@ type ownsResult interface {
 	ownsResult()
 }
 
-// serialFor executes fn sequentially over [0, n) on the caller's goroutine.
-func serialFor(n, _ int, fn func(from, to int)) {
-	if n > 0 {
-		fn(0, n)
-	}
-}
-
-// opPar selects either serialFor or parallelFor for an op.
-func opPar(serial bool) func(n, grain int, fn func(from, to int)) {
-	if serial {
-		return serialFor
-	}
-	return parallelFor
-}
-
 // isSerialNode reports whether x belongs to an EagerMachine configured with WithSerialOps.
 func isSerialNode(x *Node) bool {
 	return x != nil && x.g != nil && x.g.eager != nil && x.g.eager.serialOps
@@ -47,14 +31,17 @@ func isSerialNode(x *Node) bool {
 
 // parallelFor calls fn with consecutive ranges that make up [0, n), possibly at the same time. Ranges have at least grain elements, except for the last one.
 // n and grain should be chosen such that a range takes much longer than starting a goroutine does.
-func parallelFor(n, grain int, fn func(from, to int)) {
+func parallelFor(n, grain int, fn func(from, to int)) { maxProcs(0).parallelFor(n, grain, fn) }
+
+// parallelFor is like the function, with up to p processors.
+func (p maxProcs) parallelFor(n, grain int, fn func(from, to int)) {
 	if n <= 0 {
 		return
 	}
 	if grain < 1 {
 		grain = 1
 	}
-	procs := runtime.GOMAXPROCS(0)
+	procs := p.procs()
 	if procs == 1 || n <= grain {
 		fn(0, n)
 		return
@@ -205,12 +192,12 @@ func shapesOf(op Op, inputs []DimSizer) ([]tensor.Shape, error) {
 }
 
 // gemm computes c = αab + βc with the BLAS that is in use. The matrices are contiguous: a is m×k (after transposition), b is k×n and c is m×n.
-func gemm[T float](transA, transB bool, m, n, k int, alpha T, a, b []T, beta T, c []T) {
-	gemmStrided(transA, transB, m, n, k, alpha, a, b, beta, c, n)
+func gemm[T float](p maxProcs, transA, transB bool, m, n, k int, alpha T, a, b []T, beta T, c []T) {
+	gemmStrided(p, transA, transB, m, n, k, alpha, a, b, beta, c, n)
 }
 
 // gemmStrided is like gemm, with explicit row stride ldc (>= n) for c.
-func gemmStrided[T float](transA, transB bool, m, n, k int, alpha T, a, b []T, beta T, c []T, ldc int) {
+func gemmStrided[T float](p maxProcs, transA, transB bool, m, n, k int, alpha T, a, b []T, beta T, c []T, ldc int) {
 	lda, ldb := k, n
 	if transA {
 		lda = m
@@ -218,11 +205,11 @@ func gemmStrided[T float](transA, transB bool, m, n, k int, alpha T, a, b []T, b
 	if transB {
 		ldb = k
 	}
-	gemmStridedAll(transA, transB, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+	gemmStridedAll(p, transA, transB, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
 }
 
 // gemmStridedAll computes c = alpha·op(a)·op(b) + beta·c with explicit row strides lda, ldb, ldc.
-func gemmStridedAll[T float](transA, transB bool, m, n, k int, alpha T, a []T, lda int, b []T, ldb int, beta T, c []T, ldc int) {
+func gemmStridedAll[T float](p maxProcs, transA, transB bool, m, n, k int, alpha T, a []T, lda int, b []T, ldb int, beta T, c []T, ldc int) {
 	if m == 0 || n == 0 {
 		return
 	}
@@ -235,9 +222,9 @@ func gemmStridedAll[T float](transA, transB bool, m, n, k int, alpha T, a []T, l
 	}
 	switch c := any(c).(type) {
 	case []float32:
-		whichblas.Sgemm(tA, tB, m, n, k, float32(alpha), any(a).([]float32), lda, any(b).([]float32), ldb, float32(beta), c, ldc)
+		p.blas().Sgemm(tA, tB, m, n, k, float32(alpha), any(a).([]float32), lda, any(b).([]float32), ldb, float32(beta), c, ldc)
 	case []float64:
-		whichblas.Dgemm(tA, tB, m, n, k, float64(alpha), any(a).([]float64), lda, any(b).([]float64), ldb, float64(beta), c, ldc)
+		p.blas().Dgemm(tA, tB, m, n, k, float64(alpha), any(a).([]float64), lda, any(b).([]float64), ldb, float64(beta), c, ldc)
 	}
 }
 

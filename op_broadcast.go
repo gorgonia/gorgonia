@@ -42,6 +42,8 @@ func reshapeTo(n *Node, shape tensor.Shape) (*Node, error) {
 // broadcastOp is an arithmetic operation on tensors with the same number of dimensions. The axes in the pattern have a size of 1 in one
 // of them, of which the elements are repeated. That happens without making copies.
 type broadcastOp struct {
+	maxProcs
+
 	ot             ʘBinaryOperatorType
 	pattern        BroadcastPattern
 	shapeA, shapeB tensor.Shape
@@ -124,6 +126,8 @@ func (op broadcastOp) Do(inputs ...Value) (Value, error) {
 	return doAlloc(op, inputs)
 }
 
+func (op broadcastOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op broadcastOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	inputs, dense, err := op.operands(inputs)
 	if err != nil {
@@ -144,10 +148,10 @@ func (op broadcastOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, err
 	}
 	return doKernel(op, prealloc, inputs,
 		func(out []float32, in []*tensor.Dense) {
-			broadcast(simd.Binary, broadcastOps[op.ot], op.serial, out, in[0].Float32s(), in[1].Float32s(), in[0].Shape(), in[1].Shape())
+			broadcast(simd.Binary, broadcastOps[op.ot], op.loops(op.serial), out, in[0].Float32s(), in[1].Float32s(), in[0].Shape(), in[1].Shape())
 		},
 		func(out []float64, in []*tensor.Dense) {
-			broadcast(simd.BinaryGeneric[float64], broadcastOps[op.ot], op.serial, out, in[0].Float64s(), in[1].Float64s(), in[0].Shape(), in[1].Shape())
+			broadcast(simd.BinaryGeneric[float64], broadcastOps[op.ot], op.loops(op.serial), out, in[0].Float64s(), in[1].Float64s(), in[0].Shape(), in[1].Shape())
 		})
 }
 
@@ -317,7 +321,7 @@ func (op broadcastOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) e
 	adv, bdv, zdv := getDV3(inputs[0], inputs[1], output)
 	on := op.pattern.on()
 	with := func(ot ʘBinaryOperatorType, grad, v Value, shape tensor.Shape, axes []int) (Value, error) {
-		return broadcastOp{ot: ot, pattern: rightPattern(axes), shapeA: output.Shape(), shapeB: shape, serial: op.serial}.Do(grad, v)
+		return broadcastOp{ot: ot, pattern: rightPattern(axes), shapeA: output.Shape(), shapeB: shape, serial: op.serial, maxProcs: op.maxProcs}.Do(grad, v)
 	}
 	da, db := zdv.d, zdv.d
 	var err error
@@ -383,7 +387,7 @@ const (
 type binaryLoop[T float] func(op simd.BinaryOp, out []T, n int, a, b simd.Operand[T])
 
 // broadcast sets out to a op b. The shapes have the same number of dimensions. Those with a size of 1 are repeated.
-func broadcast[T float](loop binaryLoop[T], op simd.BinaryOp, serial bool, out, a, b []T, shapeA, shapeB tensor.Shape) {
+func broadcast[T float](loop binaryLoop[T], op simd.BinaryOp, p maxProcs, out, a, b []T, shapeA, shapeB tensor.Shape) {
 	if len(out) == 0 {
 		return
 	}
@@ -392,7 +396,7 @@ func broadcast[T float](loop binaryLoop[T], op simd.BinaryOp, serial bool, out, 
 		grain = broadcastDivGrain
 	}
 	dims := broadcastDims(shapeA, shapeB)
-	opPar(serial)(len(out), grain, func(from, to int) { broadcastRange(loop, op, out, a, b, dims, from, to) })
+	p.parallelFor(len(out), grain, func(from, to int) { broadcastRange(loop, op, out, a, b, dims, from, to) })
 }
 
 // broadcastDim is a dimension of the result of a broadcast. a and b are how far a step along it moves in the operands.

@@ -647,9 +647,9 @@ func TestBroadcastParallel(t *testing.T) {
 		a, b := broadcastValue(Float32, r, s[1]), broadcastValue(Float32, r, s[2])
 		out, want := make([]float32, s[0].TotalSize()), make([]float32, s[0].TotalSize())
 		broadcastRange(simd.BinaryGeneric[float32], simd.Div, want, a.Float32s(), b.Float32s(), broadcastDims(s[1], s[2]), 0, len(want))
-		broadcast(simd.Binary, simd.Div, false, out, a.Float32s(), b.Float32s(), s[1], s[2])
+		broadcast(simd.Binary, simd.Div, maxProcs(0), out, a.Float32s(), b.Float32s(), s[1], s[2])
 		assert.Equal(t, want, out)
-		broadcast(simd.Binary, simd.Div, true, out, a.Float32s(), b.Float32s(), s[1], s[2])
+		broadcast(simd.Binary, simd.Div, maxProcs(1), out, a.Float32s(), b.Float32s(), s[1], s[2])
 		assert.Equal(t, want, out)
 	}
 }

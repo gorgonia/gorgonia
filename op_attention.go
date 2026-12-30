@@ -38,6 +38,8 @@ func MultiHeadAttentionPackedQK(qk, v *Node, nHeads int, scale float32) (*Node, 
 }
 
 type mhaOp struct {
+	maxProcs
+
 	nHeads   int
 	scale    float32
 	packedQK bool
@@ -90,6 +92,8 @@ func (op mhaOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	}
 	return tensor.Shape{q[0], q[1]}, nil
 }
+
+func (op mhaOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
 
 func (op mhaOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
@@ -335,13 +339,14 @@ func mhaForward[T float](op mhaOp, out []T, in []*tensor.Dense) {
 	headDim := dModel / op.nHeads
 	scale := T(op.scale)
 
-	opPar(op.serial)(op.nHeads, 1, func(from, to int) {
+	inner := op.inEach(op.nHeads)
+	op.loops(op.serial).parallelFor(op.nHeads, 1, func(from, to int) {
 		scoresBuf := borrowMHAScores[T](sq * sk)
 		scores := *scoresBuf
 		for h := from; h < to; h++ {
 			off := h * headDim
 			// 1. scores = scale * Q_h @ K_h^T  ([sq, headDim] @ [sk, headDim]^T -> [sq, sk])
-			gemmStridedAll(false, true, sq, sk, headDim, scale, q[off:], strideQ, k[kBase+off:], strideK, 0, scores, sk)
+			gemmStridedAll(inner, false, true, sq, sk, headDim, scale, q[off:], strideQ, k[kBase+off:], strideK, 0, scores, sk)
 
 			// 2. Row-wise in-place SoftMax on scores [sq, sk]
 			if s32, ok := any(scores).([]float32); ok {
@@ -357,7 +362,7 @@ func mhaForward[T float](op mhaOp, out []T, in []*tensor.Dense) {
 			}
 
 			// 3. out_h = scores @ V_h  ([sq, sk] @ [sk, headDim] -> [sq, headDim] with stride dModel)
-			gemmStridedAll(false, false, sq, headDim, sk, 1, scores, sk, v[off:], dModel, 0, out[off:], dModel)
+			gemmStridedAll(inner, false, false, sq, headDim, sk, 1, scores, sk, v[off:], dModel, 0, out[off:], dModel)
 		}
 		returnMHAScores(scoresBuf)
 	})

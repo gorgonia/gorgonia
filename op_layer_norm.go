@@ -20,6 +20,8 @@ func LayerNorm(x, scale, bias *Node, epsilon float64) (*Node, error) {
 }
 
 type layerNormOp struct {
+	maxProcs
+
 	epsilon float64
 	d       int
 	serial  bool
@@ -47,6 +49,8 @@ func (op layerNormOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	}
 	return s[0].Clone(), nil
 }
+
+func (op layerNormOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
 
 func (op layerNormOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
@@ -116,6 +120,8 @@ func (op layerNormDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	return tensor.Shape{s[0][s[0].Dims()-1]}, nil
 }
 
+func (op layerNormDiffOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op layerNormDiffOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op layerNormDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
@@ -150,7 +156,7 @@ func layerNorm[T float](op layerNormOp, out []T, in []*tensor.Dense) {
 		sc32 := any(scale).([]float32)
 		bi32 := any(bias).([]float32)
 		eps32 := float32(op.epsilon)
-		opPar(op.serial)(len(x32)/c, grainOf(2*c), func(from, to int) {
+		op.loops(op.serial).parallelFor(len(x32)/c, grainOf(2*c), func(from, to int) {
 			for i := from; i < to; i++ {
 				off := i * c
 				simd.LayerNormRow(out32[off:off+c], x32[off:off+c], sc32, bi32, eps32)
@@ -158,7 +164,7 @@ func layerNorm[T float](op layerNormOp, out []T, in []*tensor.Dense) {
 		})
 		return
 	}
-	opPar(op.serial)(len(x)/c, grainOf(2*c), func(from, to int) {
+	op.loops(op.serial).parallelFor(len(x)/c, grainOf(2*c), func(from, to int) {
 		for i := from; i < to; i++ {
 			row := chunk(x, i, c)
 			mean, rstd := rowMoments(op, row)
@@ -178,7 +184,7 @@ func layerNormDiff[T float](op layerNormDiffOp, out []T, in []*tensor.Dense) {
 		if op.wrt == 1 {
 			x = elemsOf[T](in[1])
 		}
-		sumRows(out, len(grad)/maxInt(c, 1), 3*c, func(sum []T, i int) {
+		sumRows(op.maxProcs, out, len(grad)/maxInt(c, 1), 3*c, func(sum []T, i int) {
 			g := chunk(grad, i, c)
 			if x == nil {
 				addTo(sum, g)
@@ -198,7 +204,7 @@ func layerNormDiff[T float](op layerNormDiffOp, out []T, in []*tensor.Dense) {
 	}
 
 	x, scale := elemsOf[T](in[1]), elemsOf[T](in[2])
-	parallelFor(len(x)/c, grainOf(4*c), func(from, to int) {
+	op.parallelFor(len(x)/c, grainOf(4*c), func(from, to int) {
 		for i := from; i < to; i++ {
 			row, g, dst := chunk(x, i, c), chunk(grad, i, c), chunk(out, i, c)
 			mean, rstd := rowMoments(op.layerNormOp, row)
@@ -240,11 +246,11 @@ func sumOfSquaredDiffs[T float](a []T, mean T) T {
 
 // sumRows writes the sum of what add adds to sum for each of the n rows to out.
 // The rows are cut into a fixed number of parts, so that the result doesn't depend on the number of processors.
-func sumRows[T float](out []T, n, opsPerRow int, add func(sum []T, row int)) {
+func sumRows[T float](p maxProcs, out []T, n, opsPerRow int, add func(sum []T, row int)) {
 	clear(out)
 	parts := minInt(16, n/grainOf(opsPerRow)+1)
 	sums := make([]T, (parts-1)*len(out))
-	parallelFor(parts, 1, func(from, to int) {
+	p.parallelFor(parts, 1, func(from, to int) {
 		for p := from; p < to; p++ {
 			sum := out
 			if p > 0 {
