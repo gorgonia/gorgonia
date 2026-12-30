@@ -565,3 +565,47 @@ func TestMaxPool2DNoGradVsGradParity(t *testing.T) {
 	}))
 	require.Equal(t, want, got)
 }
+
+func TestFP16AttnVScaleAndTmpU16Pool(t *testing.T) {
+	// Normal range [4, 512) and zero keep unit scale.
+	for _, v := range []float32{0, 4, 16, 511.5} {
+		inSc, outSc, ok := fp16AttnVScale(v)
+		require.True(t, ok, "v=%v", v)
+		require.Equal(t, float32(1), inSc)
+		require.Equal(t, float32(1), outSc)
+	}
+
+	// Small and large finite values scale cleanly into [16, 32) with exact inverse.
+	for _, v := range []float32{1e-8, 1e-4, 1.0, 1e4, 1e5} {
+		inSc, outSc, ok := fp16AttnVScale(v)
+		require.True(t, ok, "v=%v", v)
+		scaled := v * inSc
+		require.GreaterOrEqual(t, scaled, float32(16))
+		require.Less(t, scaled, float32(32))
+		require.InDelta(t, 1.0, float64(inSc)*float64(outSc), 1e-6)
+	}
+
+	// Non-finite and extreme-exponent values fall back to FP32.
+	for _, v := range []float32{
+		float32(math.NaN()),
+		float32(math.Inf(1)),
+		float32(math.Inf(-1)),
+		1e-37,
+		1e38,
+	} {
+		_, _, ok := fp16AttnVScale(v)
+		require.False(t, ok, "expected fallback for v=%v", v)
+	}
+
+	// Exercise u16 scratch pool miss + reuse.
+	b1, idx1 := borrowQTmpU16(200)
+	require.Len(t, *b1, 200)
+	require.GreaterOrEqual(t, cap(*b1), 256)
+	(*b1)[0] = 0x3c00
+	qTmpU16Pools[idx1].Put(b1)
+
+	b2, idx2 := borrowQTmpU16(180)
+	require.Equal(t, idx1, idx2)
+	require.Len(t, *b2, 180)
+	qTmpU16Pools[idx2].Put(b2)
+}

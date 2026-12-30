@@ -729,6 +729,24 @@ func (op qMHAOp) String() string {
 	return fmt.Sprintf("QMultiHeadAttention{heads=%d, scale=%g, packedQK=%t}", op.nHeads, op.scale, op.packedQK)
 }
 
+// fp16AttnVScale returns an exact power-of-two scale pair (inScale, outScale)
+// that maps vMax into [16, 32) whenever vMax falls outside [4, 512), keeping
+// binary16 Attn@V values in normal range without overflow or subnormal loss.
+func fp16AttnVScale(vMax float32) (inScale, outScale float32, ok bool) {
+	if math.IsNaN(float64(vMax)) || math.IsInf(float64(vMax), 0) {
+		return 0, 0, false
+	}
+	if vMax == 0 || (vMax >= 4.0 && vMax < 512.0) {
+		return 1.0, 1.0, true
+	}
+	_, exp := math.Frexp(float64(vMax))
+	shift := 5 - exp // lands vMax * 2^shift in [16, 32)
+	if shift < -120 || shift > 120 {
+		return 0, 0, false
+	}
+	return float32(math.Ldexp(1.0, shift)), float32(math.Ldexp(1.0, -shift)), true
+}
+
 func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 	var q, k, v []float32
 	var sq, sk, dModel, strideQ, strideK, kBase int
@@ -761,25 +779,6 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 	if sk == 0 {
 		clear(out)
 		return
-	}
-
-	// Use ARMv8.2-A FP16 Attn@V when available and sq >= 8 (so small-sq decode
-	// avoids packing all of V). Scale V by an exact power of two whenever vMax
-	// falls outside [4, 512) so binary16 stays in normal range without overflow
-	// or subnormal loss.
-	fp16Scale := func(vMax float32) (inScale, outScale float32, ok bool) {
-		if math.IsNaN(float64(vMax)) || math.IsInf(float64(vMax), 0) {
-			return 0, 0, false
-		}
-		if vMax == 0 || (vMax >= 4.0 && vMax < 512.0) {
-			return 1.0, 1.0, true
-		}
-		_, exp := math.Frexp(float64(vMax))
-		shift := 5 - exp // lands vMax * 2^shift in [16, 32)
-		if shift < -120 || shift > 120 {
-			return 0, 0, false
-		}
-		return float32(math.Ldexp(1.0, shift)), float32(math.Ldexp(1.0, -shift)), true
 	}
 
 	// Choose 8-row-aligned query tiling from a 512 KB L2 budget for scores
@@ -858,7 +857,7 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 							vMax = m
 						}
 					}
-					if inSc, outSc, ok := fp16Scale(vMax); ok {
+					if inSc, outSc, ok := fp16AttnVScale(vMax); ok {
 						qgemm.PackBF16ScaledInto(allVF16[h*vPerHead:(h+1)*vPerHead], v[off:], dModel, sk, headDim, inSc)
 						vOutScales[h] = outSc
 						useFP16[h] = true
@@ -988,7 +987,7 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 						vMax = m
 					}
 				}
-				if inSc, outSc, ok := fp16Scale(vMax); ok {
+				if inSc, outSc, ok := fp16AttnVScale(vMax); ok {
 					vBuf, vIdx := borrowQTmpU16(qgemm.PackedBF16Size(sk, headDim))
 					qgemm.PackBF16ScaledInto(*vBuf, v[off:], dModel, sk, headDim, inSc)
 					qgemm.GemmF16PrepackedB(scores, sk, *vBuf, sq, headDim, sk, outSc, out[off:], dModel)
