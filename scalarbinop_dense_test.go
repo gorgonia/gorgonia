@@ -183,3 +183,51 @@ func TestScalarBinOp_DenseIntDivByZero(t *testing.T) {
 	})
 	require.Error(t, err)
 }
+
+// The gradient of a *tensor.Dense without dimensions is a Scalar, which the solvers have to handle. Such a weight trains like a vector of one.
+func TestScalarBinOp_DenseWeight(t *testing.T) {
+	train := func(solver Solver, dt tensor.Dtype, shape ...int) (weights []float64) {
+		g := NewGraph()
+		w := NodeFromAny(g, tensor.New(tensor.WithShape(shape...), tensor.WithBacking(tensor.Range(dt, 2, 3))), WithName("w"))
+		cost := Must(Add(Must(HadamardProd(w, w)), w))
+		if len(shape) > 0 {
+			cost = Must(Sum(cost))
+		}
+		_, err := Grad(cost, w)
+		require.NoError(t, err)
+		m := NewTapeMachine(g, BindDualValues(w))
+		defer m.Close()
+		for i := 0; i < 3; i++ {
+			require.NoError(t, m.RunAll())
+			grad, err := w.Grad()
+			require.NoError(t, err)
+			value := floatsOf(t, w.Value())[0]
+			require.InDelta(t, 2*value+1, floatsOf(t, grad)[0], 1e-5) // not on top of the one before
+			require.NoError(t, solver.Step(NodesToValueGrads(Nodes{w})))
+			require.Equal(t, len(shape), w.Value().Shape().Dims())
+			weights = append(weights, floatsOf(t, w.Value())...)
+			m.Reset()
+		}
+		return weights
+	}
+	for name, newSolver := range map[string]func() Solver{
+		"vanilla":  func() Solver { return NewVanillaSolver() },
+		"clipped":  func() Solver { return NewVanillaSolver(WithClip(1), WithL2Reg(0.1), WithL1Reg(0.1)) },
+		"momentum": func() Solver { return NewMomentum() },
+		"rmsprop":  func() Solver { return NewRMSPropSolver() },
+		"adagrad":  func() Solver { return NewAdaGradSolver() },
+		"adam":     func() Solver { return NewAdamSolver() },
+		"barzilai": func() Solver { return NewBarzilaiBorweinSolver() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, dt := range []tensor.Dtype{Float64, Float32} {
+				if name == "barzilai" && dt == Float32 {
+					continue // that solver doesn't support any weights of the type
+				}
+				dense := train(newSolver(), dt)
+				require.InDeltaSlice(t, train(newSolver(), dt, 1), dense, 1e-6)
+				require.NotEqual(t, dense[0], dense[2])
+			}
+		})
+	}
+}

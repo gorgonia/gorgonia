@@ -2,6 +2,7 @@ package gorgonia
 
 import (
 	"math"
+	"unsafe"
 
 	"github.com/chewxy/math32"
 	"github.com/pkg/errors"
@@ -53,6 +54,17 @@ func extractWeightGrad(n ValueGrad) (weights, grad Value, err error) {
 			return weights, nil, errors.Wrapf(err, "No Grad found for %v", nm.Name())
 		}
 		return weights, nil, errors.Wrap(err, "No Grad found")
+	}
+
+	// The gradient of a *tensor.Dense without dimensions is a Scalar. The solvers want one of the same kind as the weights, and
+	// write to it, so this is a view of its memory.
+	if w, ok := weights.(*tensor.Dense); ok && w.IsScalar() {
+		switch g := grad.(type) {
+		case *F64:
+			grad = tensor.New(tensor.WithShape(), tensor.WithBacking(unsafe.Slice((*float64)(g), 1)))
+		case *F32:
+			grad = tensor.New(tensor.WithShape(), tensor.WithBacking(unsafe.Slice((*float32)(g), 1)))
+		}
 	}
 	return
 }
@@ -595,7 +607,7 @@ func (s *AdamSolver) Step(model []ValueGrad) (err error) {
 			defer returnTensor(m)
 			defer returnTensor(v)
 			cached.SetValue(t1)
-			cached.SetDeriv(g.Clone().(*tensor.Dense))
+			cached.d = g.Clone().(*tensor.Dense) // SetDeriv would make it a Scalar if it has no dimensions
 
 			// now deal with the hats
 			mHats := t1.Clone().(*tensor.Dense)
