@@ -2,7 +2,9 @@ package gorgonia
 
 import (
 	"fmt"
+	"math/rand"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -67,6 +69,172 @@ func TestTransposeOp_direct(t *testing.T) {
 	y, err := transposeOp{pattern: []int{0, 2, 3, 1}, d: 4}.UsePreallocDo(wrongShape, x)
 	require.NoError(t, err)
 	require.Equal(t, tensor.Shape{2, 4, 5, 3}, y.Shape())
+}
+
+// The elements are the same as those that tensor finds one by one, and the memory is the one that was passed in.
+func TestTransposeOp_anyPattern(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
+	r := rand.New(rand.NewSource(1))
+	shapes := []tensor.Shape{{1, 7}, {7, 1}, {150, 170}, {16, 33}, {70, 256}, {1, 40, 32, 16}, {15, 300}, {64, 3}, {20, 50, 40}, {3, 1, 5}, {40, 30, 50}, {1, 1, 1}, {2, 3, 4, 5}, {30, 1, 40, 33}, {2, 3, 1, 4, 5}, {2, 3, 2, 3, 2, 3}}
+	for _, dt := range []tensor.Dtype{Float32, Float64} {
+		for _, shape := range shapes {
+			for i := 0; i < 6; i++ {
+				pattern := r.Perm(len(shape))
+				if monotonic, incr1 := tensor.IsMonotonicInts(pattern); monotonic && incr1 {
+					continue
+				}
+				op := transposeOp{pattern: pattern, d: len(shape)}
+				x := tensor.New(tensor.WithShape(shape...), tensor.WithBacking(tensor.Range(dt, 0, shape.TotalSize())))
+				view, err := tensor.T(x, pattern...)
+				require.NoError(t, err)
+				var want []interface{}
+				it := view.Iterator()
+				for at, err := it.Start(); err == nil; at, err = it.Next() {
+					want = append(want, x.Get(at))
+				}
+
+				prealloc := tensor.New(tensor.WithShape(view.Shape().Clone()...), tensor.Of(dt))
+				require.NoError(t, prealloc.Memset(reflect.ValueOf(-1).Convert(dt.Type).Interface()))
+				y, err := op.UsePreallocDo(prealloc, x)
+				require.NoError(t, err)
+				require.True(t, y == Value(prealloc), "%v %v", shape, pattern)
+				z, err := op.Do(x)
+				require.NoError(t, err)
+				for j, w := range want {
+					require.Equal(t, w, prealloc.Get(j), "%v %v, element %d", shape, pattern, j)
+					require.Equal(t, w, z.(*tensor.Dense).Get(j), "%v %v, element %d", shape, pattern, j)
+				}
+			}
+		}
+	}
+}
+
+// Neither result shares memory with the input, not even if it consists of all elements.
+func TestSliceOp_ownMemory(t *testing.T) {
+	for _, x := range []*tensor.Dense{
+		tensor.New(tensor.WithShape(3, 4), tensor.WithBacking(tensor.Range(Float32, 0, 12))),
+		tensor.New(tensor.WithShape(3, 4), tensor.WithBacking(tensor.Range(Int, 0, 12))),
+	} {
+		for _, s := range []tensor.Slice{nil, S(0, 3), S(0, 2), S(1)} {
+			op := newSliceOp(s, 0, 2)
+			shape, err := op.InferShape(x.Shape())
+			require.NoError(t, err)
+			for _, prealloc := range []*tensor.Dense{tensor.New(tensor.WithShape(shape...), tensor.Of(x.Dtype())), tensor.New(tensor.WithShape(9, 9), tensor.Of(x.Dtype()))} {
+				y, err := op.UsePreallocDo(prealloc, x)
+				require.NoError(t, err)
+				first := x.Get(0)
+				require.NoError(t, y.(*tensor.Dense).Memset(reflect.Zero(x.Dtype().Type).Interface()))
+				require.Equal(t, first, x.Get(0))
+				require.Equal(t, 1, reflect.ValueOf(x.Get(1)).Convert(reflect.TypeOf(0)).Interface())
+			}
+		}
+	}
+}
+
+// Axes that are not sliced don't need an op, except for the last one, whose node is returned
+func TestSlice_nil(t *testing.T) {
+	g := NewGraph()
+	x := NodeFromAny(g, tensor.New(tensor.WithShape(2, 3, 4), tensor.WithBacking(tensor.Range(Float32, 0, 24))), WithName("x"))
+	a := Must(Slice(x, nil, nil, S(1, 3)))
+	b := Must(Slice(x, S(1), nil, S(2)))
+	c := Must(Slice(x, nil))
+	require.Len(t, g.AllNodes(), 5)
+	m := NewTapeMachine(g, WithMemoryReuse(a, b, c), WithResultReuse())
+	defer m.Close()
+	m.mem.onRecycle = poison
+	for i := 0; i < 3; i++ {
+		require.NoError(t, m.RunAll())
+		require.Equal(t, []float32{1, 2, 5, 6, 9, 10, 13, 14, 17, 18, 21, 22}, a.Value().Data())
+		require.Equal(t, tensor.Shape{3}, b.Shape())
+		require.Equal(t, []float32{14, 18, 22}, b.Value().Data())
+		require.Equal(t, x.Value().Data(), c.Value().Data())
+		m.Reset()
+	}
+}
+
+// The machine gets its memory back if an op can't write to it, because of how its input is laid out.
+func TestEagerMachine_otherLayouts(t *testing.T) {
+	for _, dt := range []tensor.Dtype{Float32, Float64} {
+		for name, layout := range map[string]func(size int) *tensor.Dense{
+			"transposed": func(size int) *tensor.Dense {
+				x := tensor.New(tensor.WithShape(5, size), tensor.WithBacking(tensor.Range(dt, 0, 5*size)))
+				require.NoError(t, x.T(1, 0))
+				return x
+			},
+			"column-major": func(size int) *tensor.Dense {
+				return tensor.New(tensor.WithShape(size, 5), tensor.AsFortran(tensor.Range(dt, 0, 5*size)))
+			},
+		} {
+			for op, f := range map[string]func(x *Node) (*Node, error){
+				"transpose": func(x *Node) (*Node, error) { return Transpose(x, 1, 0) },
+				"slice":     func(x *Node) (*Node, error) { return Slice(x, S(0, 3)) },
+			} {
+				t.Run(fmt.Sprintf("%v %v %v", dt, name, op), func(t *testing.T) {
+					m := NewEagerMachine()
+					defer m.Close()
+					require.NoError(t, m.NoGrad(func() error {
+						first := Must(Transpose(NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(100, 5), tensor.Of(dt))), 1, 0))
+						m.Release(first)
+						for i := 0; i < 20; i++ {
+							size := 100 - i%2*10
+							y, err := f(NodeFromAny(m.Graph(), layout(size)))
+							require.NoError(t, err)
+							at, want := []int{2, 1}, size+2
+							if name == "column-major" {
+								want = 2*5 + 1
+							}
+							if op == "transpose" {
+								at = []int{1, 2}
+							}
+							got, err := y.Value().(*tensor.Dense).At(at...)
+							require.NoError(t, err)
+							require.EqualValues(t, want, got)
+							m.Release(y)
+							require.Empty(t, m.origF32)
+							require.Empty(t, m.origF64)
+							buffers := 0
+							for _, l := range m.freeF32 {
+								buffers += len(l)
+							}
+							for _, l := range m.freeF64 {
+								buffers += len(l)
+							}
+							require.NotZero(t, buffers)
+						}
+						return nil
+					}))
+				})
+			}
+		}
+	}
+}
+
+type countingEngine struct {
+	StandardEngine
+	transposes *int
+}
+
+func (e countingEngine) Transpose(t tensor.Tensor, expStrides []int) error {
+	*e.transposes++
+	return e.StandardEngine.Transpose(t, expStrides)
+}
+
+// An engine's own Transpose is used, for example because the memory isn't accessible to Go.
+func TestTransposeOp_customEngine(t *testing.T) {
+	count := 0
+	x := tensor.New(tensor.WithShape(2, 3), tensor.WithBacking([]float32{1, 2, 3, 4, 5, 6}), tensor.WithEngine(countingEngine{transposes: &count}))
+	op := transposeOp{pattern: []int{1, 0}, d: 2}
+	for i, f := range []func() (Value, error){
+		func() (Value, error) { return op.Do(x) },
+		func() (Value, error) {
+			return op.UsePreallocDo(tensor.New(tensor.WithShape(3, 2), tensor.Of(Float32)), x)
+		},
+	} {
+		y, err := f()
+		require.NoError(t, err)
+		require.Equal(t, []float32{1, 4, 2, 5, 3, 6}, y.Data())
+		require.Equal(t, i+1, count)
+	}
 }
 
 func benchmarkTensorOp(b *testing.B, f func(x *Node) (*Node, error)) {

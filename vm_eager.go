@@ -493,43 +493,51 @@ func (m *EagerMachine) Release(nodes ...*Node) {
 			continue
 		}
 		delete(m.owned, ptr)
-		switch t.Dtype() {
-		case tensor.Float32:
-			s := t.Float32s()
-			if len(s) == 0 {
-				continue
-			}
-			if orig, ok := m.origF32[&s[0]]; ok {
-				delete(m.origF32, &s[0])
-				s = orig
-			}
-			b := sizeBucket(cap(s))
-			if m.freeF32 == nil {
-				m.freeF32 = make(map[int][][]float32)
-			}
-			if len(m.freeF32[b]) < maxReleasedPerBucket {
-				m.freeF32[b] = append(m.freeF32[b], s[:cap(s)])
-			}
-			n.boundTo = nil
-		case tensor.Float64:
-			s := t.Float64s()
-			if len(s) == 0 {
-				continue
-			}
-			if orig, ok := m.origF64[&s[0]]; ok {
-				delete(m.origF64, &s[0])
-				s = orig
-			}
-			b := sizeBucket(cap(s))
-			if m.freeF64 == nil {
-				m.freeF64 = make(map[int][][]float64)
-			}
-			if len(m.freeF64[b]) < maxReleasedPerBucket {
-				m.freeF64[b] = append(m.freeF64[b], s[:cap(s)])
-			}
+		if m.giveBack(t) {
 			n.boundTo = nil
 		}
 	}
+}
+
+// giveBack makes the memory of t available to the ops that follow in the NoGrad scope. It returns false if there is nothing to reuse.
+func (m *EagerMachine) giveBack(t *tensor.Dense) bool {
+	switch t.Dtype() {
+	case tensor.Float32:
+		s := t.Float32s()
+		if len(s) == 0 {
+			return false
+		}
+		if orig, ok := m.origF32[&s[0]]; ok {
+			delete(m.origF32, &s[0])
+			s = orig
+		}
+		b := sizeBucket(cap(s))
+		if m.freeF32 == nil {
+			m.freeF32 = make(map[int][][]float32)
+		}
+		if len(m.freeF32[b]) < maxReleasedPerBucket {
+			m.freeF32[b] = append(m.freeF32[b], s[:cap(s)])
+		}
+		return true
+	case tensor.Float64:
+		s := t.Float64s()
+		if len(s) == 0 {
+			return false
+		}
+		if orig, ok := m.origF64[&s[0]]; ok {
+			delete(m.origF64, &s[0])
+			s = orig
+		}
+		b := sizeBucket(cap(s))
+		if m.freeF64 == nil {
+			m.freeF64 = make(map[int][][]float64)
+		}
+		if len(m.freeF64[b]) < maxReleasedPerBucket {
+			m.freeF64[b] = append(m.freeF64[b], s[:cap(s)])
+		}
+		return true
+	}
+	return false
 }
 
 func (m *EagerMachine) borrowNoGrad(dt tensor.Dtype, shape tensor.Shape) Value {
@@ -657,6 +665,9 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 		}
 	} else {
 		v, err = n.op.Do(inputs...)
+	}
+	if buf != nil && !m.inBackward && (err != nil || denseBasePtr(v) != denseBasePtr(buf)) {
+		m.giveBack(buf.(*tensor.Dense)) // the op couldn't use it, for example because of the data order of its input
 	}
 	if err != nil {
 		return nil, err
