@@ -1236,3 +1236,89 @@ gs2i_loop16:
 
 gs2i_done:
 	RET
+
+// func dwConvBHWC4Pixels16(c int, dst, inBase, wBase, bias *float32, kRows, kCols, inRowStride, wRowStride int)
+// Computes 4 horizontally adjacent BHWC depthwise-conv output pixels (strideW=1)
+// across c channels (positive multiple of 16), reusing each weight vector across
+// all 4 pixels in 16 NEON accumulators (V16..V31).
+TEXT ·dwConvBHWC4Pixels16(SB), NOSPLIT, $0-72
+	MOVD c+0(FP), R0
+	MOVD dst+8(FP), R1
+	MOVD inBase+16(FP), R2
+	MOVD wBase+24(FP), R3
+	MOVD bias+32(FP), R4
+	MOVD kRows+40(FP), R5
+	MOVD kCols+48(FP), R6
+	MOVD inRowStride+56(FP), R7
+	MOVD wRowStride+64(FP), R8
+	LSL  $2, R7
+	LSL  $2, R8
+	LSL  $2, R0, R9 // c * 4 bytes between adjacent pixels/taps
+
+	ADD  R9, R1, R20 // dst pixel 1
+	ADD  R9, R20, R21 // dst pixel 2
+	ADD  R9, R21, R22 // dst pixel 3
+
+dw4p_loop:
+	CBZ  R4, dw4p_zero
+	VLD1.P 64(R4), [V16.S4, V17.S4, V18.S4, V19.S4]
+	VORR V16.B16, V16.B16, V20.B16; VORR V17.B16, V17.B16, V21.B16
+	VORR V18.B16, V18.B16, V22.B16; VORR V19.B16, V19.B16, V23.B16
+	VORR V16.B16, V16.B16, V24.B16; VORR V17.B16, V17.B16, V25.B16
+	VORR V18.B16, V18.B16, V26.B16; VORR V19.B16, V19.B16, V27.B16
+	VORR V16.B16, V16.B16, V28.B16; VORR V17.B16, V17.B16, V29.B16
+	VORR V18.B16, V18.B16, V30.B16; VORR V19.B16, V19.B16, V31.B16
+	B    dw4p_taps
+
+dw4p_zero:
+	VEOR V16.B16, V16.B16, V16.B16; VEOR V17.B16, V17.B16, V17.B16
+	VEOR V18.B16, V18.B16, V18.B16; VEOR V19.B16, V19.B16, V19.B16
+	VEOR V20.B16, V20.B16, V20.B16; VEOR V21.B16, V21.B16, V21.B16
+	VEOR V22.B16, V22.B16, V22.B16; VEOR V23.B16, V23.B16, V23.B16
+	VEOR V24.B16, V24.B16, V24.B16; VEOR V25.B16, V25.B16, V25.B16
+	VEOR V26.B16, V26.B16, V26.B16; VEOR V27.B16, V27.B16, V27.B16
+	VEOR V28.B16, V28.B16, V28.B16; VEOR V29.B16, V29.B16, V29.B16
+	VEOR V30.B16, V30.B16, V30.B16; VEOR V31.B16, V31.B16, V31.B16
+
+dw4p_taps:
+	MOVD R2, R10
+	MOVD R3, R11
+	MOVD R5, R12
+dw4p_ry:
+	MOVD R10, R13
+	MOVD R11, R14
+	MOVD R6, R15
+	ADD  R9, R13, R16
+	ADD  R9, R16, R17
+	ADD  R9, R17, R19
+dw4p_rx:
+	VLD1 (R14), [V4.S4, V5.S4, V6.S4, V7.S4]
+	VLD1 (R13), [V0.S4, V1.S4, V2.S4, V3.S4]
+	FMLA(0, 4, 16); FMLA(1, 5, 17); FMLA(2, 6, 18); FMLA(3, 7, 19)
+	VLD1 (R16), [V0.S4, V1.S4, V2.S4, V3.S4]
+	FMLA(0, 4, 20); FMLA(1, 5, 21); FMLA(2, 6, 22); FMLA(3, 7, 23)
+	VLD1 (R17), [V0.S4, V1.S4, V2.S4, V3.S4]
+	FMLA(0, 4, 24); FMLA(1, 5, 25); FMLA(2, 6, 26); FMLA(3, 7, 27)
+	VLD1 (R19), [V0.S4, V1.S4, V2.S4, V3.S4]
+	FMLA(0, 4, 28); FMLA(1, 5, 29); FMLA(2, 6, 30); FMLA(3, 7, 31)
+	ADD  R9, R13
+	ADD  R9, R16
+	ADD  R9, R17
+	ADD  R9, R19
+	ADD  R9, R14
+	SUBS $1, R15
+	BNE  dw4p_rx
+	ADD  R7, R10
+	ADD  R8, R11
+	SUBS $1, R12
+	BNE  dw4p_ry
+
+	VST1.P [V16.S4, V17.S4, V18.S4, V19.S4], 64(R1)
+	VST1.P [V20.S4, V21.S4, V22.S4, V23.S4], 64(R20)
+	VST1.P [V24.S4, V25.S4, V26.S4, V27.S4], 64(R21)
+	VST1.P [V28.S4, V29.S4, V30.S4, V31.S4], 64(R22)
+	ADD  $64, R2
+	ADD  $64, R3
+	SUBS $16, R0
+	BNE  dw4p_loop
+	RET

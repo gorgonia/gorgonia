@@ -170,8 +170,15 @@ func dwConvBHWCForwardF32(op dwConv2dBHWCOp, out []float32, in []*tensor.Dense) 
 			kRows := ky1 - ky0
 			iy0 := iyStart + ky0
 
-			for ox := 0; ox < ow; ox++ {
+			for ox := 0; ox < ow; {
 				ixStart := ox*strW - padW
+				if strW == 1 && kRows > 0 && ox+4 <= ow && ixStart >= 0 && ixStart+kw+3 <= w {
+					inOff := (iy0*w + ixStart) * c
+					wOff := ky0 * kw * c
+					simd.DWConvBHWC4Pixels(outRow[ox*c:(ox+4)*c], inBatch[inOff:], wKC[wOff:], bData, c, kRows, kw, inRowStride, wRowStride)
+					ox += 4
+					continue
+				}
 				kx0 := 0
 				if ixStart < 0 {
 					kx0 = -ixStart
@@ -185,11 +192,13 @@ func dwConvBHWCForwardF32(op dwConv2dBHWCOp, out []float32, in []*tensor.Dense) 
 				dst := outRow[ox*c : (ox+1)*c]
 				if kRows <= 0 || kCols <= 0 {
 					simd.DWConvBHWCPixel(dst, nil, nil, bData, c, 0, 0, 0, 0)
+					ox++
 					continue
 				}
 				inOff := (iy0*w + ix0) * c
 				wOff := (ky0*kw + kx0) * c
 				simd.DWConvBHWCPixel(dst, inBatch[inOff:], wKC[wOff:], bData, c, kRows, kCols, inRowStride, wRowStride)
+				ox++
 			}
 		}
 	})
