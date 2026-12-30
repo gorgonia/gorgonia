@@ -24,6 +24,10 @@ func poison(backing interface{}) {
 		for i := range b {
 			b[i] = float32(math.NaN())
 		}
+	case []int32:
+		for i := range b {
+			b[i] = -12345
+		}
 	}
 }
 
@@ -59,7 +63,7 @@ func randomGraph(r *rand.Rand, dt tensor.Dtype) (g *ExprGraph, cost *Node, input
 		a := pick(func(*Node) bool { return true })
 		m := pick(matrix)
 		var n *Node
-		switch r.Intn(15) {
+		switch r.Intn(18) {
 		case 0:
 			n = Must(Square(a))
 		case 1:
@@ -88,6 +92,12 @@ func randomGraph(r *rand.Rand, dt tensor.Dtype) (g *ExprGraph, cost *Node, input
 			n = Must(Sub(NewConstant(two), a))
 		case 13:
 			n = Must(Mul(a, Must(Tanh(Must(Sum(a))))))
+		case 14:
+			n = Must(Sum(m, r.Intn(2)))
+		case 15:
+			n = Must(Max(m, r.Intn(2)))
+		case 16:
+			n = Must(Mul(Must(SizeOf(0, a)), a))
 		default:
 			n = Must(Add(a, like(a)))
 		}
@@ -500,4 +510,222 @@ func TestWithMemoryReuse_kernels(t *testing.T) {
 	})
 	require.Equal(t, expected, actual)
 	require.Greater(t, recycled, 3*18) // at least all but the last of the ops of the forward pass, in each of the runs
+}
+
+// castOp converts to float32 or int32
+type castOp struct{ to tensor.Dtype }
+
+func (op castOp) Arity() int { return 1 }
+func (op castOp) Type() hm.Type {
+	from := Float32
+	if op.to == Float32 {
+		from = Int32
+	}
+	return hm.NewFnType(TensorType{Dims: 1, Of: from}, TensorType{Dims: 1, Of: op.to})
+}
+func (op castOp) InferShape(in ...DimSizer) (tensor.Shape, error) {
+	return in[0].(tensor.Shape).Clone(), nil
+}
+func (op castOp) ReturnsPtr() bool      { return false }
+func (op castOp) CallsExtern() bool     { return false }
+func (op castOp) OverwritesInput() int  { return -1 }
+func (op castOp) WriteHash(h hash.Hash) { h.Write([]byte(op.String())) }
+func (op castOp) Hashcode() uint32      { return simpleHash(op) }
+func (op castOp) String() string        { return "castTo" + op.to.String() }
+func (op castOp) OwnsResult() bool      { return true }
+
+func (op castOp) Do(in ...Value) (Value, error) {
+	return op.UsePreallocDo(tensor.New(tensor.Of(op.to), tensor.WithShape(in[0].Shape()...)), in...)
+}
+
+func (op castOp) UsePreallocDo(prealloc Value, in ...Value) (Value, error) {
+	if op.to == Float32 {
+		for i, v := range in[0].Data().([]int32) {
+			prealloc.Data().([]float32)[i] = float32(v)
+		}
+	} else {
+		for i, v := range in[0].Data().([]float32) {
+			prealloc.Data().([]int32)[i] = int32(v)
+		}
+	}
+	return prealloc, nil
+}
+
+// One block of memory is enough for results of different sizes, and there are blocks for types other than floats.
+func TestWithMemoryReuse_blocks(t *testing.T) {
+	g := NewGraph()
+	n := NewMatrix(g, Float32, WithName("x"), WithShape(6, 4), WithValue(tensor.New(tensor.WithShape(6, 4), tensor.WithBacking(tensor.Range(Float32, 0, 24)))))
+	for _, size := range []int{4, 2, 3} {
+		n = Must(Square(n))
+		n = Must(Sqrt(n))
+		n = Must(ApplyOp(newSliceOp(S(0, size), 0, 2), n))
+	}
+	n = Must(Reshape(n, tensor.Shape{8}))
+	for i := 0; i < 4; i++ {
+		n = Must(ApplyOp(castOp{Int32}, n))
+		n = Must(ApplyOp(castOp{Float32}, n))
+	}
+	m := NewTapeMachine(g, WithMemoryReuse(n))
+	defer m.Close()
+	m.mem.onRecycle = poison
+	for i := 0; i < 3; i++ {
+		require.NoError(t, m.RunAll())
+		require.Equal(t, []float32{0, 1, 2, 3, 4, 5, 6, 7}, n.Value().Data())
+		m.Reset()
+	}
+	blocks := map[tensor.Dtype][]int{}
+	for _, b := range m.mem.blocks {
+		blocks[b.dt] = append(blocks[b.dt], b.size)
+	}
+	require.Equal(t, map[tensor.Dtype][]int{Float32: {24, 24}, Int32: {8}}, blocks)
+}
+
+func TestWithResultReuse(t *testing.T) {
+	for _, reuse := range []bool{false, true} {
+		g := NewGraph()
+		x := NewVector(g, Float64, WithName("x"), WithShape(3))
+		early := Must(Square(x)) // a result that is also used during the run
+		out := Must(Reshape(Must(Tanh(Must(Neg(early)))), tensor.Shape{3, 1}))
+		opts := []VMOpt{WithMemoryReuse(early, out)}
+		if reuse {
+			opts = append(opts, WithResultReuse())
+		}
+		m := NewTapeMachine(g, opts...)
+		var previous []Value
+		for i := 1; i < 4; i++ {
+			f := float64(i)
+			require.NoError(t, Let(x, tensor.New(tensor.WithBacking([]float64{f, 2 * f, 3 * f}))))
+			require.NoError(t, m.RunAll())
+			require.Equal(t, []float64{f * f, 4 * f * f, 9 * f * f}, early.Value().Data())
+			require.Equal(t, []float64{math.Tanh(-f * f), math.Tanh(-4 * f * f), math.Tanh(-9 * f * f)}, out.Value().Data())
+			for j, v := range previous {
+				same := v.Uintptr() == []Value{early.Value(), out.Value()}[j].Uintptr()
+				require.Equal(t, reuse, same, "result %d, reuse %v", j, reuse)
+			}
+			previous = []Value{early.Value(), out.Value()}
+			m.Reset()
+		}
+		require.NoError(t, m.Close())
+	}
+}
+
+// Sums, maxima and sizes never share memory with the input, so they don't keep it from being reused.
+func TestWithMemoryReuse_reductions(t *testing.T) {
+	g := NewGraph()
+	x := NewMatrix(g, Float64, WithShape(3, 4), WithInit(Ones()), WithName("x"))
+	square := Must(Square(x))
+	keep := Nodes{Must(Sum(square, 0)), Must(Max(square, 1)), Must(SizeOf(1, square))}
+	m := NewTapeMachine(g, WithMemoryReuse(keep...))
+	defer m.Close()
+	require.NoError(t, m.RunAll())
+	require.Len(t, m.mem.blocks, 1)
+	require.Equal(t, 12, m.mem.blocks[0].size)
+	require.Equal(t, []float64{3, 3, 3, 3}, keep[0].Value().Data())
+	require.Equal(t, []float64{1, 1, 1}, keep[1].Value().Data())
+	require.Equal(t, 4.0, keep[2].Value().Data())
+}
+
+// The ops that the compiler allocates memory for write to that of earlier results too.
+func TestWithMemoryReuse_alloc(t *testing.T) {
+	g := NewGraph()
+	x := NewMatrix(g, Float64, WithShape(3, 3), WithValue(tensor.New(tensor.WithShape(3, 3), tensor.WithBacking([]float64{0, 1, 0, 0, 0, 1, 1, 0, 0}))), WithName("x"))
+	y := NewVector(g, Float64, WithShape(3), WithValue(tensor.New(tensor.WithBacking([]float64{1, 2, 3}))), WithName("y"))
+	n := x
+	var products Nodes
+	for i := 0; i < 3; i++ {
+		n = Must(Mul(n, x))
+		products = append(products, n)
+	}
+	out := Must(Mul(n, y))
+	products = append(products, out)
+
+	m := NewTapeMachine(g, WithMemoryReuse(out), WithResultReuse())
+	defer m.Close()
+	m.mem.onRecycle = poison
+	allocs := 0
+	for _, instr := range m.p.instructions {
+		if _, ok := instr.(alloc); ok {
+			allocs++
+		}
+	}
+	require.Equal(t, len(products), allocs)
+	require.Len(t, m.mem.blocks, 2)
+
+	var memory []uintptr
+	for i := 0; i < 3; i++ {
+		require.NoError(t, m.RunAll())
+		require.Equal(t, []float64{2, 3, 1}, out.Value().Data())
+		memory = append(memory, out.Value().Uintptr())
+		m.Reset()
+	}
+	require.Equal(t, memory[0], memory[1])
+	require.Equal(t, memory[0], memory[2])
+}
+
+// There is no point in memory for results that the op doesn't write to it.
+func TestWithMemoryReuse_transposeOfInts(t *testing.T) {
+	g := NewGraph()
+	x := NodeFromAny(g, tensor.New(tensor.WithShape(1, 2, 3, 4), tensor.WithBacking(tensor.Range(Int32, 0, 24))), WithName("x"))
+	n := Must(Transpose(x, 0, 2, 3, 1))
+	n = Must(Transpose(n, 0, 3, 1, 2))
+	n = Must(Reshape(n, tensor.Shape{24}))
+	m := NewTapeMachine(g, WithMemoryReuse(n))
+	defer m.Close()
+	require.NoError(t, m.RunAll())
+	require.Equal(t, x.Value().Data(), n.Value().Data())
+	require.Empty(t, m.mem.blocks)
+}
+
+// A small result that is needed for long doesn't take the memory that large ones could share.
+func TestWithMemoryReuse_smallLongLived(t *testing.T) {
+	const layers, size = 8, 1000
+	g := NewGraph()
+	x := NewMatrix(g, Float32, WithShape(size, 10), WithInit(Ones()), WithName("x"))
+	n := x
+	var small Nodes
+	for i := 0; i < layers; i++ {
+		n = Must(Sqrt(Must(Square(n))))
+		small = append(small, Must(Tanh(Must(Sum(n, 0)))))
+	}
+	out := small[0]
+	for _, s := range small[1:] {
+		out = Must(Add(out, s))
+	}
+	m := NewTapeMachine(g, WithMemoryReuse(out))
+	defer m.Close()
+	m.mem.onRecycle = poison
+	total := 0
+	for _, b := range m.mem.blocks {
+		total += b.size
+	}
+	require.LessOrEqual(t, total, 2*size*10+layers*10+10)
+	for i := 0; i < 2; i++ {
+		require.NoError(t, m.RunAll())
+		require.InDelta(t, layers, out.Value().Data().([]float32)[0], 1e-4)
+		m.Reset()
+	}
+}
+
+// UnsafeLet can change how much a slice takes. Then the memory that was planned is of the wrong size.
+func TestWithMemoryReuse_changedSlice(t *testing.T) {
+	for _, size := range []int{2, 4, 6} {
+		g := NewGraph()
+		x := NodeFromAny(g, tensor.New(tensor.WithShape(6, 1, 2, 2), tensor.WithBacking(tensor.Range(Float32, 0, 24))), WithName("x"))
+		slice := Must(Slice(x, S(0, 4)))
+		pool := Must(MaxPool2D(slice, tensor.Shape{2, 2}, []int{0, 0}, []int{1, 1}))
+		out := Must(Square(Must(Square(pool))))
+		require.NoError(t, UnsafeLet(slice, S(0, size)))
+		m := NewTapeMachine(g, WithMemoryReuse(out))
+		for i := 0; i < 2; i++ {
+			require.NoError(t, m.RunAll())
+			var want []float32
+			for j := 0; j < size; j++ {
+				f := float32(4*j + 3)
+				want = append(want, f*f*f*f)
+			}
+			require.Equal(t, want, out.Value().Data(), "size %d", size)
+			m.Reset()
+		}
+		require.NoError(t, m.Close())
+	}
 }

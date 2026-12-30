@@ -41,9 +41,10 @@ type tapeMachine struct {
 	evalMode bool
 
 	// memory reuse
-	reuseMem  bool
-	keepNodes Nodes // nodes of which the results have to be kept
-	mem       *memReuse
+	reuseMem     bool
+	reuseResults bool  // the results of keepNodes are only kept until the next run
+	keepNodes    Nodes // nodes of which the results have to be kept
+	mem          *memReuse
 }
 
 // NewTapeMachine creates a VM that compiles a graph into a prog.
@@ -148,7 +149,7 @@ func (m *tapeMachine) Reset() {
 
 func (m *tapeMachine) Close() error {
 	if m.mem != nil {
-		m.mem.free = make(map[bufKey][]interface{})
+		m.mem.close()
 	}
 	finalizeTapeMachine(m)
 	return nil
