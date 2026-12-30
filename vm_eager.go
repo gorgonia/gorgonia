@@ -536,57 +536,54 @@ func (m *EagerMachine) Release(nodes ...*Node) {
 		delete(m.owned, ptr)
 		orig := n.origBuf
 		n.origBuf = nil
-		switch t.Dtype() {
-		case tensor.Float32:
-			s := t.Float32s()
-			if len(s) == 0 {
-				continue
-			}
-			if o, ok := orig.([]float32); ok && len(o) > 0 && &o[0] == &s[0] && cap(o) > cap(s) {
-				s = o
-			}
+		if m.giveBack(t, orig) {
 			m.hasReleased = true
-			m.returnNoGradF32(s)
-			n.boundTo = nil
-		case tensor.Float64:
-			s := t.Float64s()
-			if len(s) == 0 {
-				continue
-			}
-			if o, ok := orig.([]float64); ok && len(o) > 0 && &o[0] == &s[0] && cap(o) > cap(s) {
-				s = o
-			}
-			m.hasReleased = true
-			m.returnNoGradF64(s)
 			n.boundTo = nil
 		}
 	}
 }
 
-func (m *EagerMachine) returnNoGradF32(s []float32) {
-	if cap(s) == 0 {
-		return
+// giveBack returns the backing memory of t (restoring full capacity from orig
+// when it matches t's base pointer) to the NoGrad reuse pool.
+func (m *EagerMachine) giveBack(t *tensor.Dense, orig any) bool {
+	if t == nil {
+		return false
 	}
-	b := sizeBucket(cap(s))
-	if m.freeF32 == nil {
-		m.freeF32 = make(map[int][][]float32)
+	switch t.Dtype() {
+	case tensor.Float32:
+		s := t.Float32s()
+		if len(s) == 0 {
+			return false
+		}
+		if o, ok := orig.([]float32); ok && len(o) > 0 && &o[0] == &s[0] && cap(o) > cap(s) {
+			s = o
+		}
+		b := sizeBucket(cap(s))
+		if m.freeF32 == nil {
+			m.freeF32 = make(map[int][][]float32)
+		}
+		if len(m.freeF32[b]) < maxReleasedPerBucket {
+			m.freeF32[b] = append(m.freeF32[b], s[:cap(s)])
+		}
+		return true
+	case tensor.Float64:
+		s := t.Float64s()
+		if len(s) == 0 {
+			return false
+		}
+		if o, ok := orig.([]float64); ok && len(o) > 0 && &o[0] == &s[0] && cap(o) > cap(s) {
+			s = o
+		}
+		b := sizeBucket(cap(s))
+		if m.freeF64 == nil {
+			m.freeF64 = make(map[int][][]float64)
+		}
+		if len(m.freeF64[b]) < maxReleasedPerBucket {
+			m.freeF64[b] = append(m.freeF64[b], s[:cap(s)])
+		}
+		return true
 	}
-	if len(m.freeF32[b]) < maxReleasedPerBucket {
-		m.freeF32[b] = append(m.freeF32[b], s[:cap(s)])
-	}
-}
-
-func (m *EagerMachine) returnNoGradF64(s []float64) {
-	if cap(s) == 0 {
-		return
-	}
-	b := sizeBucket(cap(s))
-	if m.freeF64 == nil {
-		m.freeF64 = make(map[int][][]float64)
-	}
-	if len(m.freeF64[b]) < maxReleasedPerBucket {
-		m.freeF64[b] = append(m.freeF64[b], s[:cap(s)])
-	}
+	return false
 }
 
 // maxPow2PreallocElems caps power-of-2 capacity rounding for NoGrad buffer
@@ -734,24 +731,14 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 	var err error
 	if buf != nil {
 		if v, err = op.UsePreallocDo(buf, inputs...); err != nil {
-			// Return unused NoGrad buffer immediately on fallback.
-			if !m.inBackward {
-				if o, ok := orig.([]float32); ok {
-					m.returnNoGradF32(o)
-				} else if o, ok := orig.([]float64); ok {
-					m.returnNoGradF64(o)
-				} else if d, ok := buf.(*tensor.Dense); ok {
-					switch d.Dtype() {
-					case tensor.Float32:
-						m.returnNoGradF32(d.Float32s())
-					case tensor.Float64:
-						m.returnNoGradF64(d.Float64s())
-					}
-				}
-			}
 			v, err = n.op.Do(inputs...)
-		} else if !m.inBackward && orig != nil && v == buf {
-			n.origBuf = orig
+		}
+		if !m.inBackward {
+			if err == nil && denseBasePtr(v) == denseBasePtr(buf) {
+				n.origBuf = orig
+			} else if d, ok := buf.(*tensor.Dense); ok {
+				m.giveBack(d, orig)
+			}
 		}
 	} else {
 		v, err = n.op.Do(inputs...)
