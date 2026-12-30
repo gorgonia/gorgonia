@@ -19,7 +19,7 @@ import (
 type float interface{ float32 | float64 }
 
 // ownsResult is implemented by ops of which UsePreallocDo writes all elements of the preallocated value, and of which the result never
-// shares memory with an input. It allows an EagerMachine to reuse memory.
+// shares memory with an input. It allows EagerMachine and TapeMachine (WithMemoryReuse) to reuse memory.
 type ownsResult interface {
 	UsePreallocDoer
 	ownsResult()

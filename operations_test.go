@@ -492,6 +492,12 @@ func TestSlice_singleElement(t *testing.T) {
 		{tensor.Shape{1, 1, 1}, tensor.Shape{1, 1, 1}, []tensor.Slice{nil}},
 		{tensor.Shape{1, 1, 1}, tensor.Shape{1, 1, 1}, []tensor.Slice{S(0, 3, 3)}},
 		{tensor.Shape{2}, scalarShape, []tensor.Slice{S(1)}},
+		{tensor.Shape{1}, scalarShape, []tensor.Slice{S(0)}},
+		{tensor.Shape{1}, tensor.Shape{1}, []tensor.Slice{nil}},
+		{tensor.Shape{3}, tensor.Shape{1}, []tensor.Slice{S(0, 3, 3)}},
+		{tensor.Shape{3, 1}, tensor.Shape{1}, []tensor.Slice{S(2), nil}},
+		{tensor.Shape{1}, tensor.Shape{1}, []tensor.Slice{S(0, 0)}}, // the op takes that for all
+		{tensor.Shape{3}, tensor.Shape{3}, []tensor.Slice{S(0, 0)}},
 	} {
 		t.Run(fmt.Sprintf("%v%v", tc.shape, tc.slices), func(t *testing.T) {
 			g := NewGraph()
@@ -500,6 +506,15 @@ func TestSlice_singleElement(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, sliced.Shape())
 			require.Equal(t, sliced.Shape().Dims(), sliced.Dims())
+
+			_, err = Grad(Must(Sum(sliced)), x)
+			require.NoError(t, err)
+			for _, opts := range [][]VMOpt{nil, {WithMemoryReuse(sliced)}} {
+				m := NewTapeMachine(g, opts...)
+				require.NoError(t, m.RunAll())
+				require.Equal(t, tc.expected, sliced.Value().Shape())
+				require.NoError(t, m.Close())
+			}
 		})
 	}
 }
@@ -568,6 +583,17 @@ func TestSlice_singleElementValueAndGrad(t *testing.T) {
 		grad, err := x.Grad()
 		require.NoError(t, err)
 		assert.Equal(t, []float32{1, 0, 0}, grad.Data())
+
+		// 1D stepped vector slice leaving a single element stays a vector.
+		v := NodeFromAny(g, tensor.New(tensor.WithShape(3), tensor.WithBacking([]float32{4, 5, 6})), RequiresGrad())
+		sv, err := Slice(v, S(0, 3, 3))
+		require.NoError(t, err)
+		require.NoError(t, m.Backward(Must(Sum(sv))))
+		assert.Equal(t, tensor.Shape{1}, sv.Value().Shape())
+		assert.Equal(t, []float32{4}, sv.Value().Data())
+		vgrad, err := v.Grad()
+		require.NoError(t, err)
+		assert.Equal(t, []float32{1, 0, 0}, vgrad.Data())
 	})
 
 	t.Run("lisp", func(t *testing.T) {
@@ -583,6 +609,21 @@ func TestSlice_singleElementValueAndGrad(t *testing.T) {
 		grad, err := x.Grad()
 		require.NoError(t, err)
 		assert.Equal(t, []float32{1, 0, 0}, grad.Data())
+
+		// 1D stepped vector slice leaving a single element stays a vector.
+		g2 := NewGraph()
+		v := NodeFromAny(g2, tensor.New(tensor.WithShape(3), tensor.WithBacking([]float32{4, 5, 6})), WithName("v"))
+		sv, err := Slice(v, S(0, 3, 3))
+		require.NoError(t, err)
+		_ = Must(Sum(sv))
+		m2 := NewLispMachine(g2)
+		defer m2.Close()
+		require.NoError(t, m2.RunAll())
+		assert.Equal(t, tensor.Shape{1}, sv.Value().Shape())
+		assert.Equal(t, []float32{4}, sv.Value().Data())
+		vgrad, err := v.Grad()
+		require.NoError(t, err)
+		assert.Equal(t, []float32{1, 0, 0}, vgrad.Data())
 	})
 }
 

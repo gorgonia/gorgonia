@@ -748,6 +748,12 @@ func (op *maxPoolOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 	}
 
 	if p, ok := prealloc.(tensor.Tensor); ok {
+		if expected := op.calcShape(in.Shape()); !expected.Eq(p.Shape()) {
+			return nil, errors.Errorf("Expected prealloc to have shape %v. Got %v instead", expected, p.Shape())
+		}
+		if p.Dtype() != in.Dtype() {
+			return nil, errors.Errorf("Expected prealloc to have dtype %v. Got %v instead", in.Dtype(), p.Dtype())
+		}
 		op.do(p, in)
 		return p, nil
 	}
@@ -800,6 +806,9 @@ func (op *maxPoolOp) checkInput(inputs ...Value) (tensor.Tensor, error) {
 	if in.Shape().Dims() != 4 {
 		return nil, errors.Errorf("Expected input to have 4 dimensions")
 	}
+	if in.Dtype() != tensor.Float32 && in.Dtype() != tensor.Float64 {
+		return nil, errors.Errorf(nyiFail, "maxPoolOp", in.Dtype())
+	}
 	return in, nil
 }
 
@@ -839,8 +848,8 @@ func (op *maxPoolOp) do(out, in tensor.Tensor) {
 		return
 	}
 
-	if op.mask == nil {
-		op.mask = tensor.New(tensor.Of(tensor.Int), tensor.WithShape(op.calcShape(inShape)...))
+	if op.mask == nil || !op.mask.Shape().Eq(outShape) {
+		op.mask = tensor.New(tensor.Of(tensor.Int), tensor.WithShape(outShape.Clone()...))
 	}
 	maskStride := op.strideValue(op.mask.Strides())
 	maskData := op.mask.Data().([]int)

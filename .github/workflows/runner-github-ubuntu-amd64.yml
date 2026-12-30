@@ -31,7 +31,8 @@ jobs:
     - name: Test without tags
       if: matrix.tags == 'none'
       run: |
-        go test -race -timeout 30m
+        go test -race -timeout 30m . ./internal/...
+        go test -tags=noasm ./internal/...
     - name: Build with tag 
       if: matrix.tags != 'none'
       run: |
@@ -39,7 +40,7 @@ jobs:
     - name: Test with tag
       if: matrix.tags != 'none'
       run: |
-        go test -race -timeout 30m -tags=${{ matrix.tags }}
+        go test -race -timeout 30m -tags=${{ matrix.tags }} . ./internal/...
   previous-go:
     name: Build and test on previous stable Go release - Linux/amd64 
     env:
@@ -67,7 +68,8 @@ jobs:
     - name: Test without tags
       if: matrix.tags == 'none'
       run: |
-        go test -race -timeout 30m
+        go test -race -timeout 30m . ./internal/...
+        go test -tags=noasm ./internal/...
     - name: Build with tag 
       if: matrix.tags != 'none'
       run: |
@@ -75,4 +77,4 @@ jobs:
     - name: Test with tag
       if: matrix.tags != 'none'
       run: |
-        go test -race -timeout 30m -tags=${{ matrix.tags }}
+        go test -race -timeout 30m -tags=${{ matrix.tags }} . ./internal/...

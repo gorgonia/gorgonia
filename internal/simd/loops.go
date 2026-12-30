@@ -1,4 +1,4 @@
-// Package simd has loops over float32s that use vector instructions on arm64. On other architectures they are written in Go.
+// Package simd has loops over float32s that use vector instructions on arm64 and amd64. On other architectures they are written in Go.
 package simd
 
 import "math"

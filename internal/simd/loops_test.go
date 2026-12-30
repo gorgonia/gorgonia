@@ -486,6 +486,56 @@ func TestLayerNormRow(t *testing.T) {
 	}
 }
 
+// Every element of a vector has to handle these values.
+func TestSpecialValues(t *testing.T) {
+	inf, nan := math.Inf(1), math.NaN()
+	sigmoid := func(v float64) float64 {
+		if v < 0 {
+			return math.Exp(v) / (1 + math.Exp(v))
+		}
+		return 1 / (1 + math.Exp(-v))
+	}
+	normal := func(v float64) float64 { return math.Erfc(-v/math.Sqrt2) / 2 }
+	for _, f := range []struct {
+		name string
+		run  func(out, x, ones []float32)
+		want func(v float64) float64
+	}{
+		{"GELU", func(out, x, _ []float32) { GELU(out, x) }, func(v float64) float64 { return v * normal(v) }},
+		{"GELUDiff", GELUDiff, func(v float64) float64 {
+			return normal(v) + v*math.Exp(-v*v/2)/math.Sqrt(2*math.Pi)
+		}},
+		{"SiLU", func(out, x, _ []float32) { SiLU(out, x) }, func(v float64) float64 { return v * sigmoid(v) }},
+		{"SiLUDiff", SiLUDiff, func(v float64) float64 {
+			if math.IsInf(v, 0) {
+				return sigmoid(v)
+			}
+			return sigmoid(v) * (1 + v*(1-sigmoid(v)))
+		}},
+		{"ReLU", func(out, x, _ []float32) { ReLU(out, x) }, func(v float64) float64 { return math.Max(v, 0) }},
+	} {
+		for _, v := range []float64{0, math.Copysign(0, -1), 1e-40, -1e-40, 13, -13, 86, -86, 90, -90, 1e10, -1e10, 3e38, -3e38, inf, -inf, nan} {
+			if f.name == "GELUDiff" && math.IsInf(v, 0) {
+				continue // the version in Go returns NaN, and the others the limit
+			}
+			for pos := 0; pos < 47; pos++ {
+				x, out, ones := make([]float32, 47), make([]float32, 47), make([]float32, 47)
+				for i := range x {
+					x[i], ones[i] = 1, 1
+				}
+				x[pos] = float32(v)
+				f.run(out, x, ones)
+				for i, got := range out {
+					want, got := f.want(float64(x[i])), float64(got)
+					if math.IsNaN(want) != math.IsNaN(got) || math.IsInf(want, 0) != math.IsInf(got, 0) || math.Abs(got-want) > 1e-6*math.Max(1, math.Abs(want)) {
+						t.Fatalf("%s(%v) at position %d: got %v, want %v", f.name, x[i], i, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
 func BenchmarkLoops(b *testing.B) {
 	r := rand.New(rand.NewSource(1))
 	x, y, out := random(r, 4096), random(r, 4096), make([]float32, 4096)
