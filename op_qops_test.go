@@ -51,7 +51,8 @@ func TestQConv2dParity(t *testing.T) {
 		{"conv3x3_pad1_s1", 1, 19, 25, 29, 37, 3, 3, []int{1, 1}, []int{1, 1}, nil, true, false},
 		{"conv3x3_pad1_s2_relu", 2, 24, 33, 35, 48, 3, 3, []int{1, 1}, []int{2, 2}, nil, true, true},
 		{"conv3x3_dil2", 1, 16, 20, 22, 24, 3, 3, []int{2, 2}, []int{1, 1}, []int{2, 2}, true, false},
-		{"conv3x3_large_k_over_kc", 1, 128, 11, 13, 40, 3, 3, []int{1, 1}, []int{1, 1}, nil, true, true}, // K=1152 > kc=1024
+		{"conv3x3_large_k", 1, 128, 11, 13, 40, 3, 3, []int{1, 1}, []int{1, 1}, nil, true, true},
+		{"conv3x3_over_kc_4608", 1, 520, 5, 5, 24, 3, 3, []int{1, 1}, []int{1, 1}, nil, true, true}, // K=4680 > kc=4608
 		{"conv7x7_s2_stem", 1, 3, 64, 64, 64, 7, 7, []int{3, 3}, []int{2, 2}, nil, true, true},
 	}
 
@@ -113,7 +114,8 @@ func TestQLinearParity(t *testing.T) {
 	}{
 		{"small_no_relu", 17, 63, 45, true, false, false},
 		{"detr_ff1_relu", 100, 256, 2048, true, true, false},
-		{"detr_ff2_large_k", 100, 2048, 256, true, false, false}, // K=2048 > kc=1024
+		{"detr_ff2_large_k", 100, 2048, 256, true, false, false},
+		{"linear_over_kc_4608", 16, 4700, 32, true, true, false}, // K=4700 > kc=4608
 		{"nobias_relu", 33, 128, 96, false, true, false},
 		{"zero_input", 16, 64, 32, true, true, true},
 	}
@@ -185,7 +187,8 @@ func TestQConv2dAddReLUParity(t *testing.T) {
 	}{
 		{"pointwise_bottleneck", 1, 64, 25, 29, 256, 1, 1, []int{0, 0}, []int{1, 1}},
 		{"pointwise_unaligned", 2, 19, 13, 17, 37, 1, 1, []int{0, 0}, []int{1, 1}},
-		{"conv3x3_large_k", 1, 128, 11, 13, 40, 3, 3, []int{1, 1}, []int{1, 1}}, // K=1152 > kc
+		{"conv3x3_large_k", 1, 128, 11, 13, 40, 3, 3, []int{1, 1}, []int{1, 1}},
+		{"conv3x3_over_kc_4608", 1, 520, 5, 5, 24, 3, 3, []int{1, 1}, []int{1, 1}}, // K=4680 > kc=4608
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -240,6 +243,8 @@ func TestQMultiHeadAttentionParity(t *testing.T) {
 		{"self_packed_detr_enc", 197, 197, 256, 8, true},
 		{"self_packed_unaligned", 37, 37, 64, 4, true},
 		{"cross_detr_dec", 100, 197, 256, 8, false},
+		{"self_packed_tiled_l2", 400, 400, 128, 2, true},
+		{"cross_tiled_l2", 400, 400, 64, 2, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -438,6 +443,96 @@ func TestQMultiHeadAttentionPeakedDistribution(t *testing.T) {
 	assertRelClose(t, "peaked_attention", want, got, 1e-2)
 }
 
+func TestQMultiHeadAttentionTiledEdgeCases(t *testing.T) {
+	rng := rand.New(rand.NewSource(101))
+	sq, sk, d, nHeads := 400, 400, 64, 2
+	scale := float32(1.0 / math.Sqrt(float64(d/nHeads)))
+
+	t.Run("zero_k_tiled", func(t *testing.T) {
+		qData := fillRandF32(rng, sq*d, 1.0)
+		kData := make([]float32, sk*d)
+		vData := fillRandF32(rng, sk*d, 1.0)
+		m := NewEagerMachine(EvalMode())
+		var want, got []float32
+		require.NoError(t, m.NoGrad(func() error {
+			qN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sq, d), tensor.WithBacking(qData)))
+			kN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sk, d), tensor.WithBacking(kData)))
+			vN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sk, d), tensor.WithBacking(vData)))
+			refN, err := MultiHeadAttention(qN, kN, vN, nHeads, scale)
+			if err != nil {
+				return err
+			}
+			want = append([]float32(nil), refN.Value().(*tensor.Dense).Float32s()...)
+			qOut, err := QMultiHeadAttention(qN, kN, vN, nHeads, scale)
+			if err != nil {
+				return err
+			}
+			got = append([]float32(nil), qOut.Value().(*tensor.Dense).Float32s()...)
+			return nil
+		}))
+		assertRelClose(t, "zero_k_tiled", want, got, 2e-2)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		vScale float32
+	}{
+		{"small_v_scale", 1e-6},
+		{"large_v_scale", 1e4},
+		{"zero_v", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qData := fillRandF32(rng, sq*d, 1.0)
+			kData := fillRandF32(rng, sk*d, 1.0)
+			vData := fillRandF32(rng, sk*d, tc.vScale)
+			m := NewEagerMachine(EvalMode())
+			var want, got []float32
+			require.NoError(t, m.NoGrad(func() error {
+				qN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sq, d), tensor.WithBacking(qData)))
+				kN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sk, d), tensor.WithBacking(kData)))
+				vN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sk, d), tensor.WithBacking(vData)))
+				refN, err := MultiHeadAttention(qN, kN, vN, nHeads, scale)
+				if err != nil {
+					return err
+				}
+				want = append([]float32(nil), refN.Value().(*tensor.Dense).Float32s()...)
+				qOut, err := QMultiHeadAttention(qN, kN, vN, nHeads, scale)
+				if err != nil {
+					return err
+				}
+				got = append([]float32(nil), qOut.Value().(*tensor.Dense).Float32s()...)
+				return nil
+			}))
+			tol := 2e-2
+			if tc.vScale == 0 {
+				tol = 1e-6
+			}
+			assertRelClose(t, tc.name, want, got, tol)
+		})
+	}
+
+	t.Run("nan_v_fallback_tiled", func(t *testing.T) {
+		qData := fillRandF32(rng, sq*d, 1.0)
+		kData := fillRandF32(rng, sk*d, 1.0)
+		vData := fillRandF32(rng, sk*d, 1.0)
+		vData[0] = float32(math.NaN())
+		m := NewEagerMachine(EvalMode())
+		require.NoError(t, m.NoGrad(func() error {
+			qN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sq, d), tensor.WithBacking(qData)))
+			kN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sk, d), tensor.WithBacking(kData)))
+			vN := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(sk, d), tensor.WithBacking(vData)))
+			qOut, err := QMultiHeadAttention(qN, kN, vN, nHeads, scale)
+			if err != nil {
+				return err
+			}
+			got := qOut.Value().(*tensor.Dense).Float32s()
+			require.True(t, math.IsNaN(float64(got[0])), "expected NaN propagation in head 0")
+			require.False(t, math.IsNaN(float64(got[d/nHeads])), "head 1 must remain finite")
+			return nil
+		}))
+	})
+}
+
 func TestQOpsNaNPropagationAcross65536(t *testing.T) {
 	for _, n := range []int{1024, 70000} {
 		src := make([]float32, n)
@@ -472,4 +567,48 @@ func TestMaxPool2DNoGradVsGradParity(t *testing.T) {
 		return nil
 	}))
 	require.Equal(t, want, got)
+}
+
+func TestFP16AttnVScaleAndTmpU16Pool(t *testing.T) {
+	// Normal range [4, 512) and zero keep unit scale.
+	for _, v := range []float32{0, 4, 16, 511.5} {
+		inSc, outSc, ok := fp16AttnVScale(v)
+		require.True(t, ok, "v=%v", v)
+		require.Equal(t, float32(1), inSc)
+		require.Equal(t, float32(1), outSc)
+	}
+
+	// Small and large finite values scale cleanly into [16, 32) with exact inverse.
+	for _, v := range []float32{1e-8, 1e-4, 1.0, 1e4, 1e5} {
+		inSc, outSc, ok := fp16AttnVScale(v)
+		require.True(t, ok, "v=%v", v)
+		scaled := v * inSc
+		require.GreaterOrEqual(t, scaled, float32(16))
+		require.Less(t, scaled, float32(32))
+		require.InDelta(t, 1.0, float64(inSc)*float64(outSc), 1e-6)
+	}
+
+	// Non-finite and extreme-exponent values fall back to FP32.
+	for _, v := range []float32{
+		float32(math.NaN()),
+		float32(math.Inf(1)),
+		float32(math.Inf(-1)),
+		1e-37,
+		1e38,
+	} {
+		_, _, ok := fp16AttnVScale(v)
+		require.False(t, ok, "expected fallback for v=%v", v)
+	}
+
+	// Exercise u16 scratch pool miss + reuse.
+	b1, idx1 := borrowQTmpU16(200)
+	require.Len(t, *b1, 200)
+	require.GreaterOrEqual(t, cap(*b1), 256)
+	(*b1)[0] = 0x3c00
+	qTmpU16Pools[idx1].Put(b1)
+
+	b2, idx2 := borrowQTmpU16(180)
+	require.Equal(t, idx1, idx2)
+	require.Len(t, *b2, 180)
+	qTmpU16Pools[idx2].Put(b2)
 }

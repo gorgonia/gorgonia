@@ -138,6 +138,10 @@ func dwConvBHWCPixel(c int, pDst, pIn, pW, pBias *float32, kRows, kCols, inRowSt
 	}
 }
 
+func dwConvBHWC4Pixels16(c int, pDst, pIn, pW, pBias *float32, kRows, kCols, inRowStride, wRowStride int) {
+	panic("unreachable")
+}
+
 func accumSqF32ToF64(n int, pAcc *float64, pX *float32) {
 	acc := unsafe.Slice(pAcc, n)
 	x := unsafe.Slice(pX, n)

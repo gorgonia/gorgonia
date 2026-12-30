@@ -66,6 +66,12 @@ func layerNormRow(n int, dst, x, scale, bias *float32, eps float32)
 //go:noescape
 func dwConvBHWCPixel(c int, dst, inBase, wBase, bias *float32, kRows, kCols, inRowStride, wRowStride int)
 
+// dwConvBHWC4Pixels16 computes 4 horizontally adjacent BHWC depthwise-conv
+// output pixels (strideW=1) across c channels (positive multiple of 16).
+//
+//go:noescape
+func dwConvBHWC4Pixels16(c int, dst, inBase, wBase, bias *float32, kRows, kCols, inRowStride, wRowStride int)
+
 // accumSqF32ToF64 needs n to be a positive multiple of 4.
 //
 //go:noescape

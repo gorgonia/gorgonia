@@ -206,6 +206,9 @@ func DWConvBHWCPixel(dst, inBase, wBase, bias []float32, c, kRows, kCols, inRowS
 		}
 		return
 	}
+	if inRowStride < 0 || wRowStride < 0 {
+		panic("simd: DWConvBHWCPixel negative stride")
+	}
 	inNeed := (kRows-1)*inRowStride + (kCols-1)*c + c
 	wNeed := (kRows-1)*wRowStride + (kCols-1)*c + c
 	if len(inBase) < inNeed || len(wBase) < wNeed {
@@ -234,6 +237,52 @@ func DWConvBHWCPixel(dst, inBase, wBase, bias []float32, c, kRows, kCols, inRowS
 				dst[ch] += is[ch] * ws[ch]
 			}
 		}
+	}
+}
+
+// DWConvBHWC4Pixels computes 4 horizontally adjacent BHWC depthwise-convolution
+// output pixels (strideW=1, interior pixels sharing the same kRows x kCols
+// window) across c contiguous channels. Caller must ensure len(dst) >= 4*c,
+// len(inBase) >= (kRows-1)*inRowStride + (kCols+3)*c, and
+// len(wBase) >= (kRows-1)*wRowStride + kCols*c.
+func DWConvBHWC4Pixels(dst, inBase, wBase, bias []float32, c, kRows, kCols, inRowStride, wRowStride int) {
+	if c <= 0 {
+		return
+	}
+	if bias != nil && len(bias) < c {
+		panic("simd: DWConvBHWC4Pixels bias shorter than channels")
+	}
+	if len(dst) < 4*c {
+		panic("simd: DWConvBHWC4Pixels dst shorter than 4*c")
+	}
+	if kRows <= 0 || kCols <= 0 {
+		for p := 0; p < 4; p++ {
+			if bias != nil {
+				copy(dst[p*c:(p+1)*c], bias[:c])
+			} else {
+				clear(dst[p*c : (p+1)*c])
+			}
+		}
+		return
+	}
+	if inRowStride < 0 || wRowStride < 0 {
+		panic("simd: DWConvBHWC4Pixels negative stride")
+	}
+	inNeed := (kRows-1)*inRowStride + (kCols+3)*c
+	wNeed := (kRows-1)*wRowStride + kCols*c
+	if len(inBase) < inNeed || len(wBase) < wNeed {
+		panic("simd: DWConvBHWC4Pixels input or weight slice too short")
+	}
+	if Available && c >= 16 && c%16 == 0 {
+		var pBias *float32
+		if bias != nil {
+			pBias = &bias[0]
+		}
+		dwConvBHWC4Pixels16(c, &dst[0], &inBase[0], &wBase[0], pBias, kRows, kCols, inRowStride, wRowStride)
+		return
+	}
+	for p := 0; p < 4; p++ {
+		DWConvBHWCPixel(dst[p*c:(p+1)*c], inBase[p*c:], wBase, bias, c, kRows, kCols, inRowStride, wRowStride)
 	}
 }
 

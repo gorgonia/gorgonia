@@ -14,9 +14,11 @@ const (
 	mr = 8  // microkernel rows
 	nr = 12 // microkernel cols
 
-	// kc is a multiple of 4 (SDOT group size). 1024 int8 = 1 KB per row; a B
-	// panel of 12 x 1024 = 12 KB fits comfortably in L1D on Graviton2 and M5.
-	kc = 1024
+	// kc is a multiple of 4 (SDOT group size). 4608 keeps the packed A+B working
+	// set (36 KB + 54 KB = 90 KB) L2-resident on Graviton2/M5 while avoiding
+	// multi-pass int32 accumulator round-trips and scalar dequant for ResNet-50
+	// (K <= 4608), ConvNeXt (K <= 3072), and ViT-S/B/L (K <= 4096).
+	kc = 4608
 )
 
 // PackedWeights holds a static [M, K] weight matrix quantized per output row
@@ -800,6 +802,103 @@ func packA8(dst []int8, a []int8, lda, i0, h, k int) {
 			}
 		}
 	}
+}
+
+// PackedBTI8Size returns the int8 buffer length required by PackBTI8Into for
+// transB=true B of shape [n, k] (so B^T is [k, n]).
+func PackedBTI8Size(n, k int) int {
+	if n <= 0 || k <= 0 {
+		return 0
+	}
+	kPad := (k + 3) &^ 3
+	panels := (n + nr - 1) / nr
+	return panels * nr * kPad
+}
+
+// PackBTI8Into packs row-major B[n, k] (stride ldb, representing B^T [k, n])
+// into SDOT nr=12 panels inside dst (len >= PackedBTI8Size(n, k)).
+func PackBTI8Into(dst []int8, b []int8, ldb, n, k int) {
+	if n <= 0 || k <= 0 {
+		return
+	}
+	if len(dst) < PackedBTI8Size(n, k) {
+		panic("qgemm: PackBTI8Into dst buffer too small")
+	}
+	if ldb < k || len(b) < (n-1)*ldb+k {
+		panic("qgemm: PackBTI8Into b buffer too small or ldb < k")
+	}
+	kPad := (k + 3) &^ 3
+	panels := (n + nr - 1) / nr
+	for p := 0; p < panels; p++ {
+		j := p * nr
+		w := min(nr, n-j)
+		packBTrans(dst[p*nr*kPad:(p+1)*nr*kPad], b, ldb, 0, j, k, w)
+	}
+}
+
+// GemmDynamicPrepackedB computes C[M, N] = dequant(A[M, K] * B[K, N]) using
+// pre-packed SDOT B panels produced by PackBTI8Into. Safe to call concurrently
+// on the same read-only packedB with disjoint C slices.
+func GemmDynamicPrepackedB(a []int8, lda int, packedB []int8, m, n, k int, rowScales []float32, c []float32, ldc int) {
+	if m <= 0 || n <= 0 {
+		return
+	}
+	if ldc < n || len(c) < (m-1)*ldc+n {
+		panic("qgemm: output buffer too small or ldc < n")
+	}
+	if k <= 0 {
+		for i := 0; i < m; i++ {
+			clear(c[i*ldc : i*ldc+n])
+		}
+		return
+	}
+	if lda < k || len(a) < (m-1)*lda+k {
+		panic("qgemm: GemmDynamicPrepackedB input a too small or lda < k")
+	}
+	if len(rowScales) < m {
+		panic("qgemm: GemmDynamicPrepackedB rowScales length < m")
+	}
+	if len(packedB) < PackedBTI8Size(n, k) {
+		panic("qgemm: GemmDynamicPrepackedB packedB too small")
+	}
+
+	kPad := (k + 3) &^ 3
+	k4 := kPad / 4
+	panels := (n + nr - 1) / nr
+
+	paBuf, paIdx := borrowI8(mr * kPad)
+	packedA := *paBuf
+
+	var scTile [mr]float32
+	var tmp [mr * nr]float32
+
+	for i := 0; i < m; i += mr {
+		h := min(mr, m-i)
+		packA8(packedA, a, lda, i, h, k)
+		var pScale *float32
+		if h == mr {
+			pScale = &rowScales[i]
+		} else {
+			clear(scTile[:])
+			copy(scTile[:h], rowScales[i:i+h])
+			pScale = &scTile[0]
+		}
+		for p := 0; p < panels; p++ {
+			j := p * nr
+			w := min(nr, n-j)
+			pb := &packedB[p*nr*kPad]
+			if h == mr && w == nr {
+				kernI8Dequant(k4, &packedA[0], pb, &c[i*ldc+j], ldc, pScale, &zeroBiasMR[0], 0)
+				continue
+			}
+			kernI8Dequant(k4, &packedA[0], pb, &tmp[0], nr, pScale, &zeroBiasMR[0], 0)
+			for y := 0; y < h; y++ {
+				copy(c[(i+y)*ldc+j:(i+y)*ldc+j+w], tmp[y*nr:y*nr+w])
+			}
+		}
+	}
+
+	putI8(paBuf, paIdx)
 }
 
 // GemmDynamicSingle computes C[M, N] = dequant(A[M, K] * B[K, N]) on the calling

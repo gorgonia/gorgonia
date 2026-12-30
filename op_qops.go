@@ -5,6 +5,7 @@ import (
 	"hash"
 	"math"
 	"math/bits"
+	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -308,6 +309,7 @@ var (
 	qImI8Pools   [28]sync.Pool
 	qColsI8Pools [28]sync.Pool
 	qTmpF32Pools [28]sync.Pool
+	qTmpU16Pools [28]sync.Pool
 )
 
 func qBucketIdx(n int) int {
@@ -332,6 +334,20 @@ func borrowQBufI8(pools *[28]sync.Pool, n int) (*[]int8, int) {
 		capN = n
 	}
 	b := make([]int8, n, capN)
+	return &b, idx
+}
+
+func borrowQTmpU16(n int) (*[]uint16, int) {
+	idx := qBucketIdx(n)
+	if p, ok := qTmpU16Pools[idx].Get().(*[]uint16); ok && cap(*p) >= n {
+		*p = (*p)[:n]
+		return p, idx
+	}
+	capN := 1 << idx
+	if capN < n {
+		capN = n
+	}
+	b := make([]uint16, n, capN)
 	return &b, idx
 }
 
@@ -713,6 +729,24 @@ func (op qMHAOp) String() string {
 	return fmt.Sprintf("QMultiHeadAttention{heads=%d, scale=%g, packedQK=%t}", op.nHeads, op.scale, op.packedQK)
 }
 
+// fp16AttnVScale returns an exact power-of-two scale pair (inScale, outScale)
+// that maps vMax into [16, 32) whenever vMax falls outside [4, 512), keeping
+// binary16 Attn@V values in normal range without overflow or subnormal loss.
+func fp16AttnVScale(vMax float32) (inScale, outScale float32, ok bool) {
+	if math.IsNaN(float64(vMax)) || math.IsInf(float64(vMax), 0) {
+		return 0, 0, false
+	}
+	if vMax == 0 || (vMax >= 4.0 && vMax < 512.0) {
+		return 1.0, 1.0, true
+	}
+	_, exp := math.Frexp(float64(vMax))
+	shift := 5 - exp // lands vMax * 2^shift in [16, 32)
+	if shift < -120 || shift > 120 {
+		return 0, 0, false
+	}
+	return float32(math.Ldexp(1.0, shift)), float32(math.Ldexp(1.0, -shift)), true
+}
+
 func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 	var q, k, v []float32
 	var sq, sk, dModel, strideQ, strideK, kBase int
@@ -744,6 +778,151 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 	}
 	if sk == 0 {
 		clear(out)
+		return
+	}
+
+	// Choose 8-row-aligned query tiling from a 512 KB L2 budget for scores
+	// [blockRows, sk] and core-balancing when nHeads does not divide GOMAXPROCS.
+	procs := runtime.GOMAXPROCS(0)
+	blockRows := sq
+	if sq >= 128 && sk >= 128 && (procs > 1 || sq*sk*4 > 512*1024) {
+		const scoresL2Bytes = 512 * 1024
+		bRows := (scoresL2Bytes / (4 * sk)) &^ 7
+		if bRows < 16 {
+			bRows = 16
+		}
+		if op.nHeads < 2*procs && bRows > sq/4 {
+			if target := ((sq + 3) / 4) &^ 7; target >= 16 && target < bRows {
+				bRows = target
+			}
+		}
+		if bRows < sq {
+			blockRows = bRows
+		}
+	}
+	qBlocks := (sq + blockRows - 1) / blockRows
+
+	if qBlocks > 1 {
+		// Pre-quantize + pre-pack K_h (SDOT) and pre-pack FP16 V_h once per head.
+		kPackPerHead := qgemm.PackedBTI8Size(sk, headDim)
+		allKPBuf, allKPIdx := borrowQBufI8(&qColsI8Pools, op.nHeads*kPackPerHead)
+		allKPacked := *allKPBuf
+		kScales := make([]float32, op.nHeads)
+
+		vPerHead := qgemm.PackedFP16BSize(sk, headDim)
+		var allVF16Buf *[]uint16
+		var allVF16Idx int
+		var allVF16 []uint16
+		var useFP16 []bool
+		var vOutScales []float32
+		if qgemm.HasFP16 && sq >= 8 && vPerHead > 0 {
+			allVF16Buf, allVF16Idx = borrowQTmpU16(op.nHeads * vPerHead)
+			allVF16 = *allVF16Buf
+			useFP16 = make([]bool, op.nHeads)
+			vOutScales = make([]float32, op.nHeads)
+		}
+
+		parallelFor(op.nHeads, 1, func(from, to int) {
+			kI8Buf, kI8Idx := borrowQBufI8(&qImI8Pools, sk*headDim)
+			kI8 := *kI8Buf
+			for h := from; h < to; h++ {
+				off := h * headDim
+				var kMax float32
+				for r := 0; r < sk; r++ {
+					if m := qgemm.MaxAbs(k[r*strideK+kBase+off : r*strideK+kBase+off+headDim]); m > kMax || m != m {
+						kMax = m
+					}
+				}
+				var kScale float32
+				if kMax != 0 {
+					kScale = kMax / 127.0
+					kInv := 127.0 / kMax
+					for r := 0; r < sk; r++ {
+						qgemm.QuantizeSymF32WithScale(
+							kI8[r*headDim:(r+1)*headDim],
+							k[r*strideK+kBase+off:r*strideK+kBase+off+headDim],
+							kInv,
+						)
+					}
+				} else {
+					clear(kI8)
+				}
+				kScales[h] = kScale * op.scale
+				qgemm.PackBTI8Into(allKPacked[h*kPackPerHead:(h+1)*kPackPerHead], kI8, headDim, sk, headDim)
+
+				if useFP16 != nil {
+					var vMax float32
+					for r := 0; r < sk; r++ {
+						if m := qgemm.MaxAbs(v[r*dModel+off : r*dModel+off+headDim]); m > vMax || m != m {
+							vMax = m
+						}
+					}
+					if inSc, outSc, ok := fp16AttnVScale(vMax); ok {
+						qgemm.PackFP16BScaledInto(allVF16[h*vPerHead:(h+1)*vPerHead], v[off:], dModel, sk, headDim, inSc)
+						vOutScales[h] = outSc
+						useFP16[h] = true
+					}
+				}
+			}
+			qImI8Pools[kI8Idx].Put(kI8Buf)
+		})
+
+		totalTasks := op.nHeads * qBlocks
+		parallelFor(totalTasks, 1, func(from, to int) {
+			scoresBuf, scoresIdx := borrowQTmpF32(blockRows * sk)
+			rowScBuf, rowScIdx := borrowQTmpF32(blockRows)
+			qI8Buf, qI8Idx := borrowQBufI8(&qImI8Pools, blockRows*headDim)
+
+			scoresAll := *scoresBuf
+			rowScAll := *rowScBuf
+			qI8All := *qI8Buf
+
+			for t := from; t < to; t++ {
+				h := t / qBlocks
+				qb := t % qBlocks
+				q0 := qb * blockRows
+				q1 := min(sq, q0+blockRows)
+				bq := q1 - q0
+				if bq <= 0 {
+					continue
+				}
+				off := h * headDim
+				ks := kScales[h]
+				kPacked := allKPacked[h*kPackPerHead : (h+1)*kPackPerHead]
+				scores := scoresAll[:bq*sk]
+				rowScales := rowScAll[:bq]
+				qI8 := qI8All[:bq*headDim]
+
+				for r := 0; r < bq; r++ {
+					rowScales[r] = qgemm.QuantizeSymF32(
+						qI8[r*headDim:(r+1)*headDim],
+						q[(q0+r)*strideQ+off:(q0+r)*strideQ+off+headDim],
+					) * ks
+				}
+
+				qgemm.GemmDynamicPrepackedB(qI8, headDim, kPacked, bq, sk, headDim, rowScales, scores, sk)
+
+				for r := 0; r < bq; r++ {
+					row := scores[r*sk : (r+1)*sk]
+					simd.SoftmaxRow(row, row)
+				}
+
+				if useFP16 != nil && useFP16[h] {
+					qgemm.GemmF16PrepackedB(scores, sk, allVF16[h*vPerHead:(h+1)*vPerHead], bq, headDim, sk, vOutScales[h], out[q0*dModel+off:], dModel)
+				} else {
+					gemmStridedAll(false, false, bq, headDim, sk, 1, scores, sk, v[off:], dModel, 0, out[q0*dModel+off:], dModel)
+				}
+			}
+
+			qImI8Pools[qI8Idx].Put(qI8Buf)
+			qTmpF32Pools[rowScIdx].Put(rowScBuf)
+			qTmpF32Pools[scoresIdx].Put(scoresBuf)
+		})
+
+		if allVF16Buf != nil {
+			qTmpU16Pools[allVF16Idx].Put(allVF16Buf)
+		}
+		qColsI8Pools[allKPIdx].Put(allKPBuf)
 		return
 	}
 
@@ -799,7 +978,23 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 				simd.SoftmaxRow(row, row)
 			}
 
-			// 4. Exact FP32 Attn @ V_h to preserve full probability mass on peaked distributions.
+			// 4. Attn @ V_h: use ARMv8.2-A FP16 (FMLA.8H with kBlock=32 FP32
+			// accumulation and power-of-two V normalization) when available and sq >= 8.
+			if qgemm.HasFP16 && sq >= 8 {
+				var vMax float32
+				for r := 0; r < sk; r++ {
+					if m := qgemm.MaxAbs(v[r*dModel+off : r*dModel+off+headDim]); m > vMax || m != m {
+						vMax = m
+					}
+				}
+				if inSc, outSc, ok := fp16AttnVScale(vMax); ok {
+					vBuf, vIdx := borrowQTmpU16(qgemm.PackedFP16BSize(sk, headDim))
+					qgemm.PackFP16BScaledInto(*vBuf, v[off:], dModel, sk, headDim, inSc)
+					qgemm.GemmF16PrepackedB(scores, sk, *vBuf, sq, headDim, sk, outSc, out[off:], dModel)
+					qTmpU16Pools[vIdx].Put(vBuf)
+					continue
+				}
+			}
 			gemmStridedAll(false, false, sq, headDim, sk, 1, scores, sk, v[off:], dModel, 0, out[off:], dModel)
 		}
 

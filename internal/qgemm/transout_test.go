@@ -21,9 +21,12 @@ func TestGemmPackedTransOutPar(t *testing.T) {
 		{96, 128, 96, true, false},
 		{384, 64, 96, true, true},
 		{96, 37, 384, false, false},
-		// Multi-pc path (K > kc=1024)
+		// Multi-pc boundary and above kc=4608
 		{24, 30, 1100, true, false},
-		{24, 30, 1100, true, true},
+		{16, 24, 4604, true, false},
+		{16, 24, 4608, true, false},
+		{16, 24, 4609, true, false},
+		{16, 24, 4700, true, true},
 		// Case B small N (panels < 2*procs)
 		{64, 15, 48, true, false},
 		{64, 15, 48, true, true},
@@ -196,9 +199,12 @@ func TestGemmPackedTransOutPerColPar(t *testing.T) {
 		{96, 128, 96, true, false},
 		{384, 64, 96, true, true},
 		{96, 37, 384, false, false},
-		// Multi-pc path (K > kc=1024)
+		// Multi-pc boundary and above kc=4608
 		{24, 30, 1100, true, false},
-		{24, 30, 1100, true, true},
+		{16, 24, 4604, true, false},
+		{16, 24, 4608, true, false},
+		{16, 24, 4609, true, false},
+		{16, 24, 4700, true, true},
 		// Case B small N
 		{64, 15, 48, true, false},
 		{64, 15, 48, true, true},
