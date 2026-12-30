@@ -748,6 +748,9 @@ func (op *maxPoolOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 	}
 
 	if p, ok := prealloc.(tensor.Tensor); ok {
+		if expected := op.calcShape(in.Shape()); !expected.Eq(p.Shape()) {
+			return nil, errors.Errorf("Expected prealloc to have shape %v. Got %v instead", expected, p.Shape())
+		}
 		op.do(p, in)
 		return p, nil
 	}
