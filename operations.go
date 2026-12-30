@@ -437,6 +437,9 @@ func Slice(n *Node, slices ...tensor.Slice) (retVal *Node, err error) {
 			}
 		}
 		along = i - dimsChanged
+		if s == nil && i < len(slices)-1 {
+			continue // that would only copy everything
+		}
 
 		op := newSliceOp(s, along, retVal.Dims())
 		if retVal, err = ApplyOp(op, retVal); err != nil {

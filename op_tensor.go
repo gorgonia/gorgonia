@@ -674,6 +674,7 @@ func (op *sliceOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error)
 	return out, nil
 }
 
+func (op *sliceOp) OwnsResult() bool     { return true }
 func (op *sliceOp) ReturnsPtr() bool     { return true }
 func (op *sliceOp) CallsExtern() bool    { return true }
 func (op *sliceOp) OverwritesInput() int { return -1 }
@@ -875,6 +876,9 @@ func (op sliceIncrOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal Val
 	return
 }
 
+// OwnsResult is false, unlike that of the embedded sliceOp, because UsePreallocDo adds to what the preallocated value contains.
+func (op sliceIncrOp) OwnsResult() bool { return false }
+
 func (op sliceIncrOp) OverwritesInput() int { return 0 }
 
 func (op sliceIncrOp) WriteHash(h hash.Hash) {
@@ -1006,9 +1010,9 @@ func (op transposeOp) Do(inputs ...Value) (retVal Value, err error) {
 
 	t := inputs[0].(tensor.Tensor)
 
-	if d, ok := t.(*tensor.Dense); ok && op.OwnsResult() &&
+	if d, ok := t.(*tensor.Dense); ok &&
 		(d.Dtype() == Float32 || d.Dtype() == Float64) &&
-		!d.RequiresIterator() && d.DataOrder().IsRowMajor() && d.DataOrder().IsContiguous() {
+		onCPU(d) && !d.RequiresIterator() && d.DataOrder().IsRowMajor() && d.DataOrder().IsContiguous() {
 		var shp tensor.Shape
 		if shp, err = op.InferShape(d.Shape()); err != nil {
 			return nil, err
@@ -1026,14 +1030,7 @@ func (op transposeOp) Do(inputs ...Value) (retVal Value, err error) {
 	return tensor.Transpose(t, throwaway...)
 }
 
-func (op transposeOp) OwnsResult() bool {
-	pat := op.pattern
-	if len(pat) != 4 {
-		return false
-	}
-	return (pat[0] == 0 && pat[1] == 2 && pat[2] == 3 && pat[3] == 1) ||
-		(pat[0] == 0 && pat[1] == 3 && pat[2] == 1 && pat[3] == 2)
-}
+func (op transposeOp) ownsResult() {}
 
 func (op transposeOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	if err := checkArity(op, len(inputs)); err != nil {
@@ -1049,7 +1046,8 @@ func (op transposeOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, err
 
 // direct transposes src into dst in one pass. It returns false if it can't, which leaves dst as it was.
 func (op transposeOp) direct(dst, src *tensor.Dense) bool {
-	if src.Dtype() != dst.Dtype() || src.Size() != dst.Size() ||
+	if !onCPU(src) || !onCPU(dst) ||
+		src.Dtype() != dst.Dtype() || src.Size() != dst.Size() ||
 		denseBasePtr(src) == denseBasePtr(dst) ||
 		src.RequiresIterator() || dst.RequiresIterator() ||
 		!src.DataOrder().IsRowMajor() || !src.DataOrder().IsContiguous() ||
@@ -1059,7 +1057,7 @@ func (op transposeOp) direct(dst, src *tensor.Dense) bool {
 	sh := src.Shape()
 	dsh := dst.Shape()
 	pat := op.pattern
-	if len(sh) != 4 || len(dsh) != 4 || len(pat) != 4 {
+	if len(sh) != len(pat) || len(dsh) != len(pat) {
 		return false
 	}
 	for i, p := range pat {
@@ -1069,83 +1067,129 @@ func (op transposeOp) direct(dst, src *tensor.Dense) bool {
 	}
 	switch src.Dtype() {
 	case tensor.Float32:
-		return transpose4DF32(dst.Float32s(), src.Float32s(), sh, pat)
+		permute(dst.Float32s(), src.Float32s(), sh, pat)
+		return true
 	case tensor.Float64:
-		return transpose4DF64(dst.Float64s(), src.Float64s(), sh, pat)
-	}
-	return false
-}
-
-func transpose4DF32(dData, sData []float32, sh tensor.Shape, pat []int) bool {
-	if pat[0] == 0 && pat[1] == 2 && pat[2] == 3 && pat[3] == 1 {
-		n, c, h, w := sh[0], sh[1], sh[2], sh[3]
-		hw := h * w
-		parallelFor(n*hw, grainOf(max(1, c/4)), func(from, to int) {
-			for idx := from; idx < to; idx++ {
-				bi := idx / hw
-				p := idx % hw
-				baseS := bi*c*hw + p
-				dRow := dData[idx*c : (idx+1)*c]
-				for ch := 0; ch < c; ch++ {
-					dRow[ch] = sData[baseS+ch*hw]
-				}
-			}
-		})
-		return true
-	}
-	if pat[0] == 0 && pat[1] == 3 && pat[2] == 1 && pat[3] == 2 {
-		n, h, w, c := sh[0], sh[1], sh[2], sh[3]
-		hw := h * w
-		parallelFor(n*c, grainOf(max(1, hw/4)), func(from, to int) {
-			for idx := from; idx < to; idx++ {
-				bi := idx / c
-				ch := idx % c
-				baseS := bi*hw*c + ch
-				dRow := dData[idx*hw : (idx+1)*hw]
-				for p := 0; p < hw; p++ {
-					dRow[p] = sData[baseS+p*c]
-				}
-			}
-		})
+		permute(dst.Float64s(), src.Float64s(), sh, pat)
 		return true
 	}
 	return false
 }
 
-func transpose4DF64(dData, sData []float64, sh tensor.Shape, pat []int) bool {
-	if pat[0] == 0 && pat[1] == 2 && pat[2] == 3 && pat[3] == 1 {
-		n, c, h, w := sh[0], sh[1], sh[2], sh[3]
-		hw := h * w
-		parallelFor(n*hw, grainOf(max(1, c/4)), func(from, to int) {
-			for idx := from; idx < to; idx++ {
-				bi := idx / hw
-				p := idx % hw
-				baseS := bi*c*hw + p
-				dRow := dData[idx*c : (idx+1)*c]
-				for ch := 0; ch < c; ch++ {
-					dRow[ch] = sData[baseS+ch*hw]
-				}
-			}
-		})
-		return true
-	}
-	if pat[0] == 0 && pat[1] == 3 && pat[2] == 1 && pat[3] == 2 {
-		n, h, w, c := sh[0], sh[1], sh[2], sh[3]
-		hw := h * w
-		parallelFor(n*c, grainOf(max(1, hw/4)), func(from, to int) {
-			for idx := from; idx < to; idx++ {
-				bi := idx / c
-				ch := idx % c
-				baseS := bi*hw*c + ch
-				dRow := dData[idx*hw : (idx+1)*hw]
-				for p := 0; p < hw; p++ {
-					dRow[p] = sData[baseS+p*c]
-				}
-			}
-		})
-		return true
+// onCPU returns true if t is in memory that Go can access, and has one of the standard engines. Others may have a Transpose of their own.
+func onCPU(t *tensor.Dense) bool {
+	switch t.Engine().(type) {
+	case nil, StandardEngine, *StandardEngine, tensor.StdEng, tensor.Float32Engine, tensor.Float64Engine:
+		return t.IsNativelyAccessible()
 	}
 	return false
+}
+
+// permute copies src, which has the given shape, to dst with the axes in the order of the pattern.
+func permute[T any](dst, src []T, shape tensor.Shape, pattern []int) {
+	strides, stride := make([]int, len(shape)), 1
+	for i := len(shape) - 1; i >= 0; i-- {
+		strides[i] = stride
+		stride *= shape[i]
+	}
+	sizes, steps := make([]int, len(pattern)), make([]int, len(pattern))
+	for i, p := range pattern {
+		sizes[i], steps[i] = shape[p], strides[p]
+	}
+
+	// The last axes that are next to each other in src too are copied at once, and the one before them is the inner loop
+	run, outer := 1, len(sizes)
+	for ; outer > 0 && (sizes[outer-1] == 1 || steps[outer-1] == run); outer-- {
+		run *= sizes[outer-1]
+	}
+	size, step := 1, 0
+	if outer > 0 {
+		outer--
+		size, step = sizes[outer], steps[outer]
+	}
+	rows := tensor.ProdInts(sizes[:outer])
+	if outer == 0 {
+		rows = 1
+	}
+	l := permuteLoop{sizes: sizes[:outer], steps: steps[:outer], size: size, step: step, run: run}
+	parallelFor(rows, grainOf(size*run), func(from, to int) { permuteRows(dst, src, l, from, to) })
+}
+
+// permuteLoop describes how permute reads src. Each row of dst consists of size runs, which are step elements apart in src. The axes
+// before that have the given sizes, and moving along one of them is a step of so many elements in src.
+type permuteLoop struct {
+	sizes, steps    []int
+	size, step, run int
+}
+
+// permuteBlock is the number of rows that permuteRows moves at a time. A cache line has 8 or 16 elements, so more wouldn't help.
+const permuteBlock = 16
+
+// permuteCols returns how many elements of each row to move at a time, if they are step elements apart in the source. Longer blocks have
+// less overhead. But elements that are a multiple of a large power of two apart share a few places in the caches, and so many of them
+// would evict each other before the next row needs them.
+func permuteCols(step int) int {
+	if step%256 == 0 {
+		return 16
+	}
+	return 64
+}
+
+func permuteRows[T any](dst, src []T, l permuteLoop, from, to int) {
+	size, step, run := l.size, l.step, l.run
+	cols := permuteCols(step)
+	at, coords := 0, make([]int, len(l.sizes)) // where the row starts in src
+	for i, rest := len(coords)-1, from; i >= 0; i-- {
+		coords[i] = rest % l.sizes[i]
+		rest /= l.sizes[i]
+		at += coords[i] * l.steps[i]
+	}
+	last, rowStep := len(coords)-1, 0
+	if last >= 0 {
+		rowStep = l.steps[last]
+	}
+	for row := from; row < to; {
+		// the rows along the last of the outer axes
+		n := to - row
+		if last >= 0 {
+			n = min(n, l.sizes[last]-coords[last])
+			coords[last] += n
+		}
+		if run == 1 {
+			// in blocks, so that the elements of a cache line are used while they are in the cache
+			for ; n > 0; n -= permuteBlock {
+				rows := min(n, permuteBlock)
+				for from := 0; from < size; from += cols {
+					to := min(from+cols, size)
+					for r := 0; r < rows; r++ {
+						out, in := dst[(row+r)*size+from:(row+r)*size+to], at+r*rowStep+from*step
+						for i := range out {
+							out[i] = src[in]
+							in += step
+						}
+					}
+				}
+				at += rows * rowStep
+				row += rows
+			}
+		}
+		for ; n > 0; n-- {
+			out := dst[row*size*run : (row+1)*size*run]
+			for i := 0; i < size; i++ {
+				copy(out[i*run:(i+1)*run], src[at+i*step:])
+			}
+			at += rowStep
+			row++
+		}
+		for i := last; i >= 0 && coords[i] == l.sizes[i]; i-- {
+			at -= l.sizes[i] * l.steps[i]
+			coords[i] = 0
+			if i > 0 {
+				at += l.steps[i-1]
+				coords[i-1]++
+			}
+		}
+	}
 }
 
 func (op transposeOp) ReturnsPtr() bool     { return false }

@@ -106,7 +106,7 @@ func aliasingOf(op Op) aliasing {
 	switch op.(type) {
 	case elemBinOp, elemUnaryOp, linAlgBinOp, sumOp, *sumOp, maxOp, *maxOp, sizeOp:
 		return aliasNone
-	case reshapeOp, transposeOp, repeatOp, *repeatOp, *sliceOp, sliceIncrOp:
+	case reshapeOp, repeatOp, *repeatOp, sliceIncrOp:
 		return aliasInputs
 	}
 	return aliasUnknown
