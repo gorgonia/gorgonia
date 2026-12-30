@@ -492,6 +492,12 @@ func TestSlice_singleElement(t *testing.T) {
 		{tensor.Shape{1, 1, 1}, tensor.Shape{1, 1, 1}, []tensor.Slice{nil}},
 		{tensor.Shape{1, 1, 1}, tensor.Shape{1, 1, 1}, []tensor.Slice{S(0, 3, 3)}},
 		{tensor.Shape{2}, scalarShape, []tensor.Slice{S(1)}},
+		{tensor.Shape{1}, scalarShape, []tensor.Slice{S(0)}},
+		{tensor.Shape{1}, tensor.Shape{1}, []tensor.Slice{nil}},
+		{tensor.Shape{3}, tensor.Shape{1}, []tensor.Slice{S(0, 3, 3)}},
+		{tensor.Shape{3, 1}, tensor.Shape{1}, []tensor.Slice{S(2), nil}},
+		{tensor.Shape{1}, tensor.Shape{1}, []tensor.Slice{S(0, 0)}}, // the op takes that for all
+		{tensor.Shape{3}, tensor.Shape{3}, []tensor.Slice{S(0, 0)}},
 	} {
 		t.Run(fmt.Sprintf("%v%v", tc.shape, tc.slices), func(t *testing.T) {
 			g := NewGraph()
@@ -500,6 +506,15 @@ func TestSlice_singleElement(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, sliced.Shape())
 			require.Equal(t, sliced.Shape().Dims(), sliced.Dims())
+
+			_, err = Grad(Must(Sum(sliced)), x)
+			require.NoError(t, err)
+			for _, opts := range [][]VMOpt{nil, {WithMemoryReuse(sliced)}} {
+				m := NewTapeMachine(g, opts...)
+				require.NoError(t, m.RunAll())
+				require.Equal(t, tc.expected, sliced.Value().Shape())
+				require.NoError(t, m.Close())
+			}
 		})
 	}
 }

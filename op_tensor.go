@@ -529,15 +529,17 @@ func (op *sliceOp) Type() hm.Type {
 func (op *sliceOp) InferShape(inputs ...DimSizer) (s tensor.Shape, err error) {
 	input := inputs[0].(tensor.Shape)
 	slices := make([]tensor.Slice, op.along+1)
-	slices[op.along] = op.Slice
+	if !op.all() {
+		slices[op.along] = op.Slice
+	}
 
-	if s, err = input.S(slices...); err != nil || !s.IsScalar() || op.d == 1 {
+	if s, err = input.S(slices...); err != nil || !s.IsScalar() {
 		return s, err
 	}
 
-	// A single element is a scalar to the tensor package, but by the type of this op it's a tensor
+	// A single element is a scalar to the tensor package, but by the type of this op it only is one if a vector was indexed
 	s = input.Clone()
-	if op.Slice != nil && op.End()-op.Start() == 1 {
+	if !op.all() && op.End()-op.Start() == 1 {
 		return append(s[:op.along], s[op.along+1:]...), nil
 	}
 	s[op.along] = 1
@@ -608,13 +610,13 @@ func (op *sliceOp) Do(inputs ...Value) (retVal Value, err error) {
 			return nil, errors.Wrapf(err, sliceFail, slices)
 		}
 		if v.IsScalar() {
-			if op.d == 1 {
+			var shp tensor.Shape
+			if shp, err = op.InferShape(T.Shape()); err != nil {
+				return nil, err
+			}
+			if shp.IsScalar() {
 				retVal, _ = anyToScalar(v.ScalarValue())
 			} else {
-				var shp tensor.Shape
-				if shp, err = op.InferShape(T.Shape()); err != nil {
-					return nil, err
-				}
 				out := tensor.New(tensor.Of(T.Dtype()), tensor.WithShape(shp...), tensor.WithEngine(T.Engine()))
 				if err = out.Memset(v.ScalarValue()); err != nil {
 					return nil, errors.Wrapf(err, doFail, op)
@@ -651,14 +653,11 @@ func (op *sliceOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error)
 		return nil, errors.Wrapf(err, sliceFail, slices)
 	}
 	if v.IsScalar() {
-		if op.d == 1 {
-			return op.Do(inputs...)
-		}
 		shp, err := op.InferShape(in.Shape())
 		if err != nil {
 			return nil, err
 		}
-		if !shp.Eq(out.Shape()) {
+		if shp.IsScalar() || !shp.Eq(out.Shape()) {
 			return op.Do(inputs...)
 		}
 		if err = out.Memset(v.ScalarValue()); err != nil {
