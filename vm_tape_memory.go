@@ -75,6 +75,9 @@ const (
 )
 
 func aliasingOf(op Op) aliasing {
+	if hasOwnResult(op) {
+		return aliasNone
+	}
 	switch op.(type) {
 	case elemBinOp, elemUnaryOp, linAlgBinOp:
 		return aliasNone
@@ -84,8 +87,23 @@ func aliasingOf(op Op) aliasing {
 	return aliasUnknown
 }
 
+// hasOwnResult returns true for the ops that are marked as overwriting everything in the memory passed to UsePreallocDo, and
+// as never sharing memory between their result and their inputs.
+func hasOwnResult(op Op) bool {
+	switch o := op.(type) {
+	case ownsResult:
+		return true
+	case OwnsResultOp:
+		return o.OwnsResult()
+	}
+	return false
+}
+
 // canReuse returns true if the op overwrites everything in the memory passed to UsePreallocDo, whatever it contained.
 func canReuse(op Op) bool {
+	if hasOwnResult(op) {
+		return true
+	}
 	switch o := op.(type) {
 	case elemBinOp, elemUnaryOp:
 		return true

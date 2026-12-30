@@ -12,7 +12,7 @@ import (
 
 // AveragePool1D applies a average pool on the node x.
 func AveragePool1D(x *Node, kernel, pad, stride int) (*Node, error) {
-	return MaxPool2D(x, tensor.Shape{1, kernel}, []int{0, pad}, []int{1, stride})
+	return AveragePool2D(x, tensor.Shape{1, kernel}, []int{0, pad}, []int{1, stride})
 }
 
 // AveragePool2D applies the average operation to the given input
@@ -68,9 +68,12 @@ func AveragePool2D(x *Node, kernel tensor.Shape, pad, stride []int) (*Node, erro
 
 	op := newAvgPoolOp(xShape, kernel, pad, stride)
 	retVal, err := ApplyOp(op, x)
+	if err != nil {
+		return nil, err
+	}
 	retVal.groups = retVal.groups.Upsert(group)
 
-	return retVal, err
+	return retVal, nil
 }
 
 type avgPoolOp struct {
@@ -85,10 +88,6 @@ type avgPoolOp struct {
 	padSouth, padEast int
 	explicitPadding   bool
 	strideH, strideW  int
-
-	// execution state
-	// the mask is only filled at execution time
-	mask tensor.Tensor
 }
 
 func newAvgPoolOp(inputShape, kernel tensor.Shape, pad, stride []int) *avgPoolOp {
@@ -123,8 +122,6 @@ func newAvgPoolOp(inputShape, kernel tensor.Shape, pad, stride []int) *avgPoolOp
 		strideW:         stride[1],
 	}
 
-	avgPoolOp.mask = tensor.New(tensor.Of(tensor.Int), tensor.WithShape(avgPoolOp.calcShape(inputShape)...))
-
 	return avgPoolOp
 }
 
@@ -151,7 +148,9 @@ func (op *avgPoolOp) Do(inputs ...Value) (retVal Value, err error) {
 	}
 	inShp := in.Shape()
 	out = tensor.New(tensor.Of(in.Dtype()), tensor.WithShape(op.calcShape(inShp)...), tensor.WithEngine(in.Engine()))
-	op.do(out, in)
+	if err = op.do(out, in); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -159,9 +158,9 @@ func (op *avgPoolOp) ReturnsPtr() bool     { return false }
 func (op *avgPoolOp) CallsExtern() bool    { return false }
 func (op *avgPoolOp) OverwritesInput() int { return -1 }
 func (op *avgPoolOp) WriteHash(h hash.Hash) {
-	fmt.Fprintf(h, "AvgPool{%d, %d, %d, %d}(kernel: (%d, %d), pad: (%d, %d), stride: (%d, %d))",
+	fmt.Fprintf(h, "AvgPool{%d, %d, %d, %d}(kernel: (%d, %d), pad: (%d, %d, %d, %d), stride: (%d, %d))",
 		op.unpaddedB, op.unpaddedC, op.unpaddedH, op.unpaddedW,
-		op.h, op.w, op.padNorth, op.padWest, op.strideH, op.strideW)
+		op.h, op.w, op.padNorth, op.padSouth, op.padWest, op.padEast, op.strideH, op.strideW)
 }
 
 func (op *avgPoolOp) Hashcode() uint32 { return simpleHash(op) }
@@ -180,7 +179,9 @@ func (op *avgPoolOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 	}
 
 	if p, ok := prealloc.(tensor.Tensor); ok {
-		op.do(p, in)
+		if err = op.do(p, in); err != nil {
+			return nil, err
+		}
 		return p, nil
 	}
 	return nil, errors.Errorf("Expected prealloc to be a tensor")
@@ -250,45 +251,46 @@ func (op *avgPoolOp) calcShape(s tensor.Shape) tensor.Shape {
 
 // do prepares the data, and then dispatches it to the correct (computation) kernel.
 // out is the preallocated tensor
-func (op *avgPoolOp) do(out, in tensor.Tensor) {
-	outShape := out.Shape()
-	outStride := out.Strides()[1]
-	inShape := in.Shape()
-	inStride := in.Strides()[1]
-	maskStride := op.mask.Strides()[1]
+func (op *avgPoolOp) do(out, in tensor.Tensor) error {
+	inRM, err := rowMajor(in)
+	if err != nil {
+		return err
+	}
+	outDense, ok := out.(*tensor.Dense)
+	if !ok || outDense.RequiresIterator() || !outDense.DataOrder().IsRowMajor() || !outDense.DataOrder().IsContiguous() {
+		return errors.Errorf("Expected contiguous row-major output tensor for avgPoolOp")
+	}
+
+	outShape := outDense.Shape()
+	outStride := outDense.Strides()[1]
+	inShape := inRM.Shape()
+	inStride := inRM.Strides()[1]
 
 	b, c, h, w := outShape[0], outShape[1], outShape[2], outShape[3]
 	inH, inW := inShape[2], inShape[3]
 
-	if op.mask == nil {
-		op.mask = tensor.New(tensor.Of(tensor.Int), tensor.WithShape(op.calcShape(inShape)...))
-	}
-
-	maskData := op.mask.Data().([]int)
-
-	switch in.Dtype() {
+	switch inRM.Dtype() {
 	case tensor.Float64:
 		op.f64s(b, c, h, w, inH, inW,
-			outStride, inStride, maskStride,
-			out.Data().([]float64), in.Data().([]float64),
-			maskData)
+			outStride, inStride,
+			outDense.Float64s(), inRM.Float64s())
 	case tensor.Float32:
 		op.f32s(b, c, h, w, inH, inW,
-			outStride, inStride, maskStride,
-			out.Data().([]float32), in.Data().([]float32),
-			maskData)
+			outStride, inStride,
+			outDense.Float32s(), inRM.Float32s())
+	default:
+		return errors.Errorf(nyiFail, "avgPoolOp", inRM.Dtype())
 	}
+	return nil
 }
 
 func (op *avgPoolOp) f32s(batches, channels, outH, outW, inH, inW,
-	outStride, inStride, maskStride int,
-	outData, inData []float32,
-	maskData []int) {
+	outStride, inStride int,
+	outData, inData []float32) {
 
 	// set values
 	for i := range outData {
 		outData[i] = 0
-		maskData[i] = -1
 	}
 
 	padH := op.padNorth
@@ -315,30 +317,26 @@ func (op *avgPoolOp) f32s(batches, channels, outH, outW, inH, inW,
 						for wi := wStart; wi < wEnd; wi++ {
 							i := hi*inW + wi
 							outData[poolIndex] += inData[i]
-							maskData[poolIndex] = i
 						}
 					}
 
-					outData[poolIndex] /= float32(inW)
+					outData[poolIndex] /= float32(op.h * op.w)
 				}
 			}
 			// skip by strides
 			inData = inData[inStride:]
 			outData = outData[outStride:]
-			maskData = maskData[maskStride:]
 		}
 	}
 }
 
 func (op *avgPoolOp) f64s(batches, channels, outH, outW, inH, inW,
-	outStride, inStride, maskStride int,
-	outData, inData []float64,
-	maskData []int) {
+	outStride, inStride int,
+	outData, inData []float64) {
 
 	// set values
 	for i := range outData {
 		outData[i] = 0
-		maskData[i] = -1
 	}
 
 	padH := op.padNorth
@@ -366,17 +364,15 @@ func (op *avgPoolOp) f64s(batches, channels, outH, outW, inH, inW,
 							i := hi*inW + wi
 
 							outData[poolIndex] += inData[i]
-							maskData[poolIndex] = i
 						}
 					}
 
-					outData[poolIndex] /= float64(inW)
+					outData[poolIndex] /= float64(op.h * op.w)
 				}
 			}
 			// skip by strides
 			inData = inData[inStride:]
 			outData = outData[outStride:]
-			maskData = maskData[maskStride:]
 		}
 	}
 }
@@ -406,7 +402,9 @@ func (op *avgPoolDiffOp) Do(inputs ...Value) (Value, error) {
 
 	// out is the gradient of in
 	out = tensor.New(tensor.Of(in.Dtype()), tensor.WithShape(in.Shape().Clone()...), tensor.WithEngine(in.Engine()))
-	op.do(out, in, pooled, pooledGrad)
+	if err = op.do(out, in, pooled, pooledGrad); err != nil {
+		return nil, err
+	}
 
 	return out, nil
 }
@@ -415,9 +413,9 @@ func (op *avgPoolDiffOp) ReturnsPtr() bool     { return true }
 func (op *avgPoolDiffOp) CallsExtern() bool    { return false }
 func (op *avgPoolDiffOp) OverwritesInput() int { return -1 }
 func (op *avgPoolDiffOp) WriteHash(h hash.Hash) {
-	fmt.Fprintf(h, "AvgPoolDiff{%d, %d, %d, %d}(kernel: (%d, %d), pad: (%d, %d), stride: (%d, %d))",
+	fmt.Fprintf(h, "AvgPoolDiff{%d, %d, %d, %d}(kernel: (%d, %d), pad: (%d, %d, %d, %d), stride: (%d, %d))",
 		op.unpaddedB, op.unpaddedC, op.unpaddedH, op.unpaddedW,
-		op.h, op.w, op.padNorth, op.padWest, op.strideH, op.strideW)
+		op.h, op.w, op.padNorth, op.padSouth, op.padWest, op.padEast, op.strideH, op.strideW)
 }
 
 func (op *avgPoolDiffOp) Hashcode() uint32 { return simpleHash(op) }
@@ -435,7 +433,9 @@ func (op *avgPoolDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, 
 		return nil, err
 	}
 	if p, ok := prealloc.(tensor.Tensor); ok {
-		op.do(p, in, pooled, pooledGrad)
+		if err = op.do(p, in, pooled, pooledGrad); err != nil {
+			return nil, err
+		}
 		return prealloc, nil
 	}
 	return nil, errors.Errorf("Cannot do with PreallocDo - expected PreAlloc to be tensor")
@@ -469,38 +469,43 @@ func (op *avgPoolDiffOp) checkInput(inputs ...Value) (in, pooled, pooledGrad ten
 	return
 }
 
-func (op *avgPoolDiffOp) do(inGrad, in, pooled, pooledGrad tensor.Tensor) {
-	inShape := inGrad.Shape()
-	pooledShape := pooled.Shape()
-	pooledStride := pooled.Strides()[1]
-	inStride := in.Strides()[1]
-	maskStride := op.mask.Strides()[1]
-	maskData := op.mask.Data().([]int)
+func (op *avgPoolDiffOp) do(inGrad, in, pooled, pooledGrad tensor.Tensor) error {
+	pgRM, err := rowMajor(pooledGrad)
+	if err != nil {
+		return err
+	}
+	inGradDense, ok := inGrad.(*tensor.Dense)
+	if !ok || inGradDense.RequiresIterator() || !inGradDense.DataOrder().IsRowMajor() || !inGradDense.DataOrder().IsContiguous() {
+		return errors.Errorf("Expected contiguous row-major gradient tensor for avgPoolDiffOp")
+	}
+
+	inShape := inGradDense.Shape()
+	pooledShape := pgRM.Shape()
+	pooledStride := pgRM.Strides()[1]
+	inStride := inGradDense.Strides()[1]
 
 	b, c, h, w := pooledShape[0], pooledShape[1], pooledShape[2], pooledShape[3]
 	inH, inW := inShape[2], inShape[3]
 
-	switch in.Dtype() {
+	switch inGradDense.Dtype() {
 	case tensor.Float32:
-		inGradData := inGrad.Data().([]float32)
-		pooledGradData := pooledGrad.Data().([]float32)
 		op.f32s(b, c, h, w, inH, inW,
-			inStride, pooledStride, maskStride,
-			inGradData, pooledGradData, maskData)
+			inStride, pooledStride,
+			inGradDense.Float32s(), pgRM.Float32s())
 	case tensor.Float64:
-		inGradData := inGrad.Data().([]float64)
-		pooledGradData := pooledGrad.Data().([]float64)
 		op.f64s(b, c, h, w, inH, inW,
-			inStride, pooledStride, maskStride,
-			inGradData, pooledGradData, maskData)
+			inStride, pooledStride,
+			inGradDense.Float64s(), pgRM.Float64s())
+	default:
+		return errors.Errorf(nyiFail, "avgPoolDiffOp", inGradDense.Dtype())
 	}
+	return nil
 }
 
 // in is the "bottom", while out is the "top" (bottom being the unpooled, and top being the pooled)
 func (op *avgPoolDiffOp) f32s(batches, channels, pooledH, pooledW, inH, inW int,
-	inStride, outStride, maskStride int,
-	inDiffData, outDiffData []float32,
-	maskData []int) {
+	inStride, outStride int,
+	inDiffData, outDiffData []float32) {
 
 	// zero out. let's hope go's optimizer is smart enought
 	for i := range inDiffData {
@@ -518,15 +523,6 @@ func (op *avgPoolDiffOp) f32s(batches, channels, pooledH, pooledW, inH, inW int,
 		for c := 0; c < channels; c++ {
 			for ph := 0; ph < pooledH; ph++ {
 				for pw := 0; pw < pooledW; pw++ {
-					index := ph*pooledW + pw
-					inIndex := maskData[index]
-
-					inDiffData[inIndex] += outDiffData[index]
-				}
-			}
-
-			for ph := 0; ph < inH; ph++ {
-				for pw := 0; pw < inW; pw++ {
 					hStart := ph*op.strideH - padH
 					wStart := pw*op.strideW - padW
 					hEnd := minInt(hStart+op.h, inH)
@@ -534,33 +530,26 @@ func (op *avgPoolDiffOp) f32s(batches, channels, pooledH, pooledW, inH, inW int,
 					hStart = maxInt(hStart, 0)
 					wStart = maxInt(wStart, 0)
 
-					poolIndex := ph*inW + pw
-					total := float32(0.0)
-
+					// every input in the window has the same share of the output
+					share := outDiffData[ph*pooledW+pw] / float32(op.h*op.w)
 					for hi := hStart; hi < hEnd; hi++ {
 						for wi := wStart; wi < wEnd; wi++ {
-							i := hi*inW + wi
-
-							total += inDiffData[i]
+							inDiffData[hi*inW+wi] += share
 						}
 					}
-
-					inDiffData[poolIndex] = total / float32(inW)
 				}
 			}
 
 			outDiffData = outDiffData[outStride:]
 			inDiffData = inDiffData[inStride:]
-			maskData = maskData[maskStride:]
 		}
 	}
 }
 
 // in is the "bottom", while out is the "top" (bottom being the unpooled, and top being the pooled)
 func (op *avgPoolDiffOp) f64s(batches, channels, pooledH, pooledW, inH, inW int,
-	inStride, outStride, maskStride int,
-	inDiffData, outDiffData []float64,
-	maskData []int) {
+	inStride, outStride int,
+	inDiffData, outDiffData []float64) {
 
 	// zero out. let's hope go's optimizer is smart enought
 	for i := range inDiffData {
@@ -578,15 +567,6 @@ func (op *avgPoolDiffOp) f64s(batches, channels, pooledH, pooledW, inH, inW int,
 		for c := 0; c < channels; c++ {
 			for ph := 0; ph < pooledH; ph++ {
 				for pw := 0; pw < pooledW; pw++ {
-					index := ph*pooledW + pw
-					inIndex := maskData[index]
-
-					inDiffData[inIndex] += outDiffData[index]
-				}
-			}
-
-			for ph := 0; ph < inH; ph++ {
-				for pw := 0; pw < inW; pw++ {
 					hStart := ph*op.strideH - padH
 					wStart := pw*op.strideW - padW
 					hEnd := minInt(hStart+op.h, inH)
@@ -594,24 +574,18 @@ func (op *avgPoolDiffOp) f64s(batches, channels, pooledH, pooledW, inH, inW int,
 					hStart = maxInt(hStart, 0)
 					wStart = maxInt(wStart, 0)
 
-					poolIndex := ph*inW + pw
-					total := float64(0.0)
-
+					// every input in the window has the same share of the output
+					share := outDiffData[ph*pooledW+pw] / float64(op.h*op.w)
 					for hi := hStart; hi < hEnd; hi++ {
 						for wi := wStart; wi < wEnd; wi++ {
-							i := hi*inW + wi
-
-							total += inDiffData[i]
+							inDiffData[hi*inW+wi] += share
 						}
 					}
-
-					inDiffData[poolIndex] = total / float64(inW)
 				}
 			}
 
 			outDiffData = outDiffData[outStride:]
 			inDiffData = inDiffData[inStride:]
-			maskData = maskData[maskStride:]
 		}
 	}
 }

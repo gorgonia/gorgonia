@@ -2,11 +2,13 @@ package gorgonia
 
 import (
 	"fmt"
+	"hash"
 	"math"
 	"math/rand"
 	"runtime"
 	"testing"
 
+	"github.com/chewxy/hm"
 	"github.com/stretchr/testify/require"
 	"gorgonia.org/tensor"
 )
@@ -356,4 +358,146 @@ func TestWithMemoryReuse_training(t *testing.T) {
 
 	expected := train(BindDualValues())
 	require.Equal(t, expected, train(BindDualValues(), WithMemoryReuse()))
+}
+
+// addOneOp is an op that the package doesn't know
+type addOneOp struct {
+	prealloced *int // counts the calls of UsePreallocDo
+}
+
+func (op addOneOp) Arity() int { return 1 }
+func (op addOneOp) Type() hm.Type {
+	a := hm.TypeVariable('a')
+	return hm.NewFnType(a, a)
+}
+func (op addOneOp) InferShape(in ...DimSizer) (tensor.Shape, error) {
+	return in[0].(tensor.Shape).Clone(), nil
+}
+func (op addOneOp) ReturnsPtr() bool      { return false }
+func (op addOneOp) CallsExtern() bool     { return false }
+func (op addOneOp) OverwritesInput() int  { return -1 }
+func (op addOneOp) WriteHash(h hash.Hash) { h.Write([]byte(op.String())) }
+func (op addOneOp) Hashcode() uint32      { return simpleHash(op) }
+func (op addOneOp) String() string        { return "addOne" }
+
+func (op addOneOp) Do(in ...Value) (Value, error) {
+	return op.write(tensor.New(tensor.WithShape(in[0].Shape().Clone()...), tensor.Of(in[0].Dtype())), in[0])
+}
+func (op addOneOp) UsePreallocDo(prealloc Value, in ...Value) (Value, error) {
+	*op.prealloced++
+	return op.write(prealloc, in[0])
+}
+func (op addOneOp) write(out, in Value) (Value, error) {
+	for i, f := range in.Data().([]float64) {
+		out.Data().([]float64)[i] = f + 1
+	}
+	return out, nil
+}
+
+// markedAddOneOp is the same, but takes part in the reuse of memory
+type markedAddOneOp struct{ addOneOp }
+
+func (op markedAddOneOp) OwnsResult() bool { return true }
+
+func TestWithMemoryReuse_customOp(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked %v", marked), func(t *testing.T) {
+			var prealloced int
+			var op Op = addOneOp{&prealloced}
+			if marked {
+				op = markedAddOneOp{addOneOp{&prealloced}}
+			}
+
+			g := NewGraph()
+			x := NewVector(g, Float64, WithShape(3), WithValue(tensor.New(tensor.WithBacking([]float64{1, 2, 3}))))
+			early := Must(ApplyOp(op, x))
+			n := early
+			for i := 0; i < 5; i++ {
+				n = Must(ApplyOp(op, n))
+			}
+			out := Must(Add(n, early)) // early has to survive all the others
+
+			m := NewTapeMachine(g, WithMemoryReuse())
+			defer m.Close()
+			recycled := 0
+			m.mem.onRecycle = func(backing interface{}) {
+				recycled++
+				poison(backing)
+			}
+			for i := 0; i < 3; i++ {
+				require.NoError(t, m.RunAll())
+				require.Equal(t, []float64{9, 11, 13}, out.Value().Data())
+				require.Equal(t, []float64{1, 2, 3}, x.Value().Data())
+				m.Reset()
+			}
+			if marked {
+				require.NotZero(t, prealloced)
+				require.NotZero(t, recycled)
+			} else {
+				require.Zero(t, prealloced)
+				require.Zero(t, recycled)
+			}
+		})
+	}
+}
+
+// The ops that are loops over slices write to recycled memory too, and overwrite everything in it
+func TestWithMemoryReuse_kernels(t *testing.T) {
+	shape := tensor.Shape{2, 4, 6, 6}
+	random := func(seed int64, shape ...int) *tensor.Dense {
+		r := rand.New(rand.NewSource(seed))
+		data := make([]float32, tensor.Shape(shape).TotalSize())
+		for i := range data {
+			data[i] = float32(r.NormFloat64())
+		}
+		return tensor.New(tensor.WithShape(shape...), tensor.WithBacking(data))
+	}
+	run := func(opts func(keep ...*Node) []VMOpt, onRecycle func(interface{})) (results [][]float32) {
+		g := NewGraph()
+		x := NodeFromAny(g, random(1, shape...), WithName("x"))
+		w := NodeFromAny(g, random(2, 4, 4, 3, 3), WithName("w"))
+		bias := NodeFromAny(g, random(3, 4), WithName("bias"))
+		scale := NodeFromAny(g, random(4, 6), WithName("scale"))
+		offset := NodeFromAny(g, random(5, 6), WithName("offset"))
+		one := []int{1, 1}
+
+		n := x
+		for i := 0; i < 3; i++ {
+			n = Must(GroupedConv2d(n, w, bias, one, one, one, 1))
+			n = Must(Rectify(n))
+			n = Must(MaxPool2D(n, tensor.Shape{3, 3}, one, one))
+			n = Must(LayerNorm(n, scale, offset, 1e-5))
+			n = Must(GELU(n))
+			n = Must(AddReLU(n, x))
+			n = Must(Transpose(Must(Transpose(n, 0, 2, 3, 1)), 0, 3, 1, 2))
+		}
+		grads, err := Grad(Must(Sum(n)), x, w, bias, scale, offset)
+		require.NoError(t, err)
+
+		keep := append(Nodes{n}, grads...)
+		m := NewTapeMachine(g, opts(keep...)...)
+		defer m.Close()
+		if onRecycle != nil {
+			m.mem.onRecycle = onRecycle
+		}
+		for i := 0; i < 3; i++ {
+			require.NoError(t, m.RunAll())
+			for _, k := range keep {
+				results = append(results, append([]float32(nil), k.Value().Data().([]float32)...))
+			}
+			m.Reset()
+		}
+		return results
+	}
+
+	recycled := 0
+	expected := run(func(...*Node) []VMOpt { return nil }, nil)
+	actual := run(func(keep ...*Node) []VMOpt { return []VMOpt{WithMemoryReuse(keep...)} }, func(backing interface{}) {
+		if len(backing.([]float32)) == shape.TotalSize() {
+			recycled++
+		}
+		poison(backing)
+	})
+	require.Equal(t, expected, actual)
+	require.Greater(t, recycled, 3*18) // at least all but the last of the ops of the forward pass, in each of the runs
 }

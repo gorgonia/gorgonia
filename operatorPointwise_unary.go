@@ -25,6 +25,36 @@ type ʘUnaryOperator interface {
 
 type sf32UnaryOperator func(float32) float32
 type sf64UnaryOperator func(float64) float64
+type si64UnaryOperator func(int64) int64
+type si32UnaryOperator func(int32) int32
+
+// The methods of the integer operators are not generated, because genapi assumes that a type has all operators.
+
+func (f *si64UnaryOperator) unaryOpType() ʘUnaryOperatorType {
+	switch f {
+	case &absi64:
+		return absOpType
+	case &signi64:
+		return signOpType
+	case &negi64:
+		return negOpType
+	}
+	return maxʘUnaryOperator
+}
+func (f *si64UnaryOperator) String() string { return f.unaryOpType().String() }
+
+func (f *si32UnaryOperator) unaryOpType() ʘUnaryOperatorType {
+	switch f {
+	case &absi32:
+		return absOpType
+	case &signi32:
+		return signOpType
+	case &negi32:
+		return negOpType
+	}
+	return maxʘUnaryOperator
+}
+func (f *si32UnaryOperator) String() string { return f.unaryOpType().String() }
 
 // unaryCheckApply checks in a interface is fulfilled. If it is, that engine is used instead
 func unaryCheckApply(op ʘUnaryOperator, t tensor.Tensor, opts ...tensor.FuncOpt) (retVal tensor.Tensor, err error) {
@@ -95,6 +125,10 @@ func unaryCheckApply(op ʘUnaryOperator, t tensor.Tensor, opts ...tensor.FuncOpt
 		fn = (func(float64) float64)(*opFn)
 	case *sf32UnaryOperator:
 		fn = (func(float32) float32)(*opFn)
+	case *si64UnaryOperator:
+		fn = (func(int64) int64)(*opFn)
+	case *si32UnaryOperator:
+		fn = (func(int32) int32)(*opFn)
 	}
 
 	return t.Apply(fn, opts...)

@@ -260,3 +260,60 @@ func Test_tapeMachineReshapeKeepsInput(t *testing.T) {
 		}
 	}
 }
+
+type panickingOp struct{ elemUnaryOp }
+
+func (op panickingOp) Do(...Value) (Value, error) { panic("from an op") }
+
+// Without external devices, a program runs on the goroutine that calls RunAll,
+// so the caller can recover from a panic in an op.
+func Test_tapeMachineRecoverFromPanic(t *testing.T) {
+	if CUDA {
+		t.Skip("CUDA builds run instructions on a separate goroutine")
+	}
+	g := NewGraph()
+	x := NewVector(g, Float64, WithShape(2), WithValue(tensor.New(tensor.WithBacking([]float64{1, 2}))))
+	Must(ApplyOp(panickingOp{newElemUnaryOp(squareOpType, x)}, x))
+
+	m := NewTapeMachine(g)
+	defer m.Close()
+	require.PanicsWithValue(t, "from an op", func() { m.RunAll() })
+}
+
+func Test_tapeMachineClosureQueueCleared(t *testing.T) {
+	g := NewGraph()
+	x := NewScalar(g, Float64, WithName("x"), WithValue(3.0))
+	y := NewScalar(g, Float64, WithName("y"), WithValue(4.0))
+	// z = x * y; dz/dx = y (an input node, which emits an Iop gradient queued into closureQueue)
+	z := Must(Mul(x, y))
+	_, err := Grad(z, x, y)
+	require.NoError(t, err)
+
+	m := NewTapeMachine(g, BindDualValues(x, y))
+	defer m.Close()
+	for i := 0; i < 2; i++ {
+		require.NoError(t, m.RunAll())
+		xg, err := x.Grad()
+		require.NoError(t, err)
+		require.Equal(t, 4.0, xg.Data())
+		require.NoError(t, x.boundTo.(*dualValue).SetDeriv(NewF64(0)))
+		require.NoError(t, y.boundTo.(*dualValue).SetDeriv(NewF64(0)))
+		m.Reset()
+	}
+}
+
+func BenchmarkTapeMachineSmallGraph(b *testing.B) {
+	g := NewGraph()
+	x := NewVector(g, Float64, WithShape(4), WithValue(tensor.New(tensor.WithBacking([]float64{1, 2, 3, 4}))))
+	Must(Add(Must(Square(x)), x))
+
+	m := NewTapeMachine(g)
+	defer m.Close()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := m.RunAll(); err != nil {
+			b.Fatal(err)
+		}
+		m.Reset()
+	}
+}

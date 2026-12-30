@@ -37,22 +37,62 @@ func (o scalarBinOp) binOpType() ʘBinaryOperatorType { return o.ʘBinaryOperato
 func (o scalarBinOp) isArith() bool                  { return o.ʘBinaryOperatorType.isArith() }
 func (o scalarBinOp) String() string                 { return o.ʘBinaryOperatorType.String() }
 
+// denseToScalar returns the boxed Scalar (*F64, *I32, ...) for a *tensor.Dense
+// without dimensions, which is what NodeFromAny leaves in a node made from one.
+// It returns false for any other value, and for a dtype that scalarBinOp.Do
+// doesn't handle, so that Do reports that as an error.
+func denseToScalar(v Value) (Scalar, bool) {
+	d, ok := v.(*tensor.Dense)
+	if !ok || !d.IsScalar() {
+		return nil, false
+	}
+	switch sv := d.ScalarValue().(type) {
+	case float64:
+		return NewF64(sv), true
+	case float32:
+		return NewF32(sv), true
+	case int:
+		return NewI(sv), true
+	case int32:
+		return NewI32(sv), true
+	case int64:
+		return NewI64(sv), true
+	case byte:
+		return NewU8(sv), true
+	case bool:
+		return NewB(sv), true
+	default:
+		return nil, false
+	}
+}
+
 func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 	if err = checkArity(o, len(vals)); err != nil {
 		return
 	}
 
-	at := TypeOf(vals[0])
-	bt := TypeOf(vals[1])
+	v0, v1 := vals[0], vals[1]
+	var wasDense bool
+	if s, ok := denseToScalar(v0); ok {
+		v0 = s
+		wasDense = true
+	}
+	if s, ok := denseToScalar(v1); ok {
+		v1 = s
+		wasDense = true
+	}
+
+	at := TypeOf(v0)
+	bt := TypeOf(v1)
 	if !at.Eq(bt) {
 		err = errors.Errorf("Type Mismatch: %v != %v", at, bt)
 		return
 	}
 
 	var r interface{} // float or bool only plz
-	switch a := vals[0].(type) {
+	switch a := v0.(type) {
 	case *F64:
-		b := vals[1].(*F64)
+		b := v1.(*F64)
 		switch o.ʘBinaryOperatorType {
 		case addOpType:
 			r = NewF64(a.any() + b.any())
@@ -89,7 +129,7 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 		}
 
 	case *F32:
-		b := vals[1].(*F32)
+		b := v1.(*F32)
 		switch o.ʘBinaryOperatorType {
 		case addOpType:
 			r = NewF32(a.any() + b.any())
@@ -126,7 +166,7 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 		}
 
 	case *I:
-		b := vals[1].(*I)
+		b := v1.(*I)
 		switch o.ʘBinaryOperatorType {
 		case addOpType:
 			r = NewI(a.any() + b.any())
@@ -135,7 +175,11 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 		case mulOpType:
 			r = NewI(a.any() * b.any())
 		case divOpType:
-			r = NewI(a.any() / b.any())
+			if b.any() == 0 {
+				err = errors.Errorf("division by zero")
+			} else {
+				r = NewI(a.any() / b.any())
+			}
 		// case powOpType:
 		// 	r = math.Pow(a, b)
 		case ltOpType:
@@ -162,7 +206,7 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 			}
 		}
 	case *I32:
-		b := vals[1].(*I32)
+		b := v1.(*I32)
 		switch o.ʘBinaryOperatorType {
 		case addOpType:
 			r = NewI32(a.any() + b.any())
@@ -171,7 +215,11 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 		case mulOpType:
 			r = NewI32(a.any() * b.any())
 		case divOpType:
-			r = NewI32(a.any() / b.any())
+			if b.any() == 0 {
+				err = errors.Errorf("division by zero")
+			} else {
+				r = NewI32(a.any() / b.any())
+			}
 		// case powOpType:
 		// 	r = math.Pow(a, b)
 		case ltOpType:
@@ -198,7 +246,7 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 			}
 		}
 	case *I64:
-		b := vals[1].(*I64)
+		b := v1.(*I64)
 		switch o.ʘBinaryOperatorType {
 		case addOpType:
 			r = NewI64(a.any() + b.any())
@@ -207,7 +255,11 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 		case mulOpType:
 			r = NewI64(a.any() * b.any())
 		case divOpType:
-			r = NewI64(a.any() / b.any())
+			if b.any() == 0 {
+				err = errors.Errorf("division by zero")
+			} else {
+				r = NewI64(a.any() / b.any())
+			}
 		// case powOpType:
 		// 	r = math.Pow(a, b)
 		case ltOpType:
@@ -234,7 +286,7 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 			}
 		}
 	case *U8:
-		b := vals[1].(*U8)
+		b := v1.(*U8)
 		switch o.ʘBinaryOperatorType {
 		case addOpType:
 			r = NewU8(a.any() + b.any())
@@ -243,7 +295,11 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 		case mulOpType:
 			r = NewU8(a.any() * b.any())
 		case divOpType:
-			r = NewU8(a.any() / b.any())
+			if b.any() == 0 {
+				err = errors.Errorf("division by zero")
+			} else {
+				r = NewU8(a.any() / b.any())
+			}
 		// case powOpType:
 		// 	r = math.Pow(a, b)
 		case ltOpType:
@@ -270,7 +326,7 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 			}
 		}
 	case *B:
-		b := vals[1].(*B)
+		b := v1.(*B)
 		switch o.ʘBinaryOperatorType {
 		case eqOpType:
 			r = NewB(a.any() == b.any())
@@ -289,6 +345,13 @@ func (o scalarBinOp) Do(same bool, vals ...Value) (retVal Value, err error) {
 	}
 
 	retVal, _ = anyToScalar(r)
+
+	// Dense in, Dense out. Boxed scalars still give a boxed result.
+	if wasDense {
+		if sc, ok := retVal.(Scalar); ok {
+			retVal = tensor.New(tensor.FromScalar(sc.Data()))
+		}
+	}
 	return
 }
 
