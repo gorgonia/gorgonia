@@ -930,6 +930,7 @@ func (op sliceIncrOp) String() string {
 type transposeOp struct {
 	pattern []int
 	d       int
+	serial  bool
 }
 
 func (op transposeOp) Arity() int { return 1 }
@@ -969,7 +970,7 @@ func (op transposeOp) SymDiff(inputs Nodes, outputNode, gradNode *Node) (retVal 
 	for i, p := range op.pattern {
 		newPattern[p] = i
 	}
-	op2 := transposeOp{pattern: newPattern, d: op.d}
+	op2 := transposeOp{pattern: newPattern, d: op.d, serial: op.serial}
 
 	retVal = make(Nodes, 1)
 	retVal[0], err = ApplyOp(op2, gradNode)
@@ -1072,10 +1073,19 @@ func (op transposeOp) direct(dst, src *tensor.Dense) bool {
 	}
 	switch src.Dtype() {
 	case tensor.Float32:
-		permute(dst.Float32s(), src.Float32s(), sh, pat)
+		permute(dst.Float32s(), src.Float32s(), sh, pat, op.serial)
 		return true
 	case tensor.Float64:
-		permute(dst.Float64s(), src.Float64s(), sh, pat)
+		permute(dst.Float64s(), src.Float64s(), sh, pat, op.serial)
+		return true
+	}
+	return false
+}
+
+// isStandardEngine reports whether e is one of the standard CPU engines.
+func isStandardEngine(e tensor.Engine) bool {
+	switch e.(type) {
+	case nil, StandardEngine, *StandardEngine, tensor.StdEng, tensor.Float32Engine, tensor.Float64Engine:
 		return true
 	}
 	return false
@@ -1083,15 +1093,11 @@ func (op transposeOp) direct(dst, src *tensor.Dense) bool {
 
 // onCPU returns true if t is in memory that Go can access, and has one of the standard engines. Others may have a Transpose of their own.
 func onCPU(t *tensor.Dense) bool {
-	switch t.Engine().(type) {
-	case nil, StandardEngine, *StandardEngine, tensor.StdEng, tensor.Float32Engine, tensor.Float64Engine:
-		return t.IsNativelyAccessible()
-	}
-	return false
+	return isStandardEngine(t.Engine()) && t.IsNativelyAccessible()
 }
 
 // permute copies src, which has the given shape, to dst with the axes in the order of the pattern.
-func permute[T any](dst, src []T, shape tensor.Shape, pattern []int) {
+func permute[T any](dst, src []T, shape tensor.Shape, pattern []int, serial bool) {
 	strides, stride := make([]int, len(shape)), 1
 	for i := len(shape) - 1; i >= 0; i-- {
 		strides[i] = stride
@@ -1117,7 +1123,7 @@ func permute[T any](dst, src []T, shape tensor.Shape, pattern []int) {
 		rows = 1
 	}
 	l := permuteLoop{sizes: sizes[:outer], steps: steps[:outer], size: size, step: step, run: run}
-	parallelFor(rows, grainOf(size*run), func(from, to int) { permuteRows(dst, src, l, from, to) })
+	opPar(serial)(rows, grainOf(size*run), func(from, to int) { permuteRows(dst, src, l, from, to) })
 }
 
 // permuteLoop describes how permute reads src. Each row of dst consists of size runs, which are step elements apart in src. The axes

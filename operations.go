@@ -471,6 +471,7 @@ func Transpose(n *Node, axes ...int) (retVal *Node, err error) {
 	op := transposeOp{
 		pattern: axes,
 		d:       len(axes),
+		serial:  isSerialNode(n),
 	}
 
 	return ApplyOp(op, n)

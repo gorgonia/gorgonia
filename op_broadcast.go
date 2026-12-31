@@ -45,6 +45,7 @@ type broadcastOp struct {
 	ot             ʘBinaryOperatorType
 	pattern        BroadcastPattern
 	shapeA, shapeB tensor.Shape
+	serial         bool
 }
 
 var broadcastOps = map[ʘBinaryOperatorType]simd.BinaryOp{
@@ -76,7 +77,7 @@ func newBroadcastOp(ot ʘBinaryOperatorType, a, b *Node, pattern BroadcastPatter
 	}
 	on := pattern.on()
 	shapeA, shapeB = shapeOf(a, b, on[0]), shapeOf(b, a, on[1])
-	op = broadcastOp{ot, pattern, shapeA, shapeB}
+	op = broadcastOp{ot: ot, pattern: pattern, shapeA: shapeA, shapeB: shapeB, serial: isSerialNode(a)}
 	if shapeA.Dims() == 0 || shapeA.TotalSize() != a.Shape().TotalSize() || shapeB.TotalSize() != b.Shape().TotalSize() {
 		return op, nil, nil, false
 	}
@@ -131,23 +132,27 @@ func (op broadcastOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, err
 	if t, ok := prealloc.(*tensor.Dense); ok && t.IsMasked() {
 		t.SetMask(nil) // it is from an earlier use of the memory
 	}
-	if t, ok := prealloc.(tensor.Tensor); ok && !t.IsNativelyAccessible() {
-		return nil, errors.Errorf("Cannot write the result of %v to memory that Go can't access", op)
+	if t, ok := prealloc.(tensor.Tensor); ok {
+		if !isStandardEngine(t.Engine()) {
+			dense = false
+		} else if dense && !t.IsNativelyAccessible() {
+			return nil, errors.Errorf("Cannot write the result of %v to memory that Go can't access", op)
+		}
 	}
 	if !dense {
 		return op.repeat(prealloc, inputs)
 	}
 	return doKernel(op, prealloc, inputs,
 		func(out []float32, in []*tensor.Dense) {
-			broadcast(simd.Binary, broadcastOps[op.ot], out, in[0].Float32s(), in[1].Float32s(), in[0].Shape(), in[1].Shape())
+			broadcast(simd.Binary, broadcastOps[op.ot], op.serial, out, in[0].Float32s(), in[1].Float32s(), in[0].Shape(), in[1].Shape())
 		},
 		func(out []float64, in []*tensor.Dense) {
-			broadcast(simd.BinaryGeneric[float64], broadcastOps[op.ot], out, in[0].Float64s(), in[1].Float64s(), in[0].Shape(), in[1].Shape())
+			broadcast(simd.BinaryGeneric[float64], broadcastOps[op.ot], op.serial, out, in[0].Float64s(), in[1].Float64s(), in[0].Shape(), in[1].Shape())
 		})
 }
 
 // operands returns the inputs with the shapes that the op expects. The value of a node with shape (1, n) or (n, 1) can have shape (n), and that of
-// a node with one element can be a scalar. It reports whether all are dense tensors without a mask.
+// a node with one element can be a scalar. It reports whether all are dense tensors without a mask on a standard CPU engine.
 func (op broadcastOp) operands(inputs []Value) (retVal []Value, dense bool, err error) {
 	if err = checkArity(op, len(inputs)); err != nil {
 		return nil, false, err
@@ -155,8 +160,12 @@ func (op broadcastOp) operands(inputs []Value) (retVal []Value, dense bool, err 
 	retVal, dense = make([]Value, len(inputs)), true
 	for i, shape := range []tensor.Shape{op.shapeA, op.shapeB} {
 		v := inputs[i]
-		if t, ok := v.(tensor.Tensor); ok && !t.IsNativelyAccessible() {
-			return nil, false, errors.Errorf("Cannot perform %v: Go can't access the memory of input %d", op, i)
+		if t, ok := v.(tensor.Tensor); ok {
+			if !isStandardEngine(t.Engine()) {
+				dense = false
+			} else if !t.IsNativelyAccessible() {
+				return nil, false, errors.Errorf("Cannot perform %v: Go can't access the memory of input %d", op, i)
+			}
 		}
 		one := v.Shape().TotalSize() == 1 && shape.TotalSize() == 1
 		if v.Shape().Dims() != shape.Dims() && (one || v.Shape().Eq(shape)) {
@@ -234,7 +243,7 @@ func (op broadcastOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
 			}
 			return pointwise(grad, n)
 		}
-		return ApplyOp(broadcastOp{ot, rightPattern(axes), output.Shape().Clone(), n.Shape().Clone()}, grad, n)
+		return ApplyOp(broadcastOp{ot: ot, pattern: rightPattern(axes), shapeA: output.Shape().Clone(), shapeB: n.Shape().Clone(), serial: op.serial}, grad, n)
 	}
 	var da, db *Node
 	var err error
@@ -285,7 +294,7 @@ func (op broadcastOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) e
 	adv, bdv, zdv := getDV3(inputs[0], inputs[1], output)
 	on := op.pattern.on()
 	with := func(ot ʘBinaryOperatorType, grad, v Value, shape tensor.Shape, axes []int) (Value, error) {
-		return broadcastOp{ot, rightPattern(axes), output.Shape(), shape}.Do(grad, v)
+		return broadcastOp{ot: ot, pattern: rightPattern(axes), shapeA: output.Shape(), shapeB: shape, serial: op.serial}.Do(grad, v)
 	}
 	da, db := zdv.d, zdv.d
 	var err error
@@ -351,7 +360,7 @@ const (
 type binaryLoop[T float] func(op simd.BinaryOp, out []T, n int, a, b simd.Operand[T])
 
 // broadcast sets out to a op b. The shapes have the same number of dimensions. Those with a size of 1 are repeated.
-func broadcast[T float](loop binaryLoop[T], op simd.BinaryOp, out, a, b []T, shapeA, shapeB tensor.Shape) {
+func broadcast[T float](loop binaryLoop[T], op simd.BinaryOp, serial bool, out, a, b []T, shapeA, shapeB tensor.Shape) {
 	if len(out) == 0 {
 		return
 	}
@@ -360,7 +369,7 @@ func broadcast[T float](loop binaryLoop[T], op simd.BinaryOp, out, a, b []T, sha
 		grain = broadcastDivGrain
 	}
 	dims := broadcastDims(shapeA, shapeB)
-	parallelFor(len(out), grain, func(from, to int) { broadcastRange(loop, op, out, a, b, dims, from, to) })
+	opPar(serial)(len(out), grain, func(from, to int) { broadcastRange(loop, op, out, a, b, dims, from, to) })
 }
 
 // broadcastDim is a dimension of the result of a broadcast. a and b are how far a step along it moves in the operands.
