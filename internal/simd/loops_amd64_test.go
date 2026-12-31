@@ -35,6 +35,8 @@ func TestInstructionSets(t *testing.T) {
 			t.Run("SiLU", TestSiLU)
 			t.Run("ReLU", TestReLU)
 			t.Run("AddReLU", TestAddReLU)
+			t.Run("MaxRows", TestMaxRows)
+			t.Run("MaxRowsLong", TestMaxRowsLong)
 			t.Run("DWConvBHWCPixel", TestDWConvBHWCPixel)
 			t.Run("DWConvBHWC4Pixels", TestDWConvBHWC4Pixels)
 		})
