@@ -117,6 +117,7 @@ void metal_dispatch(void *queue, int pipeline, const metal_ref *refs, int n, con
 		}
 		size_t w = p.threadExecutionWidth, h = p.maxTotalThreadsPerThreadgroup / w;
 		if (h > 8) h = 8;
+		if (h > y) h = y;
 		[encoder dispatchThreads:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(w, h, 1)];
 	}
 }

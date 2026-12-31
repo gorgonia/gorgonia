@@ -85,6 +85,20 @@ func (d *metalDevice) do(n *Node, inputs []Value, inBackward bool) (Value, error
 		}
 		d.onCPU[fmt.Sprintf("%T", n.op)]++
 		return nil, nil
+	case embeddingOp:
+		v, ok, err := d.embedding(op, inputs, inBackward)
+		if err != nil || ok {
+			return v, err
+		}
+		d.onCPU[fmt.Sprintf("%T", n.op)]++
+		return nil, nil
+	case embeddingDiffOp:
+		v, ok, err := d.embeddingDiff(op, inputs, inBackward)
+		if err != nil || ok {
+			return v, err
+		}
+		d.onCPU[fmt.Sprintf("%T", n.op)]++
+		return nil, nil
 	}
 	k := metalKernel{d: d.Device, shape: n.shape}
 	defer k.freeTemporary()
@@ -103,7 +117,7 @@ func (d *metalDevice) do(n *Node, inputs []Value, inBackward bool) (Value, error
 	return tensor.New(tensor.WithShape(n.shape.Clone()...), tensor.WithBacking(k.out)), nil
 }
 
-func (d *metalDevice) crossEntropyInputs(inputs []Value) (logitsBuf, targetsBuf []float32, n, c int, temp [][]float32, ok bool, err error) {
+func (d *metalDevice) crossEntropyInputs(op crossEntropyOp, inputs []Value) (logitsBuf, targetsBuf []float32, n, c, active int, temp [][]float32, ok bool, err error) {
 	if len(inputs) < 2 {
 		return
 	}
@@ -122,17 +136,22 @@ func (d *metalDevice) crossEntropyInputs(inputs []Value) (logitsBuf, targetsBuf 
 	targets := tt.Ints()
 	tBits := make([]float32, n)
 	for i, cls := range targets {
+		if op.hasIgnore && cls == op.ignoreIndex {
+			tBits[i] = math.Float32frombits(0xFFFFFFFF)
+			continue
+		}
 		if cls < 0 || cls >= c {
-			return nil, nil, 0, 0, nil, false, errors.Errorf("The target of sample %d is class %d, but there are %d classes", i, cls, c)
+			return nil, nil, 0, 0, 0, nil, false, errors.Errorf("The target of sample %d is class %d, but there are %d classes", i, cls, c)
 		}
 		tBits[i] = math.Float32frombits(uint32(cls))
+		active++
 	}
 
 	logitsBuf = lt.Float32s()
 	if !d.Has(logitsBuf) {
 		b, aerr := d.Alloc(len(logitsBuf), true)
 		if aerr != nil {
-			return nil, nil, 0, 0, nil, false, aerr
+			return nil, nil, 0, 0, 0, nil, false, aerr
 		}
 		copy(b, logitsBuf)
 		logitsBuf = b
@@ -143,15 +162,15 @@ func (d *metalDevice) crossEntropyInputs(inputs []Value) (logitsBuf, targetsBuf 
 		for _, t := range temp {
 			d.Free(t)
 		}
-		return nil, nil, 0, 0, nil, false, err
+		return nil, nil, 0, 0, 0, nil, false, err
 	}
 	copy(targetsBuf, tBits)
 	temp = append(temp, targetsBuf)
-	return logitsBuf, targetsBuf, n, c, temp, true, nil
+	return logitsBuf, targetsBuf, n, c, active, temp, true, nil
 }
 
 func (d *metalDevice) crossEntropy(op crossEntropyOp, inputs []Value) (Value, bool, error) {
-	logitsBuf, targetsBuf, n, c, temp, ok, err := d.crossEntropyInputs(inputs)
+	logitsBuf, targetsBuf, n, c, active, temp, ok, err := d.crossEntropyInputs(op, inputs)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -160,6 +179,9 @@ func (d *metalDevice) crossEntropy(op crossEntropyOp, inputs []Value) (Value, bo
 			d.Free(t)
 		}
 	}()
+	if active == 0 {
+		return NewF32(0), true, nil
+	}
 	rowLosses, err := d.Alloc(n, false)
 	if err != nil {
 		return nil, false, err
@@ -177,7 +199,7 @@ func (d *metalDevice) crossEntropy(op crossEntropyOp, inputs []Value) (Value, bo
 	for _, v := range rowLosses {
 		sum += float64(v)
 	}
-	return NewF32(float32(sum / float64(n))), true, nil
+	return NewF32(float32(sum / float64(active))), true, nil
 }
 
 func (d *metalDevice) crossEntropyDiff(op crossEntropyDiffOp, inputs []Value, inBackward bool) (Value, bool, error) {
@@ -188,7 +210,7 @@ func (d *metalDevice) crossEntropyDiff(op crossEntropyDiffOp, inputs []Value, in
 	if !okG {
 		return nil, false, nil
 	}
-	logitsBuf, targetsBuf, n, c, temp, ok, err := d.crossEntropyInputs(inputs)
+	logitsBuf, targetsBuf, n, c, active, temp, ok, err := d.crossEntropyInputs(op.of, inputs)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -201,11 +223,15 @@ func (d *metalDevice) crossEntropyDiff(op crossEntropyDiffOp, inputs []Value, in
 	if err != nil {
 		return nil, false, err
 	}
-	var p metal.Params
-	p.U[0] = uint32(c)
-	p.F[0] = float32(float64(gradVal) / float64(n))
-	p.F[1] = float32(op.of.smoothing)
-	d.RunRows("cross_entropy_diff", p, n, logitsBuf, targetsBuf, out)
+	if active == 0 {
+		d.Run("zero_buf", metal.Params{}, n*c, 1, 1, out)
+	} else {
+		var p metal.Params
+		p.U[0] = uint32(c)
+		p.F[0] = float32(float64(gradVal) / float64(active))
+		p.F[1] = float32(op.of.smoothing)
+		d.RunRows("cross_entropy_diff", p, n, logitsBuf, targetsBuf, out)
+	}
 	if err := d.Device.Err(); err != nil {
 		d.Free(out)
 		return nil, false, err
@@ -214,6 +240,235 @@ func (d *metalDevice) crossEntropyDiff(op crossEntropyDiffOp, inputs []Value, in
 		d.used = append(d.used, out)
 	}
 	return tensor.New(tensor.WithShape(n, c), tensor.WithBacking(out)), true, nil
+}
+
+func (d *metalDevice) embedding(op embeddingOp, inputs []Value, inBackward bool) (Value, bool, error) {
+	if len(inputs) != 2 {
+		return nil, false, nil
+	}
+	wt, okW := inputs[0].(*tensor.Dense)
+	it, okI := inputs[1].(*tensor.Dense)
+	if !okW || !okI || wt.Dtype() != tensor.Float32 || it.Dtype() != tensor.Int {
+		return nil, false, nil
+	}
+	if wt.Shape().Dims() != 2 || wt.Size() == 0 || it.Shape().Dims() < 1 || it.Size() == 0 {
+		return nil, false, nil
+	}
+	if wt.RequiresIterator() || !wt.DataOrder().IsRowMajor() || !wt.DataOrder().IsContiguous() || it.RequiresIterator() || !it.DataOrder().IsRowMajor() || !it.DataOrder().IsContiguous() {
+		return nil, false, nil
+	}
+	vocab, dim := wt.Shape()[0], wt.Shape()[1]
+	indices := it.Ints()
+	n := len(indices)
+	idxBits := make([]float32, n)
+	for i, id := range indices {
+		if id < 0 || id >= vocab {
+			return nil, false, errors.Errorf("Embedding: index %d at position %d out of range [0, %d)", id, i, vocab)
+		}
+		idxBits[i] = math.Float32frombits(uint32(id))
+	}
+
+	var temp [][]float32
+	defer func() {
+		for _, t := range temp {
+			d.Free(t)
+		}
+	}()
+	wBuf := wt.Float32s()
+	if !d.Has(wBuf) {
+		b, err := d.Alloc(len(wBuf), true)
+		if err != nil {
+			return nil, false, err
+		}
+		copy(b, wBuf)
+		wBuf = b
+		temp = append(temp, b)
+	}
+	idxBuf, err := d.Alloc(n, true)
+	if err != nil {
+		return nil, false, err
+	}
+	copy(idxBuf, idxBits)
+	temp = append(temp, idxBuf)
+
+	out, err := d.Alloc(n*dim, false)
+	if err != nil {
+		return nil, false, err
+	}
+	var p metal.Params
+	p.U[0] = uint32(dim)
+	d.Run("embedding_gather", p, dim, n, 1, wBuf, idxBuf, out)
+	if err := d.Device.Err(); err != nil {
+		d.Free(out)
+		return nil, false, err
+	}
+	if inBackward {
+		d.used = append(d.used, out)
+	}
+	outShape := make(tensor.Shape, it.Shape().Dims()+1)
+	copy(outShape, it.Shape())
+	outShape[it.Shape().Dims()] = dim
+	return tensor.New(tensor.WithShape(outShape...), tensor.WithBacking(out)), true, nil
+}
+
+func (d *metalDevice) embeddingDiff(op embeddingDiffOp, inputs []Value, inBackward bool) (Value, bool, error) {
+	if len(inputs) != 2 {
+		return nil, false, nil
+	}
+	gt, okG := inputs[0].(*tensor.Dense)
+	it, okI := inputs[1].(*tensor.Dense)
+	if !okG || !okI || gt.Dtype() != tensor.Float32 || it.Dtype() != tensor.Int {
+		return nil, false, nil
+	}
+	if gt.Size() == 0 || it.Size() == 0 || gt.Shape().Dims() != it.Shape().Dims()+1 || gt.Shape()[it.Shape().Dims()] != op.dim || !gt.Shape()[:it.Shape().Dims()].Eq(it.Shape()) {
+		return nil, false, nil
+	}
+	if gt.RequiresIterator() || !gt.DataOrder().IsRowMajor() || !gt.DataOrder().IsContiguous() || it.RequiresIterator() || !it.DataOrder().IsRowMajor() || !it.DataOrder().IsContiguous() {
+		return nil, false, nil
+	}
+	indices := it.Ints()
+	n := len(indices)
+
+	// Build compact CSR of unique token IDs -> positions in grad.
+	tokToGroup := make(map[int]int, minInt(n, op.vocab))
+	uniqToks := make([]int, 0, minInt(n, op.vocab))
+	counts := make([]int, 0, minInt(n, op.vocab))
+	for i, id := range indices {
+		if id < 0 || id >= op.vocab {
+			return nil, false, errors.Errorf("EmbeddingDiff: index %d at position %d out of range [0, %d)", id, i, op.vocab)
+		}
+		if g, ok := tokToGroup[id]; ok {
+			counts[g]++
+		} else {
+			tokToGroup[id] = len(uniqToks)
+			uniqToks = append(uniqToks, id)
+			counts = append(counts, 1)
+		}
+	}
+	u := len(uniqToks)
+	csrLen := 2*u + 1 + n
+	csrBits := make([]float32, csrLen)
+	offsets := make([]int, u+1)
+	for g := 0; g < u; g++ {
+		csrBits[g] = math.Float32frombits(uint32(uniqToks[g]))
+		offsets[g+1] = offsets[g] + counts[g]
+		csrBits[u+g] = math.Float32frombits(uint32(offsets[g]))
+	}
+	csrBits[2*u] = math.Float32frombits(uint32(offsets[u]))
+	cursor := make([]int, u)
+	copy(cursor, offsets[:u])
+	posBase := 2*u + 1
+	for i, id := range indices {
+		g := tokToGroup[id]
+		csrBits[posBase+cursor[g]] = math.Float32frombits(uint32(i))
+		cursor[g]++
+	}
+
+	var temp [][]float32
+	defer func() {
+		for _, t := range temp {
+			d.Free(t)
+		}
+	}()
+	gBuf := gt.Float32s()
+	if !d.Has(gBuf) {
+		b, err := d.Alloc(len(gBuf), true)
+		if err != nil {
+			return nil, false, err
+		}
+		copy(b, gBuf)
+		gBuf = b
+		temp = append(temp, b)
+	}
+	csrBuf, err := d.Alloc(csrLen, true)
+	if err != nil {
+		return nil, false, err
+	}
+	copy(csrBuf, csrBits)
+	temp = append(temp, csrBuf)
+
+	out, err := d.Alloc(op.vocab*op.dim, false)
+	if err != nil {
+		return nil, false, err
+	}
+	d.Run("zero_buf", metal.Params{}, op.vocab*op.dim, 1, 1, out)
+	var p metal.Params
+	p.U[0], p.U[1] = uint32(op.dim), uint32(u)
+	d.Run("embedding_diff_csr", p, op.dim, u, 1, gBuf, csrBuf, out)
+	if err := d.Device.Err(); err != nil {
+		d.Free(out)
+		return nil, false, err
+	}
+	if inBackward {
+		d.used = append(d.used, out)
+	}
+	return tensor.New(tensor.WithShape(op.vocab, op.dim), tensor.WithBacking(out)), true, nil
+}
+
+func (d *metalDevice) clipGradNorm(grads []*tensor.Dense, maxNorm float64) (float64, bool, error) {
+	type item struct {
+		buf    []float32
+		groups int
+		off    int
+	}
+	items := make([]item, 0, len(grads))
+	totalPartials := 0
+	for _, g := range grads {
+		if g.Dtype() != tensor.Float32 || g.RequiresIterator() || !g.DataOrder().IsRowMajor() || !g.DataOrder().IsContiguous() {
+			return 0, false, nil
+		}
+		if g.Size() == 0 {
+			continue
+		}
+		a := g.Float32s()
+		if !d.Has(a) {
+			return 0, false, nil
+		}
+		groups := minInt(maxInt((len(a)+1023)/1024, 1), 256)
+		items = append(items, item{buf: a, groups: groups, off: totalPartials})
+		totalPartials += groups
+	}
+	if totalPartials == 0 {
+		return 0, true, nil
+	}
+	partials, err := d.Alloc(totalPartials, false)
+	if err != nil {
+		return 0, false, err
+	}
+	defer d.Free(partials)
+
+	for _, it := range items {
+		var p metal.Params
+		p.U[0], p.U[1], p.U[2] = uint32(len(it.buf)), uint32(it.groups), uint32(it.off)
+		d.RunRows("sum_sq_partials", p, it.groups, it.buf, partials)
+	}
+	if err := d.Sync(); err != nil {
+		return 0, false, err
+	}
+	var totalSq float64
+	for _, v := range partials {
+		totalSq += float64(v)
+	}
+	totalNorm := math.Sqrt(totalSq)
+	if math.IsInf(totalNorm, 0) {
+		// Float32 squaring can overflow for large finite gradients (> ~1.8e19).
+		// Fall back to the float64 CPU path to compute the exact norm.
+		return 0, false, nil
+	}
+	if totalNorm > maxNorm {
+		clipCoef := maxNorm / (totalNorm + 1e-6)
+		if clipCoef < 1.0 {
+			var p metal.Params
+			p.F[0] = float32(clipCoef)
+			for _, it := range items {
+				d.Run("scale_inplace", p, len(it.buf), 1, 1, it.buf)
+			}
+			if err := d.Device.Err(); err != nil {
+				return 0, false, err
+			}
+		}
+	}
+	return totalNorm, true, nil
 }
 
 func (d *metalDevice) accumulateGrad(dst, grad Value) (Value, error) {
@@ -466,6 +721,30 @@ func (k *metalKernel) run(op Op) bool {
 		}
 		k.d.Run("gelu_diff", p, size, 1, 1, k.a[0], k.a[1], k.out)
 
+	case siluOp:
+		if !k.start() {
+			return false
+		}
+		k.d.Run("silu", p, size, 1, 1, k.a[0], k.out)
+
+	case siluDiffOp:
+		if !k.start() {
+			return false
+		}
+		k.d.Run("silu_diff", p, size, 1, 1, k.a[0], k.a[1], k.out)
+
+	case broadcastOp:
+		return k.broadcast(op)
+
+	case *sliceOp:
+		return k.sliceCopy(op)
+
+	case sliceIncrOp:
+		return k.sliceIncr(op)
+
+	case ropeOp:
+		return k.rope(op)
+
 	case *stochasticDepthOp:
 		if !k.start() {
 			return false
@@ -539,6 +818,58 @@ func (k *metalKernel) run(op Op) bool {
 			k.sumRows(k.a[0], k.out, rows)
 		}
 
+	case rmsNormOp:
+		if !k.start() {
+			return false
+		}
+		p.U[0], p.F[0] = uint32(last), float32(op.epsilon)
+		k.d.RunRows("rms_norm", p, size/last, k.a[0], k.a[1], k.out)
+
+	case rmsNormDiffOp:
+		if !k.start() {
+			return false
+		}
+		c := k.in[0].Shape()[op.d-1]
+		rows := k.in[0].Size() / c
+		p.U[0], p.F[0] = uint32(c), float32(op.epsilon)
+		switch op.wrt {
+		case 0:
+			k.d.RunRows("rms_norm_diff", p, rows, k.a[0], k.a[1], k.a[2], k.out)
+		case 1:
+			t := k.temp(rows * c)
+			if k.err != nil {
+				return false
+			}
+			k.d.RunRows("rms_norm_diff_scale", p, rows, k.a[0], k.a[1], t)
+			k.sumRows(t, k.out, rows)
+		default:
+			return false
+		}
+
+	case dwConv2dBHWCOp:
+		if len(k.in) < 2 || k.in[0] == nil || k.in[1] == nil || (op.hasBias && (len(k.in) < 3 || k.in[2] == nil)) {
+			return false
+		}
+		xSh, fSh := k.in[0].Shape(), k.in[1].Shape()
+		if xSh.Dims() != 4 || fSh.Dims() != 4 || k.shape.Dims() != 4 || !k.start() {
+			return false
+		}
+		var hasBias uint32
+		bias := k.a[1]
+		if op.hasBias {
+			hasBias = 1
+			bias = k.a[2]
+		}
+		p.U = [20]uint32{
+			uint32(xSh[0]), uint32(xSh[1]), uint32(xSh[2]), uint32(xSh[3]),
+			uint32(k.shape[1]), uint32(k.shape[2]),
+			uint32(fSh[2]), uint32(fSh[3]),
+			uint32(op.pad[0]), uint32(op.pad[1]),
+			uint32(op.stride[0]), uint32(op.stride[1]),
+			hasBias,
+		}
+		k.d.Run("dwconv_bhwc", p, size, 1, 1, k.a[0], k.a[1], bias, k.out)
+
 	case linearOp:
 		if !k.start() {
 			return false
@@ -593,6 +924,144 @@ func (k *metalKernel) run(op Op) bool {
 	default:
 		return false
 	}
+	return k.err == nil
+}
+
+func (k *metalKernel) broadcast(op broadcastOp) bool {
+	if len(k.in) != 2 || k.in[0] == nil || k.in[1] == nil {
+		return false
+	}
+	if k.in[0].IsMasked() || k.in[1].IsMasked() {
+		return false
+	}
+	var opCode uint32
+	switch op.ot {
+	case addOpType:
+		opCode = 0
+	case subOpType:
+		opCode = 1
+	case mulOpType:
+		opCode = 2
+	case divOpType:
+		opCode = 3
+	default:
+		return false
+	}
+	if k.in[0].Size() != op.shapeA.TotalSize() || k.in[1].Size() != op.shapeB.TotalSize() {
+		return false
+	}
+	dims := broadcastDims(op.shapeA, op.shapeB)
+	if len(dims) == 0 || len(dims) > 6 {
+		return false
+	}
+	prod := 1
+	for _, d := range dims {
+		prod *= d.n
+	}
+	if prod != k.shape.TotalSize() || !k.start() {
+		return false
+	}
+	var p metal.Params
+	p.U[0], p.U[1] = opCode, uint32(len(dims))
+	for i, d := range dims {
+		p.U[2+i] = uint32(d.n)
+		p.U[8+i] = uint32(d.a)
+		p.U[14+i] = uint32(d.b)
+	}
+	k.d.Run("broadcast_binop", p, len(k.out), 1, 1, k.a[0], k.a[1], k.out)
+	return k.err == nil
+}
+
+func sliceBounds(op *sliceOp, inShape tensor.Shape) (outer, inner, inAxis, outAxis, start, step int, ok bool) {
+	if op.along < 0 || op.along >= inShape.Dims() {
+		return
+	}
+	inAxis = inShape[op.along]
+	if op.all() {
+		start, step, outAxis = 0, 1, inAxis
+	} else {
+		start = op.Start()
+		end := op.End()
+		step = op.Step()
+		if step == 0 {
+			step = 1
+		}
+		if start < 0 || end < 0 || step < 1 || start >= end || end > inAxis {
+			return
+		}
+		outAxis = (end - start + step - 1) / step
+	}
+	if outAxis <= 0 {
+		return
+	}
+	outer, inner = around(inShape, op.along)
+	return outer, inner, inAxis, outAxis, start, step, true
+}
+
+func (k *metalKernel) sliceCopy(op *sliceOp) bool {
+	if len(k.in) != 1 || k.in[0] == nil || k.in[0].IsMasked() {
+		return false
+	}
+	outer, inner, inAxis, outAxis, start, step, ok := sliceBounds(op, k.in[0].Shape())
+	if !ok || outer*outAxis*inner != k.shape.TotalSize() || !k.start() {
+		return false
+	}
+	var p metal.Params
+	p.U[0], p.U[1], p.U[2], p.U[3], p.U[4] = uint32(inner), uint32(inAxis), uint32(outAxis), uint32(start), uint32(step)
+	k.d.Run("slice_copy", p, inner, outAxis, outer, k.a[0], k.out)
+	return k.err == nil
+}
+
+func (k *metalKernel) sliceIncr(op sliceIncrOp) bool {
+	if len(k.in) != 2 || k.in[0] == nil || k.in[1] == nil || !k.shape.Eq(k.in[0].Shape()) {
+		return false
+	}
+	outer, inner, inAxis, outAxis, start, step, ok := sliceBounds(op.sliceOp, k.in[0].Shape())
+	if !ok || outer*outAxis*inner != k.in[1].Size() {
+		return false
+	}
+	incr := k.in[1].Float32s()
+	if !k.d.Has(incr) {
+		incr = k.upload(incr)
+		if k.err != nil {
+			return false
+		}
+	}
+	k.out = k.alloc(k.shape.TotalSize())
+	if k.err != nil {
+		return false
+	}
+	k.d.Run("zero_buf", metal.Params{}, len(k.out), 1, 1, k.out)
+	var p metal.Params
+	p.U[0], p.U[1], p.U[2], p.U[3], p.U[4] = uint32(inner), uint32(inAxis), uint32(outAxis), uint32(start), uint32(step)
+	k.d.Run("slice_scatter", p, inner, outAxis, outer, incr, k.out)
+	return k.err == nil
+}
+
+func (k *metalKernel) rope(op ropeOp) bool {
+	if len(k.in) != 3 || k.in[0] == nil || k.in[1] == nil || k.in[2] == nil {
+		return false
+	}
+	xSh := k.in[0].Shape()
+	if xSh.Dims() < 2 {
+		return false
+	}
+	seqLen, headDim := xSh[xSh.Dims()-2], xSh[xSh.Dims()-1]
+	if headDim <= 0 || headDim%2 != 0 {
+		return false
+	}
+	half := headDim / 2
+	wantCS := tensor.Shape{seqLen, half}
+	if !k.in[1].Shape().Eq(wantCS) || !k.in[2].Shape().Eq(wantCS) || !k.start() {
+		return false
+	}
+	outer := xSh.TotalSize() / (seqLen * headDim)
+	var p metal.Params
+	p.U[0], p.U[1] = uint32(half), uint32(seqLen)
+	if op.inverse {
+		p.U[2] = 1
+	}
+	k.d.Run("rope", p, half, seqLen, outer, k.a[0], k.a[1], k.a[2], k.out)
 	return k.err == nil
 }
 
@@ -964,6 +1433,7 @@ var (
 	_ eagerDevice     = &metalDevice{}
 	_ gradAccumulator = &metalDevice{}
 	_ adamwDevice     = &metalDevice{}
+	_ gradClipper     = &metalDevice{}
 )
 
 // MetalStats describes what a machine from NewMetalMachine did, to find out why it's slow. It needs the build tag metal.

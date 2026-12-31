@@ -334,6 +334,13 @@ func (d *Device) run(kernel pipelineKey, p Params, x, y, z, group int, bufs [][]
 		return
 	}
 	var refs [8]C.metal_ref
+	if len(bufs) > len(refs) {
+		d.mu.Unlock()
+		if d.err == nil {
+			d.err = fmt.Errorf("metal: kernel %s requires %d buffers (max %d)", kernel.kernel, len(bufs), len(refs))
+		}
+		return
+	}
 	for i, b := range bufs {
 		refs[i] = d.ref(b)
 	}
@@ -353,7 +360,10 @@ func (d *Device) run(kernel pipelineKey, p Params, x, y, z, group int, bufs [][]
 		id = C.metal_pipeline(d.q.ptr, name, (*C.uint32_t)(&kernel.constants[0]), C.int(len(kernel.constants)))
 		C.free(unsafe.Pointer(name))
 		if id < 0 {
-			panic("metal: cannot make a pipeline for " + kernel.kernel)
+			if d.err == nil {
+				d.err = errors.New("metal: cannot make a pipeline for " + kernel.kernel)
+			}
+			return
 		}
 		d.pipelines[kernel] = id
 	}

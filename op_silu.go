@@ -11,7 +11,6 @@ import (
 )
 
 // SiLU performs a pointwise x·σ(x) = x / (1 + exp(-x)) (also known as Swish).
-// It runs on the CPU only.
 func SiLU(x *Node) (*Node, error) { return ApplyOp(siluOp{serial: isSerialNode(x)}, x) }
 
 type siluOp struct{ serial bool }

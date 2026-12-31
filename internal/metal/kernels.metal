@@ -111,6 +111,48 @@ kernel void gelu_diff(device const float *x [[buffer(0)]], device const float *g
 	out[i] = grad[i] * (normCDF(v) + v * exp(-0.5f * v * v) * 0.3989422804f);
 }
 
+static float sigmoid_f32(float x) {
+	if (x >= 0.0f) return 1.0f / (1.0f + exp(-x));
+	float e = exp(x);
+	return e / (1.0f + e);
+}
+
+kernel void silu(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant Params &p [[buffer(2)]],
+		uint i [[thread_position_in_grid]]) {
+	float v = x[i];
+	out[i] = v * sigmoid_f32(v);
+}
+
+kernel void silu_diff(device const float *x [[buffer(0)]], device const float *grad [[buffer(1)]], device float *out [[buffer(2)]],
+		constant Params &p [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+	float v = x[i];
+	float s = sigmoid_f32(v);
+	float vc = clamp(v, -87.0f, 87.0f);
+	out[i] = grad[i] * s * (1.0f + vc * (1.0f - s));
+}
+
+// u[0] = opCode (0:add, 1:sub, 2:mul, 3:div), u[1] = ndims (<= 6),
+// u[2..7] = dim sizes, u[8..13] = strides in a, u[14..19] = strides in b.
+kernel void broadcast_binop(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *out [[buffer(2)]],
+		constant Params &p [[buffer(3)]], uint id [[thread_position_in_grid]]) {
+	uint opCode = p.u[0], nd = p.u[1];
+	uint rem = id, offA = 0, offB = 0;
+	for (uint d = 0; d < nd; d++) {
+		uint n = p.u[2 + d];
+		uint idx = rem % n;
+		rem /= n;
+		offA += idx * p.u[8 + d];
+		offB += idx * p.u[14 + d];
+	}
+	float x = a[offA], y = b[offB];
+	switch (opCode) {
+	case 0: out[id] = x + y; break;
+	case 1: out[id] = x - y; break;
+	case 2: out[id] = x * y; break;
+	default: out[id] = x / y; break;
+	}
+}
+
 // Multiplies each sample (y) of size x with a number. Samples with 0 become 0, also if there are infinities.
 kernel void scale_samples(device const float *a [[buffer(0)]], device const float *scales [[buffer(1)]], device float *out [[buffer(2)]],
 		constant Params &p [[buffer(3)]], uint2 at [[thread_position_in_grid]]) {
@@ -141,6 +183,56 @@ kernel void repeat(device const float *a [[buffer(0)]], device float *out [[buff
 		uint3 at [[thread_position_in_grid]]) {
 	uint inner = p.u[0], size = p.u[1], times = p.u[2];
 	out[(at.z * size * times + at.y) * inner + at.x] = a[(at.z * size + at.y / times) * inner + at.x];
+}
+
+// Slices along an axis: u[0..4] = {inner, inAxis, outAxis, start, step}; grid = (inner, outAxis, outer).
+kernel void slice_copy(device const float *a [[buffer(0)]], device float *out [[buffer(1)]], constant Params &p [[buffer(2)]],
+		uint3 at [[thread_position_in_grid]]) {
+	uint inner = p.u[0], inAxis = p.u[1], outAxis = p.u[2], start = p.u[3], step = p.u[4];
+	out[(at.z * outAxis + at.y) * inner + at.x] = a[(at.z * inAxis + start + at.y * step) * inner + at.x];
+}
+
+// Scatters a slice gradient into a zeroed destination: u[0..4] = {inner, inAxis, outAxis, start, step}; grid = (inner, outAxis, outer).
+kernel void slice_scatter(device const float *incr [[buffer(0)]], device float *out [[buffer(1)]], constant Params &p [[buffer(2)]],
+		uint3 at [[thread_position_in_grid]]) {
+	uint inner = p.u[0], inAxis = p.u[1], outAxis = p.u[2], start = p.u[3], step = p.u[4];
+	out[(at.z * inAxis + start + at.y * step) * inner + at.x] = incr[(at.z * outAxis + at.y) * inner + at.x];
+}
+
+// Interleaved RoPE: u[0] = headDim/2, u[1] = seqLen, u[2] = inverse (0 or 1); grid = (halfDim, seqLen, outer).
+kernel void rope(device const float *x [[buffer(0)]], device const float *cosT [[buffer(1)]], device const float *sinT [[buffer(2)]],
+		device float *out [[buffer(3)]], constant Params &p [[buffer(4)]], uint3 at [[thread_position_in_grid]]) {
+	uint halfDim = p.u[0], seqLen = p.u[1], inv = p.u[2];
+	uint base = ((at.z * seqLen + at.y) * halfDim + at.x) * 2;
+	uint csIdx = at.y * halfDim + at.x;
+	float x0 = x[base], x1 = x[base + 1];
+	float c = cosT[csIdx], s = inv ? -sinT[csIdx] : sinT[csIdx];
+	out[base] = x0 * c - x1 * s;
+	out[base + 1] = x0 * s + x1 * c;
+}
+
+// Embedding gather: u[0] = dim; grid = (dim, numIndices, 1).
+kernel void embedding_gather(device const float *weight [[buffer(0)]], device const uint *indices [[buffer(1)]],
+		device float *out [[buffer(2)]], constant Params &p [[buffer(3)]], uint2 at [[thread_position_in_grid]]) {
+	uint d = p.u[0];
+	uint tok = indices[at.y];
+	out[at.y * d + at.x] = weight[tok * d + at.x];
+}
+
+// Deterministic embedding backward via compact CSR over unique token IDs.
+// csr layout: uniqToks[U], offsets[U+1], posList[N]; u[0] = dim, u[1] = U; grid = (dim, U, 1).
+kernel void embedding_diff_csr(device const float *grad [[buffer(0)]], device const uint *csr [[buffer(1)]],
+		device float *out [[buffer(2)]], constant Params &p [[buffer(3)]], uint2 at [[thread_position_in_grid]]) {
+	uint d = p.u[0], u = p.u[1];
+	uint tok = csr[at.y];
+	uint start = csr[u + at.y];
+	uint end = csr[u + at.y + 1];
+	device const uint *posList = csr + 2 * u + 1;
+	float sum = 0.0f;
+	for (uint k = start; k < end; k++) {
+		sum += grad[posList[k] * d + at.x];
+	}
+	out[tok * d + at.x] = sum;
 }
 
 // Sums n = u[1] elements along an axis: the grid is (elements after the axis, elements before the axis).
@@ -209,6 +301,46 @@ kernel void layer_norm_diff(device const float *grad [[buffer(0)]], device const
 	}
 	float mean = simd_sum(sum) / c, slope = simd_sum(sumZ) * m.y * m.y / c;
 	for (uint j = lane; j < c; j += 32) out[j] = (grad[j] * scale[j] - mean - (x[j] - m.x) * slope) * m.y;
+}
+
+// RMS NORM. A SIMD group works on each row.
+
+static float rms_inv(device const float *x, uint c, float eps, uint lane) {
+	float sumSq = 0.0f;
+	for (uint j = lane; j < c; j += 32) sumSq += x[j] * x[j];
+	return 1.0f / sqrt(simd_sum(sumSq) / float(c) + eps);
+}
+
+kernel void rms_norm(device const float *x [[buffer(0)]], device const float *scale [[buffer(1)]],
+		device float *out [[buffer(2)]], constant Params &p [[buffer(3)]], ROW) {
+	uint c = p.u[0];
+	x += row * c;
+	out += row * c;
+	float invRMS = rms_inv(x, c, p.f[0], lane);
+	for (uint j = lane; j < c; j += 32) out[j] = x[j] * invRMS * scale[j];
+}
+
+kernel void rms_norm_diff_scale(device const float *grad [[buffer(0)]], device const float *x [[buffer(1)]],
+		device float *out [[buffer(2)]], constant Params &p [[buffer(3)]], ROW) {
+	uint c = p.u[0];
+	grad += row * c;
+	x += row * c;
+	out += row * c;
+	float invRMS = rms_inv(x, c, p.f[0], lane);
+	for (uint j = lane; j < c; j += 32) out[j] = grad[j] * x[j] * invRMS;
+}
+
+kernel void rms_norm_diff(device const float *grad [[buffer(0)]], device const float *x [[buffer(1)]],
+		device const float *scale [[buffer(2)]], device float *out [[buffer(3)]], constant Params &p [[buffer(4)]], ROW) {
+	uint c = p.u[0];
+	grad += row * c;
+	x += row * c;
+	out += row * c;
+	float invRMS = rms_inv(x, c, p.f[0], lane);
+	float dot = 0.0f;
+	for (uint j = lane; j < c; j += 32) dot += grad[j] * scale[j] * x[j];
+	float coeff = simd_sum(dot) * invRMS * invRMS * invRMS / float(c);
+	for (uint j = lane; j < c; j += 32) out[j] = grad[j] * scale[j] * invRMS - x[j] * coeff;
 }
 
 // SOFTMAX & CROSS ENTROPY
@@ -297,6 +429,10 @@ kernel void cross_entropy(device const float *logits [[buffer(0)]], device const
 	uint c = p.u[0];
 	float smoothing = p.f[0];
 	uint target = targets[row];
+	if (target == 0xFFFFFFFFu) {
+		if (lane == 0) out[row] = 0.0f;
+		return;
+	}
 	logits += row * c;
 	float m = -INFINITY;
 	for (uint j = lane; j < c; j += 32) m = max(m, logits[j]);
@@ -323,6 +459,10 @@ kernel void cross_entropy_diff(device const float *logits [[buffer(0)]], device 
 	uint target = targets[row];
 	logits += row * c;
 	out += row * c;
+	if (target == 0xFFFFFFFFu) {
+		for (uint j = lane; j < c; j += 32) out[j] = 0.0f;
+		return;
+	}
 	float m = -INFINITY;
 	for (uint j = lane; j < c; j += 32) m = max(m, logits[j]);
 	m = simd_max(m);
@@ -353,6 +493,26 @@ kernel void zero_buf(device float *dst [[buffer(0)]], constant Params &p [[buffe
 	dst[i] = 0.0f;
 }
 
+kernel void scale_inplace(device float *dst [[buffer(0)]], constant Params &p [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+	dst[i] *= p.f[0];
+}
+
+// Reduces sum of squares of src[0..n) into partials[outOff..outOff+groups).
+// u[0] = n, u[1] = groups, u[2] = outOff; RunRows with groups threadgroups.
+kernel void sum_sq_partials(device const float *src [[buffer(0)]], device float *partials [[buffer(1)]],
+		constant Params &p [[buffer(2)]], ROW) {
+	uint n = p.u[0], groups = p.u[1], outOff = p.u[2];
+	uint start = uint((ulong(row) * ulong(n)) / ulong(groups));
+	uint end = uint((ulong(row + 1) * ulong(n)) / ulong(groups));
+	float sum = 0.0f;
+	for (uint i = start + lane; i < end; i += 32) {
+		float v = src[i];
+		sum += v * v;
+	}
+	sum = simd_sum(sum);
+	if (lane == 0) partials[outOff + row] = sum;
+}
+
 // p.u[0] = flags (bit 0: l1, bit 1: l2, bit 2: batch > 1, bit 3: clip, bit 4: zero g)
 // p.f = {decay, beta1, c1, beta2, c2, step, scale, eps, l1, l2, invBatch, clip}
 kernel void adamw_step(device float *w [[buffer(0)]], device float *g [[buffer(1)]],
@@ -367,7 +527,7 @@ kernel void adamw_step(device float *w [[buffer(0)]], device float *g [[buffer(1
 	}
 	if (flags & 2u) grad += p.f[9] * wi;
 	if (flags & 4u) grad *= p.f[10];
-	if (flags & 8u) grad = clamp(grad, -p.f[11], p.f[11]);
+	if ((flags & 8u) && !isnan(grad)) grad = clamp(grad, -p.f[11], p.f[11]);
 
 	float mi = p.f[1] * m[i] + p.f[2] * grad;
 	float vi = p.f[3] * v[i] + p.f[4] * grad * grad;
@@ -484,4 +644,42 @@ kernel void patches_to_image(device const float *patches [[buffer(0)]], device f
 	}
 	uint patch = (n * c.oh + y / KH) * c.ow + x / KW;
 	out[id] = patches[((patch * c.ic + ch) * KH + y % KH) * KW + x % KW];
+}
+
+// Channel-last (BHWC) depthwise 2D convolution.
+// x: [N, H, W, C], filter: [C, 1, kH, kW], bias: [C], out: [N, oH, oW, C].
+// u[0..12] = {n, h, w, c, oh, ow, kh, kw, padH, padW, strideH, strideW, hasBias}.
+kernel void dwconv_bhwc(device const float *x [[buffer(0)]], device const float *filter [[buffer(1)]],
+		device const float *bias [[buffer(2)]], device float *out [[buffer(3)]],
+		constant Params &p [[buffer(4)]], uint id [[thread_position_in_grid]]) {
+	uint h = p.u[1], w = p.u[2], c = p.u[3], oh = p.u[4], ow = p.u[5];
+	uint kh = p.u[6], kw = p.u[7];
+	int padH = int(p.u[8]), padW = int(p.u[9]);
+	uint strH = p.u[10], strW = p.u[11], hasBias = p.u[12];
+
+	uint ch = id % c;
+	uint t = id / c;
+	uint ox = t % ow;
+	t /= ow;
+	uint oy = t % oh;
+	uint bi = t / oh;
+
+	int y0 = int(oy * strH) - padH;
+	int x0 = int(ox * strW) - padW;
+	device const float *xBatch = x + bi * h * w * c;
+	device const float *fCh = filter + ch * kh * kw;
+	float sum = hasBias ? bias[ch] : 0.0f;
+	for (uint ky = 0; ky < kh; ky++) {
+		int iy = y0 + int(ky);
+		if (iy < 0 || iy >= int(h)) continue;
+		uint rowOff = uint(iy) * w * c + ch;
+		uint fRow = ky * kw;
+		for (uint kx = 0; kx < kw; kx++) {
+			int ix = x0 + int(kx);
+			if (ix >= 0 && ix < int(w)) {
+				sum += xBatch[rowOff + uint(ix) * c] * fCh[fRow + kx];
+			}
+		}
+	}
+	out[id] = sum;
 }

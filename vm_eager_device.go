@@ -36,6 +36,13 @@ type adamwDevice interface {
 	adamwStep(a *AdamW, w, g, m, v *tensor.Dense) (bool, error)
 }
 
+// gradClipper is optionally implemented by an eagerDevice to compute global
+// gradient L2 norm and scale gradients in place on the device.
+type gradClipper interface {
+	eagerDevice
+	clipGradNorm(grads []*tensor.Dense, maxNorm float64) (totalNorm float64, handled bool, err error)
+}
+
 // Sync waits until all queued operations on the machine's device have finished, and returns any error from the device.
 // It is a no-op on the CPU.
 func (m *EagerMachine) Sync() error {

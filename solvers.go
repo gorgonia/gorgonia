@@ -263,9 +263,10 @@ type RMSPropSolver struct {
 }
 
 // NewRMSPropSolver creates an RMSProp solver with these default values:
-//		eta (learn rate)	  : 0.001
-//		eps (smoothing factor): 1e-8
-//		rho (decay factor)    : 0.999
+//
+//	eta (learn rate)	  : 0.001
+//	eps (smoothing factor): 1e-8
+//	rho (decay factor)    : 0.999
 func NewRMSPropSolver(opts ...SolverOpt) *RMSPropSolver {
 	s := &RMSPropSolver{
 		decay: 0.999,
@@ -447,11 +448,12 @@ type AdamSolver struct {
 }
 
 // NewAdamSolver creates an Adam solver with these default values:
-//		eta (learn rate)	  	: 0.001
-//		eps (smoothing factor)		: 1e-8
-//		beta1				: 0.9
-//		beta2 				: 0.999
-//		batch				: 1
+//
+//	eta (learn rate)	  	: 0.001
+//	eps (smoothing factor)		: 1e-8
+//	beta1				: 0.9
+//	beta2 				: 0.999
+//	batch				: 1
 func NewAdamSolver(opts ...SolverOpt) *AdamSolver {
 	s := &AdamSolver{
 		eta:   0.001,
@@ -1386,10 +1388,14 @@ func (s *AdaGradSolver) Step(model []ValueGrad) (err error) {
 
 // BarzilaiBorweinSolver / Barzilai-Borwein performs Gradient Descent in steepest descend direction
 // Solves 0 = F(x), by
-//  xᵢ₊₁ = xᵢ - eta * Grad(F)(xᵢ)
+//
+//	xᵢ₊₁ = xᵢ - eta * Grad(F)(xᵢ)
+//
 // Where the learn rate eta is calculated by the Barzilai-Borwein method:
-//  eta(xᵢ) = <(xᵢ - xᵢ₋₁), (Grad(F)(xᵢ) - Grad(F)(xᵢ₋₁))> /
-//                  ∥(Grad(F)(xᵢ) - Grad(F)(xᵢ₋₁))∥²
+//
+//	eta(xᵢ) = <(xᵢ - xᵢ₋₁), (Grad(F)(xᵢ) - Grad(F)(xᵢ₋₁))> /
+//	                ∥(Grad(F)(xᵢ) - Grad(F)(xᵢ₋₁))∥²
+//
 // The input learn rate is used for the first iteration.
 //
 // TODO: Check out stochastic implementations, e.g. "Barzilai-Borwein Step Size for Stochastic Gradient Descent" https://arxiv.org/abs/1605.04131
@@ -1599,6 +1605,121 @@ func NewAdamW(opts ...SolverOpt) *AdamW {
 		opt(s)
 	}
 	return s
+}
+
+// LearnRate returns the current learn rate of the AdamW solver.
+func (a *AdamW) LearnRate() float64 { return a.η }
+
+// SetLearnRate updates the learn rate of the AdamW solver for subsequent steps.
+func (a *AdamW) SetLearnRate(eta float64) { a.η = eta }
+
+// ClipGradNorm computes the global L2 norm over the gradients of model and, if
+// it exceeds maxNorm, rescales all gradients in place so the global norm is at
+// most maxNorm. Duplicate parameters sharing the same gradient tensor are
+// counted and scaled once. It returns the pre-clip global L2 norm; if any
+// gradient is non-finite, the returned norm is NaN or +Inf (NaN gradients are
+// left unscaled, matching standard optimizer conventions).
+//
+// When all gradients reside on a device that implements gradClipper (e.g. Metal),
+// reduction and rescaling execute on the device.
+func ClipGradNorm(model []ValueGrad, maxNorm float64) (float64, error) {
+	if maxNorm <= 0 || math.IsNaN(maxNorm) || math.IsInf(maxNorm, 0) {
+		return 0, errors.Errorf("ClipGradNorm: maxNorm must be finite and > 0, got %v", maxNorm)
+	}
+	if len(model) == 0 {
+		return 0, nil
+	}
+	grads := make([]*tensor.Dense, 0, len(model))
+	seen := make(map[*tensor.Dense]struct{}, len(model))
+	var dev gradClipper
+	sameDev := true
+	for _, n := range model {
+		_, grad, ad, err := extractWeightGradNoSync(n)
+		if err != nil {
+			return 0, err
+		}
+		g, ok := grad.(*tensor.Dense)
+		if !ok {
+			return 0, errors.Errorf(nyiFail, "ClipGradNorm", grad)
+		}
+		if g.RequiresIterator() {
+			return 0, errors.Errorf("ClipGradNorm: gradient of %v is not contiguous", n)
+		}
+		if dt := g.Dtype(); dt != tensor.Float32 && dt != tensor.Float64 {
+			return 0, errors.Errorf(nyiFail, "ClipGradNorm", dt)
+		}
+		if _, dup := seen[g]; dup {
+			continue
+		}
+		seen[g] = struct{}{}
+		grads = append(grads, g)
+		if ad == nil {
+			sameDev = false
+		} else if gc, ok := ad.(gradClipper); ok {
+			if dev == nil {
+				dev = gc
+			} else if dev != gc {
+				sameDev = false
+			}
+		} else {
+			sameDev = false
+		}
+	}
+
+	if sameDev && dev != nil {
+		norm, handled, err := dev.clipGradNorm(grads, maxNorm)
+		if err != nil {
+			return 0, err
+		}
+		if handled {
+			return norm, nil
+		}
+	}
+	// Ensure any device work has completed before reading gradients on CPU.
+	for _, n := range model {
+		if nd, ok := n.(*Node); ok {
+			if err := nd.sync(); err != nil {
+				return 0, err
+			}
+		}
+	}
+
+	var totalSq float64
+	for _, g := range grads {
+		switch g.Dtype() {
+		case tensor.Float32:
+			for _, v := range g.Float32s() {
+				fv := float64(v)
+				totalSq += fv * fv
+			}
+		case tensor.Float64:
+			for _, v := range g.Float64s() {
+				totalSq += v * v
+			}
+		}
+	}
+	totalNorm := math.Sqrt(totalSq)
+	if totalNorm > maxNorm {
+		clipCoef := maxNorm / (totalNorm + 1e-6)
+		if clipCoef < 1.0 {
+			for _, g := range grads {
+				switch g.Dtype() {
+				case tensor.Float32:
+					c32 := float32(clipCoef)
+					s := g.Float32s()
+					for i := range s {
+						s[i] *= c32
+					}
+				case tensor.Float64:
+					s := g.Float64s()
+					for i := range s {
+						s[i] *= clipCoef
+					}
+				}
+			}
+		}
+	}
+	return totalNorm, nil
 }
 
 // WithWeightDecay sets the weight decay of the AdamW solver. It has no effect on other solvers.
