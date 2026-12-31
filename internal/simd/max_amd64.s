@@ -1,0 +1,185 @@
+//go:build !noasm
+
+#include "textflag.h"
+
+// MAXPS and VMAXPS return a number if only one of the operands is NaN. That's why these loops also remember if there was a NaN. A
+// comparison finds the ones of two vectors at once.
+//
+// The last vector of a row can start before the end of the previous one, as it makes no difference if elements are read twice.
+
+// func maxRowsAVX2(rows, n int, out, x *float32)
+TEXT ·maxRowsAVX2(SB), NOSPLIT, $0-32
+	MOVQ rows+0(FP), DX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ x+24(FP), SI
+	MOVL $0xff800000, AX // -Inf
+	VMOVD AX, X9
+	VBROADCASTSS X9, Y9
+
+row:
+	LEAQ (SI)(CX*4), R8 // the end
+	VMOVAPS Y9, Y0
+	VXORPS Y8, Y8, Y8
+	CMPQ CX, $64
+	JLT vectors
+	VMOVAPS Y9, Y1
+	VMOVAPS Y9, Y2
+	VMOVAPS Y9, Y3
+	VMOVAPS Y9, Y4
+	VMOVAPS Y9, Y5
+	VMOVAPS Y9, Y6
+	VMOVAPS Y9, Y7
+	LEAQ -256(R8), R9
+
+loop64:
+	VMOVUPS 0(SI), Y10
+	VMOVUPS 32(SI), Y11
+	VCMPPS $3, Y10, Y11, Y12
+	VMAXPS Y10, Y0, Y0
+	VMAXPS Y11, Y1, Y1
+	VORPS Y12, Y8, Y8
+	VMOVUPS 64(SI), Y10
+	VMOVUPS 96(SI), Y11
+	VCMPPS $3, Y10, Y11, Y12
+	VMAXPS Y10, Y2, Y2
+	VMAXPS Y11, Y3, Y3
+	VORPS Y12, Y8, Y8
+	VMOVUPS 128(SI), Y10
+	VMOVUPS 160(SI), Y11
+	VCMPPS $3, Y10, Y11, Y12
+	VMAXPS Y10, Y4, Y4
+	VMAXPS Y11, Y5, Y5
+	VORPS Y12, Y8, Y8
+	VMOVUPS 192(SI), Y10
+	VMOVUPS 224(SI), Y11
+	VCMPPS $3, Y10, Y11, Y12
+	VMAXPS Y10, Y6, Y6
+	VMAXPS Y11, Y7, Y7
+	VORPS Y12, Y8, Y8
+	ADDQ $256, SI
+	CMPQ SI, R9
+	JLS loop64
+	VMAXPS Y1, Y0, Y0
+	VMAXPS Y3, Y2, Y2
+	VMAXPS Y5, Y4, Y4
+	VMAXPS Y7, Y6, Y6
+	VMAXPS Y2, Y0, Y0
+	VMAXPS Y6, Y4, Y4
+	VMAXPS Y4, Y0, Y0
+
+vectors:
+	LEAQ -32(R8), R9
+
+loop8:
+	CMPQ SI, R9
+	JCC last
+	VMOVUPS (SI), Y10
+	VCMPPS $3, Y10, Y10, Y12
+	VMAXPS Y10, Y0, Y0
+	VORPS Y12, Y8, Y8
+	ADDQ $32, SI
+	JMP loop8
+
+last:
+	VMOVUPS (R9), Y10
+	VCMPPS $3, Y10, Y10, Y12
+	VMAXPS Y10, Y0, Y0
+	VORPS Y12, Y8, Y8
+	VEXTRACTF128 $1, Y0, X1
+	VMAXPS X1, X0, X0
+	VSHUFPS $0x4e, X0, X0, X1
+	VMAXPS X1, X0, X0
+	VSHUFPS $0xb1, X0, X0, X1
+	VMAXPS X1, X0, X0
+	VMOVSS X0, (DI)
+	VMOVMSKPS Y8, AX
+	TESTL AX, AX
+	JZ next
+	MOVL $0x7fc00000, (DI) // NaN
+
+next:
+	ADDQ $4, DI
+	MOVQ R8, SI
+	DECQ DX
+	JNZ row
+	VZEROUPPER
+	RET
+
+// func maxRowsSSE2(rows, n int, out, x *float32)
+TEXT ·maxRowsSSE2(SB), NOSPLIT, $0-32
+	MOVQ rows+0(FP), DX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ x+24(FP), SI
+	MOVL $0xff800000, AX // -Inf
+	MOVL AX, X9
+	SHUFPS $0, X9, X9
+
+row:
+	LEAQ (SI)(CX*4), R8 // the end
+	MOVAPS X9, X0
+	XORPS X8, X8
+	CMPQ CX, $16
+	JLT vectors
+	MOVAPS X9, X1
+	MOVAPS X9, X2
+	MOVAPS X9, X3
+	LEAQ -64(R8), R9
+
+loop16:
+	MOVUPS 0(SI), X10
+	MOVUPS 16(SI), X11
+	MAXPS X10, X0
+	MAXPS X11, X1
+	CMPPS X11, X10, $3
+	ORPS X10, X8
+	MOVUPS 32(SI), X12
+	MOVUPS 48(SI), X13
+	MAXPS X12, X2
+	MAXPS X13, X3
+	CMPPS X13, X12, $3
+	ORPS X12, X8
+	ADDQ $64, SI
+	CMPQ SI, R9
+	JLS loop16
+	MAXPS X1, X0
+	MAXPS X3, X2
+	MAXPS X2, X0
+
+vectors:
+	LEAQ -16(R8), R9
+
+loop4:
+	CMPQ SI, R9
+	JCC last
+	MOVUPS (SI), X10
+	MAXPS X10, X0
+	CMPPS X10, X10, $3
+	ORPS X10, X8
+	ADDQ $16, SI
+	JMP loop4
+
+last:
+	MOVUPS (R9), X10
+	MAXPS X10, X0
+	CMPPS X10, X10, $3
+	ORPS X10, X8
+	MOVAPS X0, X1
+	SHUFPS $0x4e, X1, X1
+	MAXPS X1, X0
+	MOVAPS X0, X1
+	SHUFPS $0xb1, X1, X1
+	MAXPS X1, X0
+	MOVSS X0, (DI)
+	MOVMSKPS X8, AX
+	TESTL AX, AX
+	JZ next
+	MOVL $0x7fc00000, (DI) // NaN
+
+next:
+	ADDQ $4, DI
+	MOVQ R8, SI
+	DECQ DX
+	JNZ row
+	RET

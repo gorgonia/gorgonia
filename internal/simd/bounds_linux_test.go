@@ -73,6 +73,16 @@ func TestBounds(t *testing.T) {
 			for i, v := range x {
 				check("AddReLU", out[i], math.Max(float64(v+y[i]), 0), 0)
 			}
+			rows := 1 + r.Intn(4)
+			many, largest := slice(rows*n), slice(rows)
+			MaxRows(largest, many)
+			for i, v := range largest {
+				want := math.Inf(-1)
+				for _, v := range many[i*n : (i+1)*n] {
+					want = math.Max(want, float64(v))
+				}
+				check("MaxRows", v, want, 0)
+			}
 
 			kh, kw := 1+r.Intn(8), 1+r.Intn(8)
 			stride := n + kw + r.Intn(5)

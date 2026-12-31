@@ -15,6 +15,7 @@ import (
 
 	"github.com/chewxy/hm"
 	"github.com/pkg/errors"
+	"gorgonia.org/gorgonia/internal/simd"
 	"gorgonia.org/tensor"
 )
 
@@ -162,7 +163,52 @@ func (op maxOp) SymDiff(inputs Nodes, output, gradNode *Node) (retVal Nodes, err
 }
 
 func (op maxOp) Do(inputs ...Value) (retVal Value, err error) {
-	return reductionDo(op, "max", (*tensor.Dense).Max, op.along, inputs...)
+	return reductionDo(op, "max", maxAlong, op.along, inputs...)
+}
+
+// maxAlong is like t.Max(along...). It's faster for float32s if the axes are the last ones, as the elements are read only once then.
+func maxAlong(t *tensor.Dense, along ...int) (*tensor.Dense, error) {
+	kept, ok := lastAxes(t.Dims(), along)
+	if !ok || !simd.Available || !isPlainFloat32s(t) {
+		return t.Max(along...)
+	}
+	shape := t.Shape()[:kept].Clone()
+	in, out := t.Float32s(), make([]float32, shape.TotalSize())
+	size := len(in) / len(out)
+	grain := len(out)
+	if len(in) > 3<<17 { // for less, reading memory is the limit, and more goroutines don't help
+		grain = 1 + 65536/size
+	}
+	parallelFor(len(out), grain, func(from, to int) { simd.MaxRows(out[from:to], in[from*size:to*size]) })
+	return tensor.New(tensor.WithShape(shape...), tensor.WithBacking(out)), nil
+}
+
+// lastAxes returns how many axes come before the given ones. It reports false if those are not the last ones of the d axes.
+func lastAxes(d int, along []int) (before int, ok bool) {
+	before = d - len(along)
+	if len(along) == 0 || before < 0 {
+		return 0, false
+	}
+	seen := make([]bool, len(along))
+	for _, axis := range along {
+		if axis < before || axis >= d || seen[axis-before] {
+			return 0, false
+		}
+		seen[axis-before] = true
+	}
+	return before, true
+}
+
+// isPlainFloat32s reports whether t has at least one element, and is made up of consecutive float32s in row-major order, without a mask,
+// that one of the standard engines works with.
+func isPlainFloat32s(t *tensor.Dense) bool {
+	switch t.Engine().(type) {
+	case tensor.StdEng, tensor.Float32Engine, StandardEngine:
+	default:
+		return false
+	}
+	o := t.DataOrder()
+	return t.Dtype() == tensor.Float32 && t.Shape().TotalSize() > 0 && !t.IsMasked() && !t.RequiresIterator() && o.IsRowMajor() && o.IsContiguous()
 }
 
 func (op maxOp) ReturnsPtr() bool     { return false }
