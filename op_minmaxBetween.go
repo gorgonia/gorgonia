@@ -168,56 +168,26 @@ func minmaxSymDiff(a, b *Node, out *Node, grad *Node) (Nodes, error) {
 }
 
 func minmaxAutoDiff(ctx ExecutionContext, a, b *Node, output *Node) (err error) {
-	// dummy for now so let's keep everything as simple as possible
-	adv, bdv := getDV(a, b)
-	outdv := output.boundTo.(*dualValue)
+	adv, bdv, outdv := getDV3(a, b, output)
 
-	eqOp := newElemBinOp(ltOpType, a, b)
-	eqOp.retSame = true
-	eq := &ExternalOp{
-		Op:               eqOp,
-		ExecutionContext: ctx,
-	}
-	ctx.Device = a.Device()
+	// The derivative goes to a where it is the result, and to b everywhere else, like in minmaxSymDiff
+	eq := newEBOByType(eqOpType, TypeOf(adv.Value), TypeOf(outdv.Value))
+	eq.retSame = true
 	mask, err := eq.Do(adv.Value, outdv.Value)
 	if err != nil {
 		return errors.Wrap(err, "Unable to get mask")
 	}
-
-	dev := a.Device()
-
-	var gradA, gradB, gradOut Value
-	var extra bool
-
-	if gradOut, extra, err = output.GradOnDevice(dev, ctx.External); err != nil {
-		return errors.Wrapf(err, gradOnDeviceFail, output, dev)
+	gradA, err := newEBOByType(mulOpType, TypeOf(outdv.d), TypeOf(mask)).Do(outdv.d, mask)
+	if err != nil {
+		return errors.Wrap(err, "Unable to get the derivative of a")
 	}
-	if extra {
-		defer ctx.PutValue(dev, gradOut)
+	gradB, err := newEBOByType(subOpType, TypeOf(outdv.d), TypeOf(gradA)).Do(outdv.d, gradA)
+	if err != nil {
+		return errors.Wrap(err, "Unable to get the derivative of b")
 	}
 
-	if gradA, extra, err = a.GradOnDevice(dev, ctx.External); err != nil {
-		return errors.Wrapf(err, gradOnDeviceFail, a, dev)
+	if err = addDeriv(adv, gradA); err != nil {
+		return err
 	}
-	if extra {
-		defer ctx.PutValue(dev, gradA)
-	}
-
-	mul := NewHadamardProdOp(a, output, ctx)
-	mul.Incr = gradA
-
-	var d Value
-	if d, err = mul.Do(gradOut, mask); err != nil {
-		return errors.Wrapf(err, "IncrDo gradA failed")
-	}
-	adv.SetDeriv(d)
-
-	sub := NewSubOp(b, a, ctx)
-	sub.Incr = gradB
-	if d, err = sub.Do(gradOut, adv.d); err != nil {
-		return errors.Wrapf(err, "IncrDo gradB failed")
-	}
-	bdv.SetDeriv(d)
-	return nil
-
+	return addDeriv(bdv, gradB)
 }

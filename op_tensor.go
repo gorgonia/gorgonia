@@ -1499,17 +1499,46 @@ func (op reshapeOp) SymDiff(inputs Nodes, output *Node, grad *Node) (retVal Node
 }
 
 func (op reshapeOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (err error) {
-	var grad Value
-	if grad, err = output.Grad(); err != nil {
+	if err = checkArity(op, len(inputs)); err != nil {
 		return
 	}
-	T := grad.(tensor.Tensor)
-	if err = T.Reshape(op.from...); err != nil {
-		return
+	x := inputs[0]
+	xdv, ydv := getDV(x, output)
+	if ydv.d.Dtype() == Bool {
+		return nil // it has no derivative, and can't be added
 	}
-	input := inputs[0]
-	dv := input.boundTo.(*dualValue)
-	return dv.SetDeriv(T)
+	back := reshapeOp{from: op.to, to: op.from}
+	dev := x.Device()
+	if dev == CPU && output.Device() == CPU {
+		return addDerivOf(xdv, back, ydv.d)
+	}
+
+	// The memory is on another device, so that has to do the addition
+	xd, extra, err := x.GradOnDevice(dev, ctx.External)
+	if err != nil {
+		return errors.Wrapf(err, gradOnDeviceFail, x, dev)
+	}
+	if extra {
+		defer ctx.PutValue(dev, xd)
+	}
+	yd, extra, err := output.GradOnDevice(dev, ctx.External)
+	if err != nil {
+		return errors.Wrapf(err, gradOnDeviceFail, output, dev)
+	}
+	if extra {
+		defer ctx.PutValue(dev, yd)
+	}
+	d, err := back.Do(yd)
+	if err != nil {
+		return errors.Wrapf(err, doFail, back)
+	}
+	add := NewAddOp(x, x, ctx)
+	add.Device = dev
+	add.UseUnsafe = true
+	if d, err = add.Do(xd, d); err != nil {
+		return errors.Wrapf(err, doFail, add)
+	}
+	return xdv.SetDeriv(d)
 }
 
 /* PRIVATE FUNCTIONS */

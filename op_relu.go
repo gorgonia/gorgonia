@@ -211,6 +211,16 @@ func addDeriv(dv *dualValue, grad Value) error {
 	return dv.SetDeriv(sum)
 }
 
+// addDerivOf runs diff, the op for the derivative of an input, and adds the result to dv. The input can be used by other ops too, so its derivative
+// must not be overwritten.
+func addDerivOf(dv *dualValue, diff Op, inputs ...Value) error {
+	grad, err := diff.Do(inputs...)
+	if err != nil {
+		return errors.Wrapf(err, doFail, diff)
+	}
+	return addDeriv(dv, grad)
+}
+
 // reluDiffOp computes the gradient of Rectify: grad where x >= 0 (or x > 0
 // when strict is true, used when differentiating through a fused post-ReLU
 // output), else 0.

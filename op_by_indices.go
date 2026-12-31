@@ -97,33 +97,11 @@ func (op *byIndicesOp) Do(inputs ...Value) (Value, error) {
 
 // DoDiff calculates the diff and sets its value to the output node. Implementation for ADOp interface.
 func (op *byIndicesOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) error {
-	if len(inputs) != 2 {
-		return fmt.Errorf("byIndicesOp.DoDiff needs 2 arguments")
-	}
-
-	odv := output.boundTo.(*dualValue)
-	odvd := odv.Value.(tensor.Tensor)
-
-	diffOp := &byIndicesOpDiffOp{op}
-
-	result, err := diffOp.Do(inputs[0].boundTo, inputs[1].boundTo)
-	if err != nil {
+	if err := checkArity(op, len(inputs)); err != nil {
 		return err
 	}
-
-	err = result.(*tensor.Dense).Reshape(odvd.Shape()...)
-	if err != nil {
-		return err
-	}
-
-	sum, err := odvd.(*tensor.Dense).Add(result.(*tensor.Dense), tensor.UseUnsafe())
-	if err != nil {
-		return err
-	}
-
-	odv.d = sum
-
-	return nil
+	xdv, ydv := getDV(inputs[0], output)
+	return addDerivOf(xdv, &byIndicesOpDiffOp{op}, xdv.Value, ydv.d, inputs[1].Value())
 }
 
 // SymDiff applies the diff op. Implementation for SDOp interface.

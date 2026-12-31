@@ -16,6 +16,7 @@ type randomGenF func() float64
 type dropoutOp struct {
 	probability float64
 	isTraining  bool
+	dropped     bool // whether the last run dropped elements. The derivative has to fit to it, also if the mode has changed since.
 	rndGen      randomGenF
 }
 
@@ -77,7 +78,7 @@ func (op *dropoutOp) Do(inputs ...Value) (retVal Value, err error) {
 		return nil, fmt.Errorf("Can't check Dropout input: %w", err)
 	}
 
-	if op.probability == 0.0 || !op.isTraining {
+	if op.dropped = op.probability != 0 && op.isTraining; !op.dropped {
 		return inputTensor, nil
 	}
 
@@ -94,11 +95,12 @@ func (op *dropoutOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 		return nil, fmt.Errorf("Can't check Dropout input: %w", err)
 	}
 
-	if op.probability == 0.0 || !op.isTraining {
+	if op.dropped = op.probability != 0 && op.isTraining; !op.dropped {
 		return inputTensor, nil
 	}
 
-	op.do(inputTensor.Data, prealloc.Data())
+	prealloc.(tensor.Tensor).Zero() // do only sets the elements that it keeps
+	op.do(inputTensor.Data(), prealloc.Data())
 
 	return prealloc, nil
 }
@@ -134,12 +136,8 @@ func (op *dropoutOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) er
 		return fmt.Errorf("dropout diff requires 1 arguments")
 	}
 
-	diff := &dropoutDiffOp{op}
 	xdv, ydv := getDV(inputs[0], output)
-
-	_, err := diff.UsePreallocDo(xdv.d, xdv.Value, output.Value(), ydv.d)
-
-	return err
+	return addDerivOf(xdv, &dropoutDiffOp{op}, xdv.Value, ydv.Value, ydv.d)
 }
 
 // SymDiff applies the diff op. Implementation for SDOp interface.
@@ -209,7 +207,10 @@ func (op *dropoutDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal 
 	output := inputs[1].(*tensor.Dense)
 	outGrad := inputs[2].(*tensor.Dense)
 
-	probability := op.probability
+	if !op.dropped {
+		return prealloc, tensor.Copy(result, outGrad)
+	}
+	keepProb := 1 - op.probability // the elements that Do keeps are divided by this
 
 	switch input.Dtype() {
 	case Float64:
@@ -218,8 +219,8 @@ func (op *dropoutDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal 
 		outputA := output.Float64s()
 
 		for i := 0; i < len(dy); i++ {
-			if probability != 0 && outputA[i] != 0 {
-				dx[i] = dy[i] / probability
+			if outputA[i] != 0 {
+				dx[i] = dy[i] / keepProb
 			} else {
 				dx[i] = 0.0
 			}
@@ -230,8 +231,8 @@ func (op *dropoutDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal 
 		outputA := output.Float32s()
 
 		for i := 0; i < len(dy); i++ {
-			if probability != 0 && outputA[i] != 0 {
-				dx[i] = dy[i] / float32(probability)
+			if outputA[i] != 0 {
+				dx[i] = dy[i] / float32(keepProb)
 			} else {
 				dx[i] = 0.0
 			}

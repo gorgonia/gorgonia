@@ -415,6 +415,7 @@ func BatchNorm(x, scale, bias *Node, momentum, epsilon float64) (retVal, γ, β 
 
 		training: true,
 		dims:     x.Dims(),
+		trained:  new(bool),
 	}
 	if err = op.Reset(); err != nil {
 		return nil, nil, nil, nil, err
