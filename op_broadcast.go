@@ -131,6 +131,9 @@ func (op broadcastOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, err
 	if t, ok := prealloc.(*tensor.Dense); ok && t.IsMasked() {
 		t.SetMask(nil) // it is from an earlier use of the memory
 	}
+	if t, ok := prealloc.(tensor.Tensor); ok && !t.IsNativelyAccessible() {
+		return nil, errors.Errorf("Cannot write the result of %v to memory that Go can't access", op)
+	}
 	if !dense {
 		return op.repeat(prealloc, inputs)
 	}
@@ -152,6 +155,9 @@ func (op broadcastOp) operands(inputs []Value) (retVal []Value, dense bool, err 
 	retVal, dense = make([]Value, len(inputs)), true
 	for i, shape := range []tensor.Shape{op.shapeA, op.shapeB} {
 		v := inputs[i]
+		if t, ok := v.(tensor.Tensor); ok && !t.IsNativelyAccessible() {
+			return nil, false, errors.Errorf("Cannot perform %v: Go can't access the memory of input %d", op, i)
+		}
 		one := v.Shape().TotalSize() == 1 && shape.TotalSize() == 1
 		if v.Shape().Dims() != shape.Dims() && (one || v.Shape().Eq(shape)) {
 			if v, err = (reshapeOp{from: v.Shape(), to: shape}).Do(v); err != nil {
