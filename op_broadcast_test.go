@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand"
 	"testing"
+	"unsafe"
 
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
@@ -665,4 +666,50 @@ func BenchmarkBroadcast(b *testing.B) {
 			}
 		})
 	}
+}
+
+// foreignEngine has memory that Go can't access, like that of a GPU. It really can, so that a test which does it anyway fails, but doesn't crash.
+type foreignEngine struct{ tensor.StdEng }
+
+type foreignMemory []float32
+
+func (m foreignMemory) Uintptr() uintptr { return uintptr(unsafe.Pointer(&m[0])) }
+func (m foreignMemory) MemSize() uintptr { return uintptr(4 * len(m)) }
+
+func (foreignEngine) AllocAccessible() bool { return false }
+func (foreignEngine) Alloc(size int64) (tensor.Memory, error) {
+	return make(foreignMemory, (size+3)/4), nil
+}
+
+// foreignTensor returns a float32 tensor that Go can't access, with the engine that a machine gives to values.
+func foreignTensor(shape ...int) *tensor.Dense {
+	t := tensor.New(tensor.WithEngine(foreignEngine{}), tensor.WithShape(shape...), tensor.Of(tensor.Float32))
+	setEngine(t, StandardEngine{})
+	return t
+}
+
+func TestBroadcastInaccessibleMemory(t *testing.T) {
+	x := tensor.New(tensor.WithShape(4, 8), tensor.Of(tensor.Float32))
+	row := tensor.New(tensor.WithShape(1, 8), tensor.Of(tensor.Float32))
+	foreign := foreignTensor(4, 8)
+	require.False(t, foreign.IsNativelyAccessible())
+	rows, err := foreignTensor(6, 8).Slice(tensor.S(1, 5))
+	require.NoError(t, err)
+	cols, err := foreignTensor(4, 9).Slice(nil, tensor.S(1, 9))
+	require.NoError(t, err)
+	vector, err := foreignTensor(8, 2).Slice(nil, tensor.S(0)) // it needs another shape
+	require.NoError(t, err)
+
+	add := broadcastOp{addOpType, NewBroadcastPattern(nil, []byte{0}), tensor.Shape{4, 8}, tensor.Shape{1, 8}}
+	for name, inputs := range map[string][]Value{
+		"left": {foreign, row}, "right": {x, foreignTensor(1, 8)}, "rows": {rows, row}, "columns": {cols, row}, "vector": {x, vector},
+	} {
+		_, err := add.Do(inputs...)
+		require.Error(t, err, name)
+		require.Contains(t, err.Error(), "Go can't access", name)
+	}
+	_, err = add.UsePreallocDo(foreign, x, row)
+	require.Error(t, err)
+	_, err = add.Do(x, row)
+	require.NoError(t, err)
 }
