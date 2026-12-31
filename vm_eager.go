@@ -856,6 +856,26 @@ func (m *EagerMachine) backprop(output *Node, wrt Nodes) (map[*Node]*Node, error
 
 	keep := wrt.mapSet()
 	grads := map[*Node]*Node{output: m.g.AddNode(seed)}
+	br, _ := m.device.(backwardRecycler)
+	tryFreeGrad := func(g *Node) {
+		if br == nil || g == nil || g.boundTo == nil {
+			return
+		}
+		start, end, ok := br.trackedBackwardRange(g.boundTo)
+		if !ok {
+			return
+		}
+		for _, live := range grads {
+			if live == nil || live.boundTo == nil {
+				continue
+			}
+			lStart, lEnd := denseByteRange(live.boundTo)
+			if lStart != 0 && lStart < end && start < lEnd {
+				return
+			}
+		}
+		br.freeBackward(g.boundTo)
+	}
 	for _, n := range recordedHistory(output) {
 		grad, ok := grads[n]
 		if !ok || n.isArg() {
@@ -871,6 +891,7 @@ func (m *EagerMachine) backprop(output *Node, wrt Nodes) (map[*Node]*Node, error
 			return nil, errors.Wrapf(err, autodiffFail, n.op)
 		}
 
+		var replaced []*Node
 		diffs := n.diffWRT()
 		for i, child := range n.children {
 			if !child.requiresGrad || i >= len(diffs) || !diffs[i] {
@@ -883,6 +904,7 @@ func (m *EagerMachine) backprop(output *Node, wrt Nodes) (map[*Node]*Node, error
 				if grads[child], err = Add(sum, childGrads[i]); err != nil {
 					return nil, errors.Wrapf(err, "Failed to sum the gradients of %v", child)
 				}
+				replaced = append(replaced, sum, childGrads[i])
 				continue
 			}
 			grads[child] = childGrads[i]
@@ -890,6 +912,10 @@ func (m *EagerMachine) backprop(output *Node, wrt Nodes) (map[*Node]*Node, error
 
 		if !keep.Contains(n) {
 			delete(grads, n) // allows the memory to be reclaimed while still going through the rest
+			tryFreeGrad(grad)
+		}
+		for _, old := range replaced {
+			tryFreeGrad(old)
 		}
 	}
 	return grads, nil

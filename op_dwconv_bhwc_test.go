@@ -405,4 +405,81 @@ func TestDepthwiseConv2dBHWCSymDiffAndEdgeCases(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+
+	// Strided + padded SymDiff parity against Transpose->GroupedConv2d->Transpose reference.
+	for _, tc := range []struct {
+		name        string
+		n, h, w, c  int
+		kh, kw      int
+		pad, stride []int
+	}{
+		{"stride2_pad1_k3", 2, 9, 11, 13, 3, 3, []int{1, 1}, []int{2, 2}},
+		{"stride1_pad3_k7", 2, 10, 12, 17, 7, 7, []int{3, 3}, []int{1, 1}},
+		{"asym_stride_pad", 2, 11, 13, 9, 5, 3, []int{2, 1}, []int{2, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rng := rand.New(rand.NewSource(77))
+			xData := make([]float32, tc.n*tc.h*tc.w*tc.c)
+			wData := make([]float32, tc.c*tc.kh*tc.kw)
+			bData := make([]float32, tc.c)
+			for i := range xData {
+				xData[i] = float32(rng.NormFloat64())
+			}
+			for i := range wData {
+				wData[i] = float32(rng.NormFloat64())
+			}
+			for i := range bData {
+				bData[i] = float32(rng.NormFloat64())
+			}
+			runRef := func(useBHWC bool) ([]float32, []float32, []float32) {
+				m := NewEagerMachine()
+				xn := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(tc.n, tc.h, tc.w, tc.c), tensor.WithBacking(append([]float32(nil), xData...))), RequiresGrad())
+				wn := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(tc.c, 1, tc.kh, tc.kw), tensor.WithBacking(append([]float32(nil), wData...))), RequiresGrad())
+				bn := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(tc.c), tensor.WithBacking(append([]float32(nil), bData...))), RequiresGrad())
+				var y *Node
+				var err error
+				if useBHWC {
+					y, err = DepthwiseConv2dBHWC(xn, wn, bn, tc.pad, tc.stride)
+				} else {
+					bchw, err2 := Transpose(xn, 0, 3, 1, 2)
+					if err2 != nil {
+						t.Fatal(err2)
+					}
+					conv, err2 := GroupedConv2d(bchw, wn, bn, tc.pad, tc.stride, nil, tc.c)
+					if err2 != nil {
+						t.Fatal(err2)
+					}
+					y, err = Transpose(conv, 0, 2, 3, 1)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				ct := make([]float32, y.Shape().TotalSize())
+				rng2 := rand.New(rand.NewSource(99))
+				for i := range ct {
+					ct[i] = float32(rng2.NormFloat64())
+				}
+				ctNode := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(y.Shape().Clone()...), tensor.WithBacking(ct)))
+				if err := m.Backward(Must(Sum(Must(HadamardProd(y, ctNode))))); err != nil {
+					t.Fatal(err)
+				}
+				gxV, _ := xn.Grad()
+				gwV, _ := wn.Grad()
+				gbV, _ := bn.Grad()
+				return gxV.(*tensor.Dense).Float32s(), gwV.(*tensor.Dense).Float32s(), gbV.(*tensor.Dense).Float32s()
+			}
+			rx, rw, rb := runRef(false)
+			gx, gw, gb := runRef(true)
+			for _, pair := range []struct {
+				name string
+				a, b []float32
+			}{{"dX", rx, gx}, {"dW", rw, gw}, {"dB", rb, gb}} {
+				for i := range pair.a {
+					if math.Abs(float64(pair.a[i]-pair.b[i])) > 1e-4*(1+math.Abs(float64(pair.a[i]))) {
+						t.Fatalf("%s[%d]: want %g got %g", pair.name, i, pair.a[i], pair.b[i])
+					}
+				}
+			}
+		})
+	}
 }

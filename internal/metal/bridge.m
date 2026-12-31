@@ -127,7 +127,15 @@ static MPSMatrix *matrix(metal_ref r, size_t rows, size_t cols) {
 	return [[MPSMatrix alloc] initWithBuffer:buffer(r) offset:r.offset descriptor:d];
 }
 
-void metal_gemm(void *queue, int transA, int transB, size_t m, size_t n, size_t k, metal_ref a, metal_ref b, float beta, metal_ref c) {
+static MPSMatrix *matrixBatched(metal_ref r, size_t rows, size_t cols, size_t batch) {
+	size_t rowBytes = cols * 4;
+	size_t matBytes = rows * rowBytes;
+	MPSMatrixDescriptor *d = [MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:cols matrices:batch
+		rowBytes:rowBytes matrixBytes:matBytes dataType:MPSDataTypeFloat32];
+	return [[MPSMatrix alloc] initWithBuffer:buffer(r) offset:r.offset descriptor:d];
+}
+
+void metal_gemm_batched(void *queue, size_t batch, int transA, int transB, size_t m, size_t n, size_t k, metal_ref a, metal_ref b, float beta, metal_ref c) {
 	@autoreleasepool {
 		NSString *key = [NSString stringWithFormat:@"%d %d %zu %zu %zu %g", transA, transB, m, n, k, beta];
 		GorgoniaQueue *q = of(queue);
@@ -140,12 +148,21 @@ void metal_gemm(void *queue, int transA, int transB, size_t m, size_t n, size_t 
 				resultRows:m resultColumns:n interiorColumns:k alpha:1 beta:beta];
 			q->products[key] = p;
 		}
+		p.batchStart = 0;
+		p.batchSize = batch;
 		begin(q);
 		endEncoder(q);
-		[p encodeToCommandBuffer:q->commands
-			leftMatrix:(transA ? matrix(a, k, m) : matrix(a, m, k))
-			rightMatrix:(transB ? matrix(b, n, k) : matrix(b, k, n))
-			resultMatrix:matrix(c, m, n)];
+		if (batch == 1) {
+			[p encodeToCommandBuffer:q->commands
+				leftMatrix:(transA ? matrix(a, k, m) : matrix(a, m, k))
+				rightMatrix:(transB ? matrix(b, n, k) : matrix(b, k, n))
+				resultMatrix:matrix(c, m, n)];
+		} else {
+			[p encodeToCommandBuffer:q->commands
+				leftMatrix:(transA ? matrixBatched(a, k, m, batch) : matrixBatched(a, m, k, batch))
+				rightMatrix:(transB ? matrixBatched(b, n, k, batch) : matrixBatched(b, k, n, batch))
+				resultMatrix:matrixBatched(c, m, n, batch)];
+		}
 	}
 }
 

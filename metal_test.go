@@ -959,3 +959,90 @@ func TestMetal_visionTransformerZeroFallback(t *testing.T) {
 		require.Contains(t, []string{"gorgonia.reshapeOp", "gorgonia.sizeOp"}, op, "unexpected CPU fallback op %s", op)
 	}
 }
+
+// TestMetal_crossSizePoolReuse verifies that freeing a buffer and requesting a
+// slightly smaller buffer within 2x reuses the existing Metal allocation instead
+// of growing Allocated across multi-shape workloads.
+func TestMetal_crossSizePoolReuse(t *testing.T) {
+	m := newMetalMachine(t)
+	defer m.Close()
+	d := m.device.(*metalDevice)
+
+	// Allocate and free a 4 MiB float32 buffer (1M floats).
+	big, err := d.Alloc(1<<20, false)
+	require.NoError(t, err)
+	allocAfterBig := d.Allocated
+	d.Free(big)
+
+	// Request a smaller buffer within 2x (700k floats) -> must reuse big's allocation.
+	small, err := d.Alloc(700_000, false)
+	require.NoError(t, err)
+	require.Equal(t, allocAfterBig, d.Allocated, "expected cross-size-class pool reuse without new allocation")
+	require.Len(t, small, 700_000)
+	d.Free(small)
+}
+
+// TestMetal_im2colConvParity exercises general groups==1 convolutions that take
+// the im2col/col2im + MPS GEMM path (including non-unit stride, padding, and dilation).
+func TestMetal_im2colConvParity(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		inSh, fSh     []int
+		pad, str, dil []int
+	}{
+		{"3x3_s1_p1", []int{3, 32, 12, 16}, []int{48, 32, 3, 3}, []int{1, 1}, []int{1, 1}, []int{1, 1}},
+		{"3x3_s21_p1_d2", []int{2, 24, 15, 19}, []int{32, 24, 3, 3}, []int{2, 2}, []int{2, 1}, []int{2, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := func(m *EagerMachine, move bool) (Value, Value, Value, Value) {
+				x := NodeFromAny(m.Graph(), randomF32(1, tc.inSh...), RequiresGrad())
+				w := NodeFromAny(m.Graph(), randomF32(2, tc.fSh...), RequiresGrad())
+				b := NodeFromAny(m.Graph(), randomF32(3, tc.fSh[0]), RequiresGrad())
+				if move {
+					require.NoError(t, m.ToDevice(x, w, b))
+				}
+				y, err := GroupedConv2d(x, w, b, tc.pad, tc.str, tc.dil, 1)
+				require.NoError(t, err)
+				ct := NodeFromAny(m.Graph(), randomF32(9, y.Shape()...))
+				if move {
+					require.NoError(t, m.ToDevice(ct))
+				}
+				require.NoError(t, m.Backward(Must(Sum(Must(HadamardProd(y, ct))))))
+				gx, _ := x.Grad()
+				gw, _ := w.Grad()
+				gb, _ := b.Grad()
+				return y.Value(), gx, gw, gb
+			}
+			wy, wgx, wgw, wgb := run(NewEagerMachine(), false)
+			m := newMetalMachine(t)
+			defer m.Close()
+			gy, ggx, ggw, ggb := run(m, true)
+			requireNear(t, wy, gy, "y")
+			requireNear(t, wgx, ggx, "gx")
+			requireNear(t, wgw, ggw, "gw")
+			requireNear(t, wgb, ggb, "gb")
+		})
+	}
+}
+
+// TestMetal_backwardRangeGuardsOffsetView verifies that trackedBackwardRange
+// covers the full underlying buffer so an offset view into a backward buffer
+// prevents premature recycling.
+func TestMetal_backwardRangeGuardsOffsetView(t *testing.T) {
+	m := newMetalMachine(t)
+	defer m.Close()
+	d := m.device.(*metalDevice)
+
+	buf, err := d.Alloc(1024, true)
+	require.NoError(t, err)
+	d.trackBackward(buf)
+
+	full := tensor.New(tensor.WithShape(1024), tensor.WithBacking(buf))
+	offsetView := tensor.New(tensor.WithShape(512), tensor.WithBacking(buf[512:]))
+
+	start, end, ok := d.trackedBackwardRange(full)
+	require.True(t, ok)
+	vStart, vEnd := denseByteRange(offsetView)
+	require.True(t, vStart >= start && vEnd <= end, "offset view must fall within tracked backward range")
+	d.recycle()
+}

@@ -353,9 +353,13 @@ kernel void softmax(device const float *x [[buffer(0)]], device float *out [[buf
 	for (uint j = lane; j < c; j += 32) m = max(m, x[j]);
 	m = simd_max(m);
 	float sum = 0;
-	for (uint j = lane; j < c; j += 32) sum += exp(x[j] - m);
-	sum = simd_sum(sum);
-	for (uint j = lane; j < c; j += 32) out[j] = exp(x[j] - m) / sum;
+	for (uint j = lane; j < c; j += 32) {
+		float e = exp(x[j] - m);
+		out[j] = e;
+		sum += e;
+	}
+	float invSum = 1.0f / simd_sum(sum);
+	for (uint j = lane; j < c; j += 32) out[j] *= invSum;
 }
 
 kernel void log_softmax(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant Params &p [[buffer(2)]], ROW) {
@@ -646,16 +650,59 @@ kernel void patches_to_image(device const float *patches [[buffer(0)]], device f
 	out[id] = patches[((patch * c.ic + ch) * KH + y % KH) * KW + x % KW];
 }
 
-// Channel-last (BHWC) depthwise 2D convolution.
+// General im2col for groups == 1: builds [N*oH*oW, iC*kH*kW] matrix for MPS GEMM.
+kernel void im2col(device const float *im [[buffer(0)]], device float *cols [[buffer(1)]], constant Conv &c [[buffer(2)]],
+		uint id [[thread_position_in_grid]]) {
+	uint K = c.ic * KH * KW;
+	uint k = id % K, row = id / K;
+	uint kc = k % KW, kr = (k / KW) % KH, ch = k / (KH * KW);
+	uint ox = row % c.ow, oy = (row / c.ow) % c.oh, bi = row / (c.ow * c.oh);
+	int iy = int(oy * SH) - c.padH + int(kr) * c.dilationH;
+	int ix = int(ox * SW) - c.padW + int(kc) * c.dilationW;
+	if (iy < 0 || iy >= int(c.h) || ix < 0 || ix >= int(c.w)) {
+		cols[id] = 0.0f;
+		return;
+	}
+	cols[id] = im[((bi * c.ic + ch) * c.h + uint(iy)) * c.w + uint(ix)];
+}
+
+// General col2im (zero atomics): gathers [N*oH*oW, iC*kH*kW] gradient back into [N, iC, H, W].
+kernel void col2im(device const float *cols [[buffer(0)]], device float *out [[buffer(1)]], constant Conv &c [[buffer(2)]],
+		uint id [[thread_position_in_grid]]) {
+	uint x = id % c.w, t = id / c.w;
+	uint y = t % c.h; t /= c.h;
+	uint ch = t % c.ic, bi = t / c.ic;
+	uint K = c.ic * KH * KW;
+	uint chBase = ch * KH * KW;
+	float sum = 0.0f;
+	for (uint kr = 0; kr < KH; kr++) {
+		int oyNum = int(y) + c.padH - int(kr) * c.dilationH;
+		if (oyNum < 0 || uint(oyNum) % SH != 0) continue;
+		uint oy = uint(oyNum) / SH;
+		if (oy >= c.oh) continue;
+		uint rowBase = (bi * c.oh + oy) * c.ow;
+		uint kRow = chBase + kr * KW;
+		for (uint kc = 0; kc < KW; kc++) {
+			int oxNum = int(x) + c.padW - int(kc) * c.dilationW;
+			if (oxNum < 0 || uint(oxNum) % SW != 0) continue;
+			uint ox = uint(oxNum) / SW;
+			if (ox < c.ow) {
+				sum += cols[(rowBase + ox) * K + kRow + kc];
+			}
+		}
+	}
+	out[id] = sum;
+}
+
+// Channel-last (BHWC) depthwise 2D convolution specialized on KH, KW, SH, SW.
 // x: [N, H, W, C], filter: [C, 1, kH, kW], bias: [C], out: [N, oH, oW, C].
 // u[0..12] = {n, h, w, c, oh, ow, kh, kw, padH, padW, strideH, strideW, hasBias}.
 kernel void dwconv_bhwc(device const float *x [[buffer(0)]], device const float *filter [[buffer(1)]],
 		device const float *bias [[buffer(2)]], device float *out [[buffer(3)]],
 		constant Params &p [[buffer(4)]], uint id [[thread_position_in_grid]]) {
 	uint h = p.u[1], w = p.u[2], c = p.u[3], oh = p.u[4], ow = p.u[5];
-	uint kh = p.u[6], kw = p.u[7];
 	int padH = int(p.u[8]), padW = int(p.u[9]);
-	uint strH = p.u[10], strW = p.u[11], hasBias = p.u[12];
+	uint hasBias = p.u[12];
 
 	uint ch = id % c;
 	uint t = id / c;
@@ -664,17 +711,17 @@ kernel void dwconv_bhwc(device const float *x [[buffer(0)]], device const float 
 	uint oy = t % oh;
 	uint bi = t / oh;
 
-	int y0 = int(oy * strH) - padH;
-	int x0 = int(ox * strW) - padW;
+	int y0 = int(oy * SH) - padH;
+	int x0 = int(ox * SW) - padW;
 	device const float *xBatch = x + bi * h * w * c;
-	device const float *fCh = filter + ch * kh * kw;
+	device const float *fCh = filter + ch * KH * KW;
 	float sum = hasBias ? bias[ch] : 0.0f;
-	for (uint ky = 0; ky < kh; ky++) {
+	for (uint ky = 0; ky < KH; ky++) {
 		int iy = y0 + int(ky);
 		if (iy < 0 || iy >= int(h)) continue;
 		uint rowOff = uint(iy) * w * c + ch;
-		uint fRow = ky * kw;
-		for (uint kx = 0; kx < kw; kx++) {
+		uint fRow = ky * KW;
+		for (uint kx = 0; kx < KW; kx++) {
 			int ix = x0 + int(kx);
 			if (ix >= 0 && ix < int(w)) {
 				sum += xBatch[rowOff + uint(ix) * c] * fCh[fRow + kx];
@@ -682,4 +729,78 @@ kernel void dwconv_bhwc(device const float *x [[buffer(0)]], device const float 
 		}
 	}
 	out[id] = sum;
+}
+
+// Channel-last (BHWC) depthwise 2D conv input gradient specialized on KH, KW, SH, SW.
+// grad: [N, oH, oW, C], filter: [C, 1, kH, kW], out: [N, H, W, C].
+kernel void dwconv_bhwc_diff_input(device const float *grad [[buffer(0)]], device const float *filter [[buffer(1)]],
+		device float *out [[buffer(2)]], constant Params &p [[buffer(3)]], uint id [[thread_position_in_grid]]) {
+	uint h = p.u[1], w = p.u[2], c = p.u[3], oh = p.u[4], ow = p.u[5];
+	int padH = int(p.u[8]), padW = int(p.u[9]);
+
+	uint ch = id % c;
+	uint t = id / c;
+	uint ix = t % w;
+	t /= w;
+	uint iy = t % h;
+	uint bi = t / h;
+
+	device const float *gBatch = grad + bi * oh * ow * c;
+	device const float *fCh = filter + ch * KH * KW;
+	float sum = 0.0f;
+	for (uint ky = 0; ky < KH; ky++) {
+		int oyNum = int(iy) + padH - int(ky);
+		if (oyNum < 0 || (SH > 1 && uint(oyNum) % SH != 0)) continue;
+		uint oy = (SH == 1) ? uint(oyNum) : (uint(oyNum) / SH);
+		if (oy >= oh) continue;
+		uint gRow = oy * ow * c + ch;
+		uint fRow = ky * KW;
+		for (uint kx = 0; kx < KW; kx++) {
+			int oxNum = int(ix) + padW - int(kx);
+			if (oxNum < 0 || (SW > 1 && uint(oxNum) % SW != 0)) continue;
+			uint ox = (SW == 1) ? uint(oxNum) : (uint(oxNum) / SW);
+			if (ox < ow) {
+				sum += gBatch[gRow + ox * c] * fCh[fRow + kx];
+			}
+		}
+	}
+	out[id] = sum;
+}
+
+// Channel-last (BHWC) depthwise 2D conv filter gradient partitioned over N*oH.
+// Thread id puts ch innermost so SIMD lanes coalesce across BHWC channels.
+// x: [N, H, W, C], grad: [N, oH, oW, C], out: [parts, C, kH, kW].
+// u[13] = parts.
+kernel void dwconv_bhwc_diff_filter(device const float *x [[buffer(0)]], device const float *grad [[buffer(1)]],
+		device float *out [[buffer(2)]], constant Params &p [[buffer(3)]], uint id [[thread_position_in_grid]]) {
+	uint n = p.u[0], h = p.u[1], w = p.u[2], c = p.u[3], oh = p.u[4], ow = p.u[5];
+	int padH = int(p.u[8]), padW = int(p.u[9]);
+	uint parts = p.u[13];
+
+	uint kSize = KH * KW;
+	uint ch = id % c;
+	uint rem = id / c;
+	uint k = rem % kSize;
+	uint part = rem / kSize;
+	int offY = int(k / KW) - padH;
+	int offX = int(k % KW) - padW;
+
+	uint totalRows = n * oh;
+	uint rStart = uint((ulong(part) * ulong(totalRows)) / ulong(parts));
+	uint rEnd = uint((ulong(part + 1) * ulong(totalRows)) / ulong(parts));
+	float sum = 0.0f;
+	for (uint r = rStart; r < rEnd; r++) {
+		uint bi = r / oh, oy = r % oh;
+		int iy = int(oy * SH) + offY;
+		if (iy < 0 || iy >= int(h)) continue;
+		device const float *xRow = x + (bi * h + uint(iy)) * w * c + ch;
+		device const float *gRow = grad + (bi * oh + oy) * ow * c + ch;
+		for (uint ox = 0; ox < ow; ox++) {
+			int ix = int(ox * SW) + offX;
+			if (ix >= 0 && ix < int(w)) {
+				sum += xRow[uint(ix) * c] * gRow[ox * c];
+			}
+		}
+	}
+	out[(part * c + ch) * kSize + k] = sum;
 }

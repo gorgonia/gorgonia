@@ -31,7 +31,8 @@ const (
 	// how many operations are sent to the GPU at once. It can start with them while the next ones are being prepared
 	batchSize = 32
 	// how many bytes have to be handed out before it's worth collecting garbage
-	minGarbage = 512 << 20
+	minGarbage = 128 << 20
+	maxGarbage = 256 << 20
 )
 
 // Device is a queue of operations for the GPU, which are executed in order. Its methods must not be called by several goroutines at the
@@ -180,12 +181,16 @@ func (d *Device) Alloc(n int, cpu bool) ([]float32, error) {
 
 	size := sizeClass(maxInt(4*n, 1))
 	a := d.reuse(size, n, cpu)
-	if a == nil && d.handedOut > maxInt(minGarbage, d.Allocated/2) {
+	gcThreshold := minInt(maxInt(minGarbage, d.Allocated/4), maxGarbage)
+	if a == nil && d.handedOut > gcThreshold {
 		// Only the garbage collector knows which buffers aren't used anymore, and it doesn't know that they're worth looking for
 		runtime.GC()
 		d.handedOut = 0
-		for i := 0; i < 20 && a == nil; i++ {
-			time.Sleep(20 * time.Microsecond) // the finalizers run concurrently
+		for i := 0; i < 40 && a == nil; i++ {
+			runtime.Gosched()
+			if i >= 8 {
+				time.Sleep(50 * time.Microsecond) // let finalizers run concurrently
+			}
 			a = d.reuse(size, n, cpu)
 		}
 	}
@@ -234,16 +239,45 @@ func finalizer(device weak.Pointer[Device], q *queue, start uintptr, mtl unsafe.
 }
 
 // reuse returns memory of a free buffer, or nil if there is none.
+// It prefers an exact size-class match and otherwise picks the smallest
+// available buffer up to 2x the requested size so multi-shape workloads share
+// the same pool without re-allocating.
 func (d *Device) reuse(size, n int, cpu bool) []float32 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	free := d.free[size]
-	for i := len(free) - 1; i >= 0; i-- {
-		b := free[i]
-		if cpu && b.used > d.done {
-			continue // the GPU may still be reading it
+	if free := d.free[size]; len(free) > 0 {
+		for i := len(free) - 1; i >= 0; i-- {
+			b := free[i]
+			if cpu && b.used > d.done {
+				continue // the GPU may still be reading it
+			}
+			d.free[size] = append(free[:i], free[i+1:]...)
+			return b.handOut(b.mem, n)
 		}
-		d.free[size] = append(free[:i], free[i+1:]...)
+	}
+	maxSize := size * 2
+	bestSize := 0
+	bestIdx := -1
+	for sz, free := range d.free {
+		if sz <= size || sz > maxSize || len(free) == 0 {
+			continue
+		}
+		if bestSize != 0 && sz >= bestSize {
+			continue
+		}
+		for i := len(free) - 1; i >= 0; i-- {
+			if cpu && free[i].used > d.done {
+				continue
+			}
+			bestSize = sz
+			bestIdx = i
+			break
+		}
+	}
+	if bestIdx >= 0 {
+		free := d.free[bestSize]
+		b := free[bestIdx]
+		d.free[bestSize] = append(free[:bestIdx], free[bestIdx+1:]...)
 		return b.handOut(b.mem, n)
 	}
 	return nil
@@ -373,6 +407,19 @@ func (d *Device) run(kernel pipelineKey, p Params, x, y, z, group int, bufs [][]
 
 // Gemm queues c = a·b + beta·c, where a is m×k and b is k×n after they have been transposed.
 func (d *Device) Gemm(transA, transB bool, m, n, k int, a, b []float32, beta float32, c []float32) {
+	d.GemmBatched(1, transA, transB, m, n, k, a, b, beta, c)
+}
+
+// GemmBatched queues batch independent matrix multiplications c[i] = a[i]·b[i] + beta·c[i]
+// in a single MPSMatrixMultiplication dispatch.
+func (d *Device) GemmBatched(batch int, transA, transB bool, m, n, k int, a, b []float32, beta float32, c []float32) {
+	if batch <= 0 || m <= 0 || n <= 0 || k <= 0 ||
+		len(a) < batch*m*k || len(b) < batch*k*n || len(c) < batch*m*n {
+		if d.err == nil {
+			d.err = fmt.Errorf("metal: GemmBatched invalid dimensions batch=%d m=%d n=%d k=%d (lens %d,%d,%d)", batch, m, n, k, len(a), len(b), len(c))
+		}
+		return
+	}
 	toInt := func(b bool) C.int {
 		if b {
 			return 1
@@ -398,7 +445,7 @@ func (d *Device) Gemm(transA, transB bool, m, n, k int, a, b []float32, beta flo
 		}
 		return
 	}
-	C.metal_gemm(d.q.ptr, toInt(transA), toInt(transB), C.size_t(m), C.size_t(n), C.size_t(k), ra, rb, C.float(beta), rc)
+	C.metal_gemm_batched(d.q.ptr, C.size_t(batch), toInt(transA), toInt(transB), C.size_t(m), C.size_t(n), C.size_t(k), ra, rb, C.float(beta), rc)
 	d.countLocked()
 }
 
@@ -491,6 +538,13 @@ func (d *Device) Close() error {
 
 func maxInt(a, b int) int {
 	if a > b {
+		return a
+	}
+	return b
+}
+
+func minInt(a, b int) int {
+	if a < b {
 		return a
 	}
 	return b

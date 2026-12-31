@@ -5,6 +5,7 @@ package gorgonia
 import (
 	"fmt"
 	"math"
+	"unsafe"
 
 	"github.com/pkg/errors"
 	"gorgonia.org/gorgonia/internal/metal"
@@ -27,8 +28,9 @@ func NewMetalMachine(opts ...VMOpt) (*EagerMachine, error) {
 
 type metalDevice struct {
 	*metal.Device
-	used  [][]float32    // results of the current call to Backward
-	onCPU map[string]int // how often each type of op was executed by the CPU instead
+	used    [][]float32     // results of the current call to Backward
+	usedIdx map[uintptr]int // pointer -> index in used for O(1) immediate release during Backward
+	onCPU   map[string]int  // how often each type of op was executed by the CPU instead
 }
 
 func (d *metalDevice) sync() error    { return d.Sync() }
@@ -46,10 +48,55 @@ func (d *metalDevice) close() error {
 
 func (d *metalDevice) recycle() {
 	for i, a := range d.used {
-		d.Free(a)
-		d.used[i] = nil
+		if a != nil {
+			d.Free(a)
+			d.used[i] = nil
+		}
 	}
 	d.used = d.used[:0]
+	clear(d.usedIdx)
+}
+
+func (d *metalDevice) trackBackward(a []float32) {
+	if len(a) == 0 {
+		return
+	}
+	if d.usedIdx == nil {
+		d.usedIdx = make(map[uintptr]int)
+	}
+	p := uintptr(unsafe.Pointer(unsafe.SliceData(a)))
+	d.usedIdx[p] = len(d.used)
+	d.used = append(d.used, a)
+}
+
+func (d *metalDevice) trackedBackwardRange(v Value) (start, end uintptr, ok bool) {
+	t, isDense := v.(*tensor.Dense)
+	if !isDense || t.Dtype() != tensor.Float32 || t.Size() == 0 {
+		return 0, 0, false
+	}
+	p := uintptr(unsafe.Pointer(unsafe.SliceData(t.Float32s())))
+	idx, found := d.usedIdx[p]
+	if !found || d.used[idx] == nil {
+		return 0, 0, false
+	}
+	return p, p + uintptr(len(d.used[idx]))*4, true
+}
+
+func (d *metalDevice) freeBackward(v Value) {
+	t, ok := v.(*tensor.Dense)
+	if !ok || t.Dtype() != tensor.Float32 || t.Size() == 0 {
+		return
+	}
+	p := uintptr(unsafe.Pointer(unsafe.SliceData(t.Float32s())))
+	idx, ok := d.usedIdx[p]
+	if !ok {
+		return
+	}
+	delete(d.usedIdx, p)
+	if a := d.used[idx]; a != nil {
+		d.Free(a)
+		d.used[idx] = nil
+	}
 }
 
 func (d *metalDevice) move(v Value) (Value, error) {
@@ -112,7 +159,7 @@ func (d *metalDevice) do(n *Node, inputs []Value, inBackward bool) (Value, error
 		return nil, k.err
 	}
 	if inBackward {
-		d.used = append(d.used, k.out)
+		d.trackBackward(k.out)
 	}
 	return tensor.New(tensor.WithShape(n.shape.Clone()...), tensor.WithBacking(k.out)), nil
 }
@@ -237,7 +284,7 @@ func (d *metalDevice) crossEntropyDiff(op crossEntropyDiffOp, inputs []Value, in
 		return nil, false, err
 	}
 	if inBackward {
-		d.used = append(d.used, out)
+		d.trackBackward(out)
 	}
 	return tensor.New(tensor.WithShape(n, c), tensor.WithBacking(out)), true, nil
 }
@@ -303,7 +350,7 @@ func (d *metalDevice) embedding(op embeddingOp, inputs []Value, inBackward bool)
 		return nil, false, err
 	}
 	if inBackward {
-		d.used = append(d.used, out)
+		d.trackBackward(out)
 	}
 	outShape := make(tensor.Shape, it.Shape().Dims()+1)
 	copy(outShape, it.Shape())
@@ -400,7 +447,7 @@ func (d *metalDevice) embeddingDiff(op embeddingDiffOp, inputs []Value, inBackwa
 		return nil, false, err
 	}
 	if inBackward {
-		d.used = append(d.used, out)
+		d.trackBackward(out)
 	}
 	return tensor.New(tensor.WithShape(op.vocab, op.dim), tensor.WithBacking(out)), true, nil
 }
@@ -868,7 +915,11 @@ func (k *metalKernel) run(op Op) bool {
 			uint32(op.stride[0]), uint32(op.stride[1]),
 			hasBias,
 		}
-		k.d.Run("dwconv_bhwc", p, size, 1, 1, k.a[0], k.a[1], bias, k.out)
+		consts := metal.Constants{uint32(fSh[2]), uint32(fSh[3]), uint32(op.stride[0]), uint32(op.stride[1])}
+		k.d.RunFor("dwconv_bhwc", consts, p, size, k.a[0], k.a[1], bias, k.out)
+
+	case dwConv2dBHWCDiffOp:
+		return k.dwConvBHWCDiff(op)
 
 	case linearOp:
 		if !k.start() {
@@ -902,6 +953,9 @@ func (k *metalKernel) run(op Op) bool {
 		c := op.sizes(k.in[0].Shape(), k.in[1].Shape())
 		if c.patches() {
 			return k.convPatches(c)
+		}
+		if c.useIm2Col() {
+			return k.convIm2Col(c)
 		}
 		bias := k.a[1] // not used without a bias, but there has to be a buffer
 		if op.bias {
@@ -1198,14 +1252,7 @@ func (k *metalKernel) linAlg(op linAlgBinOp) bool {
 			return false
 		}
 		batch := tensor.ProdInts(outer)
-		strideA, strideB, strideOut := ma*ka, ka*nb, ma*nb
-		for bi := 0; bi < batch; bi++ {
-			k.d.Gemm(op.transA, op.transB, ma, nb, ka,
-				k.a[0][bi*strideA:(bi+1)*strideA],
-				k.a[1][bi*strideB:(bi+1)*strideB],
-				0,
-				k.out[bi*strideOut:(bi+1)*strideOut])
-		}
+		k.d.GemmBatched(batch, op.transA, op.transB, ma, nb, ka, k.a[0], k.a[1], 0, k.out)
 		return k.err == nil
 	}
 	return false
@@ -1365,6 +1412,9 @@ func (k *metalKernel) convDiff(op conv2dDiffOp) bool {
 	if c.patches() {
 		return k.convPatchesDiff(c, op.wrt)
 	}
+	if c.useIm2Col() {
+		return k.convIm2ColDiff(c, op.wrt)
+	}
 	if op.wrt == 0 {
 		k.d.RunFor("conv_diff_image", c.metalConstants(), c.metalParams(1), len(k.out), k.a[0], k.a[1], k.out)
 		return true
@@ -1389,6 +1439,175 @@ func (k *metalKernel) convDiff(op conv2dDiffOp) bool {
 // patches returns whether the convolution is a product of matrices: the patches of the image don't overlap, and have no gaps between them.
 func (c convSizes) patches() bool {
 	return c.groups == 1 && c.pad == [2]int{0, 0} && c.dilation == [2]int{1, 1} && c.stride == [2]int{c.kh, c.kw}
+}
+
+// im2colChunkElems caps temporary im2col scratch per batch chunk (~64 MB of float32).
+// Single samples requiring up to im2colSingleMaxElems (~256 MB) still use im2col.
+const (
+	im2colChunkElems     = 16 << 20
+	im2colSingleMaxElems = 64 << 20
+)
+
+// useIm2Col reports whether a general groups==1 convolution should run via
+// chunked im2col + MPS GEMM instead of the scalar direct kernel.
+func (c convSizes) useIm2Col() bool {
+	if c.groups != 1 {
+		return false
+	}
+	kDim := c.ic * c.kh * c.kw
+	if kDim < 16 && c.oc < 16 {
+		return false
+	}
+	perSample := int64(c.oh) * int64(c.ow) * int64(kDim)
+	return perSample > 0 && perSample <= im2colSingleMaxElems
+}
+
+func (c convSizes) im2ColChunkSize() int {
+	perSample := int64(c.oh) * int64(c.ow) * int64(c.ic*c.kh*c.kw)
+	chunkN := int(im2colChunkElems / perSample)
+	if chunkN < 1 {
+		chunkN = 1
+	}
+	if chunkN > c.n {
+		chunkN = c.n
+	}
+	return chunkN
+}
+
+func (k *metalKernel) convIm2Col(c convSizes) bool {
+	chunkN := c.im2ColChunkSize()
+	kDim := c.ic * c.kh * c.kw
+	area := c.oh * c.ow
+	maxM := chunkN * area
+	cols, rows := k.temp(maxM*kDim), k.temp(maxM*c.oc)
+	if k.err != nil {
+		return false
+	}
+	inSample := c.ic * c.h * c.w
+	outSample := c.oc * area
+	consts := c.metalConstants()
+	for bi := 0; bi < c.n; bi += chunkN {
+		cn := minInt(chunkN, c.n-bi)
+		sub := c
+		sub.n = cn
+		m := cn * area
+		imSlice := k.a[0][bi*inSample : (bi+cn)*inSample]
+		outSlice := k.out[bi*outSample : (bi+cn)*outSample]
+		cBuf := cols[:m*kDim]
+		rBuf := rows[:m*c.oc]
+
+		k.d.RunFor("im2col", consts, sub.metalParams(1), m*kDim, imSlice, cBuf)
+		k.d.Gemm(false, true, m, c.oc, kDim, cBuf, k.a[1], 0, rBuf)
+		if c.bias {
+			k.d.Run("add_row", metal.Params{U: [20]uint32{uint32(c.oc)}}, c.oc, m, 1, rBuf, k.a[2])
+		}
+		k.d.Run("transpose", metal.Params{U: [20]uint32{uint32(area * c.oc), 1, uint32(c.ow * c.oc), uint32(c.oc),
+			uint32(cn), uint32(c.oc), uint32(c.oh), uint32(c.ow)}}, m*c.oc, 1, 1, rBuf, outSlice)
+	}
+	return k.err == nil
+}
+
+func (k *metalKernel) convIm2ColDiff(c convSizes, wrt int) bool {
+	chunkN := c.im2ColChunkSize()
+	kDim := c.ic * c.kh * c.kw
+	area := c.oh * c.ow
+	maxM := chunkN * area
+	cols, rows := k.temp(maxM*kDim), k.temp(maxM*c.oc)
+	if k.err != nil {
+		return false
+	}
+	inSample := c.ic * c.h * c.w
+	gradSample := c.oc * area
+	consts := c.metalConstants()
+	for bi := 0; bi < c.n; bi += chunkN {
+		cn := minInt(chunkN, c.n-bi)
+		sub := c
+		sub.n = cn
+		m := cn * area
+		gradSlice := k.a[1][bi*gradSample : (bi+cn)*gradSample]
+		cBuf := cols[:m*kDim]
+		rBuf := rows[:m*c.oc]
+
+		k.d.Run("transpose", metal.Params{U: [20]uint32{uint32(area * c.oc), uint32(c.ow), 1, uint32(area),
+			uint32(cn), uint32(c.oh), uint32(c.ow), uint32(c.oc)}}, m*c.oc, 1, 1, gradSlice, rBuf)
+		if wrt == 0 {
+			outSlice := k.out[bi*inSample : (bi+cn)*inSample]
+			k.d.Gemm(false, false, m, kDim, c.oc, rBuf, k.a[0], 0, cBuf)
+			k.d.RunFor("col2im", consts, sub.metalParams(1), len(outSlice), cBuf, outSlice)
+		} else {
+			imSlice := k.a[0][bi*inSample : (bi+cn)*inSample]
+			k.d.RunFor("im2col", consts, sub.metalParams(1), m*kDim, imSlice, cBuf)
+			var beta float32
+			if bi > 0 {
+				beta = 1.0
+			}
+			k.d.Gemm(true, false, c.oc, kDim, m, rBuf, cBuf, beta, k.out)
+		}
+	}
+	return k.err == nil
+}
+
+func (k *metalKernel) dwConvBHWCDiff(op dwConv2dBHWCDiffOp) bool {
+	if !k.start() {
+		return false
+	}
+	switch op.wrt {
+	case 2: // bias [C] from grad [N, oH, oW, C]
+		gSh := k.in[0].Shape()
+		if gSh.Dims() != 4 {
+			return false
+		}
+		k.sumRows(k.a[0], k.out, gSh[0]*gSh[1]*gSh[2])
+		return k.err == nil
+
+	case 0: // input [N, H, W, C] from grad [N, oH, oW, C] and filter [C, 1, kH, kW]
+		gSh, fSh := k.in[0].Shape(), k.in[1].Shape()
+		if gSh.Dims() != 4 || fSh.Dims() != 4 {
+			return false
+		}
+		var p metal.Params
+		p.U = [20]uint32{
+			uint32(op.shape[0]), uint32(op.shape[1]), uint32(op.shape[2]), uint32(op.shape[3]),
+			uint32(gSh[1]), uint32(gSh[2]),
+			uint32(fSh[2]), uint32(fSh[3]),
+			uint32(op.pad[0]), uint32(op.pad[1]),
+			uint32(op.stride[0]), uint32(op.stride[1]),
+		}
+		consts := metal.Constants{uint32(fSh[2]), uint32(fSh[3]), uint32(op.stride[0]), uint32(op.stride[1])}
+		k.d.RunFor("dwconv_bhwc_diff_input", consts, p, len(k.out), k.a[0], k.a[1], k.out)
+		return k.err == nil
+
+	case 1: // filter [C, 1, kH, kW] from x [N, H, W, C] and grad [N, oH, oW, C]
+		xSh, gSh := k.in[0].Shape(), k.in[1].Shape()
+		if xSh.Dims() != 4 || gSh.Dims() != 4 {
+			return false
+		}
+		size := len(k.out)
+		parts := maxInt(1, minInt(xSh[0]*gSh[1]/4, 1<<20/maxInt(1, size)))
+		out := k.out
+		if parts > 1 {
+			out = k.temp(parts * size)
+			if k.err != nil {
+				return false
+			}
+		}
+		var p metal.Params
+		p.U = [20]uint32{
+			uint32(xSh[0]), uint32(xSh[1]), uint32(xSh[2]), uint32(xSh[3]),
+			uint32(gSh[1]), uint32(gSh[2]),
+			uint32(op.shape[2]), uint32(op.shape[3]),
+			uint32(op.pad[0]), uint32(op.pad[1]),
+			uint32(op.stride[0]), uint32(op.stride[1]),
+			0, uint32(parts),
+		}
+		consts := metal.Constants{uint32(op.shape[2]), uint32(op.shape[3]), uint32(op.stride[0]), uint32(op.stride[1])}
+		k.d.RunFor("dwconv_bhwc_diff_filter", consts, p, parts*size, k.a[0], k.a[1], out)
+		if parts > 1 {
+			k.sumRows(out, k.out, parts)
+		}
+		return k.err == nil
+	}
+	return false
 }
 
 // convPatches multiplies the patches (rows of ic·kh·kw elements) with the filter, which yields rows of oc elements.
@@ -1430,10 +1649,11 @@ func (k *metalKernel) convPatchesDiff(c convSizes, wrt int) bool {
 }
 
 var (
-	_ eagerDevice     = &metalDevice{}
-	_ gradAccumulator = &metalDevice{}
-	_ adamwDevice     = &metalDevice{}
-	_ gradClipper     = &metalDevice{}
+	_ eagerDevice      = &metalDevice{}
+	_ gradAccumulator  = &metalDevice{}
+	_ adamwDevice      = &metalDevice{}
+	_ gradClipper      = &metalDevice{}
+	_ backwardRecycler = &metalDevice{}
 )
 
 // MetalStats describes what a machine from NewMetalMachine did, to find out why it's slow. It needs the build tag metal.

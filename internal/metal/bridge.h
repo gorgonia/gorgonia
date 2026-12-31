@@ -21,8 +21,8 @@ void metal_queue_free(void *queue);
 int metal_pipeline(void *queue, const char *name, const uint32_t *constants, int n);
 // Runs a kernel for each point of the grid. If group is not 0, the grid is one of thread groups of that size instead.
 void metal_dispatch(void *queue, int pipeline, const metal_ref *refs, int n, const void *params, size_t size, size_t x, size_t y, size_t z, size_t group);
-// c = op(a)·op(b) + beta·c
-void metal_gemm(void *queue, int transA, int transB, size_t m, size_t n, size_t k, metal_ref a, metal_ref b, float beta, metal_ref c);
+// c = op(a)·op(b) + beta·c for batch independent matrices
+void metal_gemm_batched(void *queue, size_t batch, int transA, int transB, size_t m, size_t n, size_t k, metal_ref a, metal_ref b, float beta, metal_ref c);
 void metal_commit(void *queue);
 char *metal_wait(void *queue);
 // Releases cached MPS objects (e.g. matrix multiplication kernels) on the queue.

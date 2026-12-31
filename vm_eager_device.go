@@ -43,6 +43,13 @@ type gradClipper interface {
 	clipGradNorm(grads []*tensor.Dense, maxNorm float64) (totalNorm float64, handled bool, err error)
 }
 
+// backwardRecycler is optionally implemented by an eagerDevice to immediately
+// reclaim intermediate backward buffers whose gradient nodes are no longer live.
+type backwardRecycler interface {
+	trackedBackwardRange(v Value) (start, end uintptr, ok bool)
+	freeBackward(v Value)
+}
+
 // Sync waits until all queued operations on the machine's device have finished, and returns any error from the device.
 // It is a no-op on the CPU.
 func (m *EagerMachine) Sync() error {
