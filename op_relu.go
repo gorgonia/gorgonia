@@ -163,7 +163,7 @@ func (op reluOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 			x := in[0].Float32s()
 			opPar(op.serial)(len(x), 65536, func(from, to int) { simd.ReLU(out[from:to], x[from:to]) })
 		},
-		func(out []float64, in []*tensor.Dense) { reluForward(out, in[0].Float64s()) })
+		func(out []float64, in []*tensor.Dense) { reluForwardPar(opPar(op.serial), out, in[0].Float64s()) })
 }
 
 func (op reluOp) ownsResult()               {}
@@ -334,7 +334,11 @@ func (op reluDiffOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) er
 }
 
 func reluForward[T float](out, x []T) {
-	parallelFor(len(x), 8192, func(from, to int) {
+	reluForwardPar(parallelFor, out, x)
+}
+
+func reluForwardPar[T float](par func(int, int, func(int, int)), out, x []T) {
+	par(len(x), 8192, func(from, to int) {
 		o, s := out[from:to], x[from:to]
 		for i, v := range s {
 			if v < 0 {

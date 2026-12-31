@@ -67,10 +67,11 @@ type EagerMachine struct {
 	// active NoGrad scope so Release never recycles caller-owned inputs or
 	// weights, and aliasCount tracks shared view pointers so Release never
 	// recycles a slice still referenced by a sibling view node.
-	freeF32    map[int][][]float32
-	freeF64    map[int][][]float64
-	owned      map[uintptr]struct{}
-	aliasCount map[uintptr]int
+	freeF32     map[int][][]float32
+	freeF64     map[int][][]float64
+	owned       map[uintptr]struct{}
+	aliasCount  map[uintptr]int
+	hasReleased bool
 }
 
 // NewEagerMachine creates a VM that executes operations as they are applied. Nodes have to be created in the graph returned by Graph().
@@ -104,6 +105,7 @@ func (m *EagerMachine) Reset() {
 	m.freeF64 = nil
 	m.owned = nil
 	m.aliasCount = nil
+	m.hasReleased = false
 }
 
 // Close does the same as Reset: the machine holds no external resources. It exists to satisfy the VM interface.
@@ -401,13 +403,18 @@ func (m *EagerMachine) exec(n *Node) error {
 
 	if outStart, _ := denseByteRange(v); outStart != 0 {
 		aliased := false
-		for _, in := range inputs {
+		for i, in := range inputs {
 			inStart, inEnd := denseByteRange(in)
 			if inStart == 0 {
 				continue
 			}
 			if inStart == outStart {
 				aliased = true
+				if n.origBuf == nil && i < len(n.children) && n.children[i] != nil {
+					// Preserve full backing capacity on zero-copy views so releasing
+					// the parent before the view does not shrink the pooled slice.
+					n.origBuf = n.children[i].origBuf
+				}
 				if m.aliasCount == nil {
 					m.aliasCount = make(map[uintptr]int)
 				}
@@ -535,9 +542,10 @@ func (m *EagerMachine) Release(nodes ...*Node) {
 			if len(s) == 0 {
 				continue
 			}
-			if o, ok := orig.([]float32); ok && cap(o) > cap(s) {
+			if o, ok := orig.([]float32); ok && len(o) > 0 && &o[0] == &s[0] && cap(o) > cap(s) {
 				s = o
 			}
+			m.hasReleased = true
 			m.returnNoGradF32(s)
 			n.boundTo = nil
 		case tensor.Float64:
@@ -545,9 +553,10 @@ func (m *EagerMachine) Release(nodes ...*Node) {
 			if len(s) == 0 {
 				continue
 			}
-			if o, ok := orig.([]float64); ok && cap(o) > cap(s) {
+			if o, ok := orig.([]float64); ok && len(o) > 0 && &o[0] == &s[0] && cap(o) > cap(s) {
 				s = o
 			}
+			m.hasReleased = true
 			m.returnNoGradF64(s)
 			n.boundTo = nil
 		}
@@ -581,9 +590,10 @@ func (m *EagerMachine) returnNoGradF64(s []float64) {
 }
 
 // maxPow2PreallocElems caps power-of-2 capacity rounding for NoGrad buffer
-// allocations so medium/small intermediates achieve 100% bucket-hit reuse
-// without inflating RSS on giant feature maps.
-const maxPow2PreallocElems = 1 << 22 // 16 MB for float32
+// allocations (active once the machine has seen at least one Release) so
+// varying medium/small shapes reuse pooled buffers without inflating RSS on
+// giant feature maps or non-releasing callers.
+const maxPow2PreallocElems = 1 << 22 // 16 MB for float32, 32 MB for float64
 
 func (m *EagerMachine) borrowOrAllocNoGrad(dt tensor.Dtype, shape tensor.Shape) (Value, any) {
 	need := shape.TotalSize()
@@ -611,7 +621,7 @@ func (m *EagerMachine) borrowOrAllocNoGrad(dt tensor.Dtype, shape tensor.Shape) 
 				}
 			}
 		}
-		if need > maxPow2PreallocElems {
+		if !m.hasReleased || need > maxPow2PreallocElems {
 			return nil, nil
 		}
 		capN := 1 << b
@@ -643,7 +653,7 @@ func (m *EagerMachine) borrowOrAllocNoGrad(dt tensor.Dtype, shape tensor.Shape) 
 				}
 			}
 		}
-		if need > maxPow2PreallocElems {
+		if !m.hasReleased || need > maxPow2PreallocElems {
 			return nil, nil
 		}
 		capN := 1 << b

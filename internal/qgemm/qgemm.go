@@ -510,7 +510,7 @@ func gemmPackedImpl(pw *PackedWeights, b []int8, ldb int, transB bool, bScale fl
 			}
 		}
 		gemvProcs := 1
-		if !serial && m*k >= 1<<19 {
+		if !serial && m*k >= 1<<21 {
 			gemvProcs = runtime.GOMAXPROCS(0)
 		}
 		if gemvProcs <= 1 || mTiles <= 4 {

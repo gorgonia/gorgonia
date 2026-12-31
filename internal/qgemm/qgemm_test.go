@@ -148,6 +148,8 @@ func TestGemvParity(t *testing.T) {
 		{1024, 1024, true, true, true, true, false, false},
 		{1024, 1024, true, true, true, false, false, true},
 		{1024, 1024, true, false, false, true, false, false},
+		{2048, 1024, true, true, true, true, false, true},
+		{2048, 1024, true, false, false, true, false, false},
 	}
 
 	for _, mode := range modes {

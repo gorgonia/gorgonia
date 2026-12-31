@@ -118,6 +118,7 @@ func Unbind(nodes ...*Node) {
 	for _, n := range nodes {
 		if n != nil {
 			n.boundTo = nil
+			n.origBuf = nil
 		}
 	}
 }
