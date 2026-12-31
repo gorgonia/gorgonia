@@ -1,3 +1,7 @@
+//go:build !cuda
+
+// With CUDA, the graphs in the output are different.
+
 package gorgonia_test
 
 import (

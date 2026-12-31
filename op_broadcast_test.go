@@ -138,6 +138,9 @@ func runBroadcast(fn broadcastFn, machine string, a, b *tensor.Dense, left, righ
 }
 
 func TestBroadcastBinOp(t *testing.T) {
+	if CUDA {
+		t.Skip("broadcastOp isn't used with CUDA")
+	}
 	r := rand.New(rand.NewSource(1))
 	for _, fn := range broadcastFns {
 		for _, s := range broadcastShapes {
@@ -162,6 +165,9 @@ func TestBroadcastBinOp(t *testing.T) {
 
 // No copies are made for these operations, and the others still work with them.
 func TestBroadcastBinOpGraph(t *testing.T) {
+	if CUDA {
+		t.Skip("broadcastOp isn't used with CUDA")
+	}
 	count := func(z *Node) (ops, repeats int) {
 		for _, n := range z.g.AllNodes() {
 			switch n.op.(type) {
@@ -270,6 +276,9 @@ func TestBroadcastOpLayouts(t *testing.T) {
 
 // The values can have a shape, a mask or a representation that is different from the usual one of their nodes.
 func TestBroadcastBinOpValues(t *testing.T) {
+	if CUDA {
+		t.Skip("broadcastOp isn't used with CUDA")
+	}
 	r := rand.New(rand.NewSource(1))
 	masked := func(shape ...int) *tensor.Dense {
 		v := broadcastValue(Float64, r, shape)
@@ -425,6 +434,9 @@ func TestBroadcastLogSoftmax(t *testing.T) {
 
 // A node of shape (1) or (1, 1) can have a scalar as its value.
 func TestBroadcastBinOpScalarValue(t *testing.T) {
+	if CUDA {
+		t.Skip("broadcastOp isn't used with CUDA")
+	}
 	for _, fn := range broadcastFns {
 		for _, tc := range []struct {
 			shape, one tensor.Shape
