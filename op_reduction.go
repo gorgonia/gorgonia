@@ -200,7 +200,7 @@ func lastAxes(d int, along []int) (before int, ok bool) {
 }
 
 // isPlainFloat32s reports whether t has at least one element, and is made up of consecutive float32s in row-major order, without a mask,
-// that one of the standard engines works with.
+// that one of the standard engines works with and that Go can access.
 func isPlainFloat32s(t *tensor.Dense) bool {
 	switch t.Engine().(type) {
 	case tensor.StdEng, tensor.Float32Engine, StandardEngine:
@@ -208,7 +208,8 @@ func isPlainFloat32s(t *tensor.Dense) bool {
 		return false
 	}
 	o := t.DataOrder()
-	return t.Dtype() == tensor.Float32 && t.Shape().TotalSize() > 0 && !t.IsMasked() && !t.RequiresIterator() && o.IsRowMajor() && o.IsContiguous()
+	return t.Dtype() == tensor.Float32 && t.IsNativelyAccessible() && t.Shape().TotalSize() > 0 && !t.IsMasked() &&
+		!t.RequiresIterator() && o.IsRowMajor() && o.IsContiguous()
 }
 
 func (op maxOp) ReturnsPtr() bool     { return false }
