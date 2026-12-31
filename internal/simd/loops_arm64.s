@@ -242,9 +242,12 @@ GLOBL geluConst<>(SB), RODATA|NOPTR, $72
 // r = y - n·log(2) is the argument of exp without its power of two, exp(r) is the series up to r⁶/720, and 2ⁿ is multiplied
 // by adding n to the exponent of the float.
 //
-// NORMAL computes V7 = Φ(V0) and V4 = exp(-V0²/2)
+// NORMAL computes V7 = Φ(V0) and V4 = exp(-V0²/2). The division is at the start, because it takes long, and exp doesn't need it.
 #define NORMAL \
 	FABS(0, 1); \
+	VORR   V16.B16, V16.B16, V10.B16; \
+	FMLA(17, 1, 10); \
+	FDIV(10, 16, 1); \
 	FMUL(0, 0, 2); \
 	FMUL(23, 2, 2); \
 	FMAX(24, 2, 2); \
@@ -267,18 +270,15 @@ GLOBL geluConst<>(SB), RODATA|NOPTR, $72
 	FCVTNS(3, 3); \
 	VSHL   $23, V3.S4, V3.S4; \
 	VADD   V3.S4, V5.S4, V4.S4; \
-	VORR   V16.B16, V16.B16, V5.B16; \
-	FMLA(17, 1, 5); \
-	FDIV(5, 16, 5); \
 	VORR   V21.B16, V21.B16, V6.B16; \
-	FMLA(5, 22, 6); \
+	FMLA(1, 22, 6); \
 	VORR   V20.B16, V20.B16, V7.B16; \
-	FMLA(5, 6, 7); \
+	FMLA(1, 6, 7); \
 	VORR   V19.B16, V19.B16, V6.B16; \
-	FMLA(5, 7, 6); \
+	FMLA(1, 7, 6); \
 	VORR   V18.B16, V18.B16, V7.B16; \
-	FMLA(5, 6, 7); \
-	FMUL(5, 7, 7); \
+	FMLA(1, 6, 7); \
+	FMUL(1, 7, 7); \
 	FMUL(4, 7, 6); \
 	FSUB(6, 16, 5); \
 	SIGN(0, 7); \
