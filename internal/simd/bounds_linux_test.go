@@ -47,6 +47,7 @@ func TestBounds(t *testing.T) {
 		}
 		for n := 1; n < 70; n++ {
 			x, y, g, out := slice(n), slice(n), slice(n), slice(n)
+			testBinary(t, r, slice, n)
 			GELU(out, x)
 			for i, v := range x {
 				check("GELU", out[i], float64(v)*math.Erfc(-float64(v)/math.Sqrt2)/2, 1e-6)

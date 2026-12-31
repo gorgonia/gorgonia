@@ -210,18 +210,18 @@ func logSoftmaxStabilization(a *Node) (retVal *Node, err error) {
 	case *softmaxOp:
 		op.isLog = true
 		return a, nil
-	case elemBinOp:
-		if op.ʘBinaryOperator.binOpType() == mulOpType {
+	case elemBinOp, broadcastOp:
+		if add, fstRepeats, sndRepeats := addInsteadOfMul(op); add != nil {
 			fst := a.children[0]
 			snd := a.children[1]
 
 			var hasSm bool
 			var smop1, smop2 *softmaxOp
-			if smop, ok := fst.op.(*softmaxOp); ok {
+			if smop, ok := fst.op.(*softmaxOp); ok && !fstRepeats {
 				hasSm = true
 				smop1 = smop
 			}
-			if smop, ok := snd.op.(*softmaxOp); ok {
+			if smop, ok := snd.op.(*softmaxOp); ok && !sndRepeats {
 				hasSm = true
 				smop2 = smop
 			}
@@ -232,13 +232,13 @@ func logSoftmaxStabilization(a *Node) (retVal *Node, err error) {
 				case smop1 != nil && smop2 == nil:
 					smop1.isLog = true
 					newFst = fst
-					if newSnd, err = Log(snd); err != nil {
+					if newSnd, err = logOf(snd, sndRepeats); err != nil {
 						return nil, err
 					}
 				case smop1 == nil && smop2 != nil:
 					smop2.isLog = true
 					newSnd = snd
-					if newFst, err = Log(fst); err != nil {
+					if newFst, err = logOf(fst, fstRepeats); err != nil {
 						return nil, err
 					}
 				case smop1 != nil && smop2 != nil:
@@ -254,13 +254,40 @@ func logSoftmaxStabilization(a *Node) (retVal *Node, err error) {
 				// g.removeAllEdgesFrom(a) // remove all references
 				// g.RemoveNode(a)
 				// returnNode(a) // send it back to the pool, since it is literally useless now
-				return Add(newFst, newSnd)
+				return add(newFst, newSnd)
 			}
 
 		}
 	}
 	return a, noStabilizationErr{}
 
+}
+
+// logOf returns the log of n. If its elements are repeated by the op that uses it, the log isn't stabilized, because that can change or remove
+// n, which other nodes can still use.
+func logOf(n *Node, repeats bool) (*Node, error) {
+	if repeats {
+		return ApplyOp(newElemUnaryOp(lnOpType, n), n)
+	}
+	return Log(n)
+}
+
+// addInsteadOfMul returns the function that adds operands like op multiplies them, or nil if op is another operation. It also reports
+// which operands have elements that are repeated.
+func addInsteadOfMul(op Op) (add func(a, b *Node) (*Node, error), fstRepeats, sndRepeats bool) {
+	switch op := op.(type) {
+	case elemBinOp:
+		if op.ʘBinaryOperator.binOpType() == mulOpType {
+			return Add, false, false
+		}
+	case broadcastOp:
+		if op.ot == mulOpType {
+			on := op.pattern.on()
+			op.ot = addOpType
+			return func(a, b *Node) (*Node, error) { return ApplyOp(op, a, b) }, len(on[0]) > 0, len(on[1]) > 0
+		}
+	}
+	return nil, false, false
 }
 
 /* Graph Optimizations */
