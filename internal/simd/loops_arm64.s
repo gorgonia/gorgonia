@@ -1410,3 +1410,240 @@ siludiff_loop:
 	SUBS $4, R0
 	BNE  siludiff_loop
 	RET
+
+// BINARY computes rows of n elements, of which each is OP of an element of a and one of b. V in the name is an operand with n elements for a row, and N
+// one with a single number for it. After a row, R3 and R5 are added to the pointers to the operands. R8 is n for the rest of a row.
+// OP works on more elements than there are for the last ones. The others are 0, and are not stored.
+#define BINARYVV(OP) \
+row: \
+	MOVD R7, R8 \
+	SUBS $16, R8 \
+	BLT tail4 \
+loop16: \
+	VLD1.P 64(R2), [V0.S4, V1.S4, V2.S4, V3.S4] \
+	VLD1.P 64(R4), [V4.S4, V5.S4, V6.S4, V7.S4] \
+	OP(4, 0, 0) \
+	OP(5, 1, 1) \
+	OP(6, 2, 2) \
+	OP(7, 3, 3) \
+	VST1.P [V0.S4, V1.S4, V2.S4, V3.S4], 64(R1) \
+	SUBS $16, R8 \
+	BGE loop16 \
+tail4: \
+	ADDS $12, R8 \
+	BLT tail1 \
+loop4: \
+	VLD1.P 16(R2), [V0.S4] \
+	VLD1.P 16(R4), [V4.S4] \
+	OP(4, 0, 0) \
+	VST1.P [V0.S4], 16(R1) \
+	SUBS $4, R8 \
+	BGE loop4 \
+tail1: \
+	ADDS $4, R8 \
+	BEQ next \
+loop1: \
+	FMOVS.P 4(R2), F0 \
+	FMOVS.P 4(R4), F4 \
+	OP(4, 0, 0) \
+	FMOVS.P F0, 4(R1) \
+	SUBS $1, R8 \
+	BGT loop1 \
+next: \
+	ADD R3, R2 \
+	ADD R5, R4 \
+	SUBS $1, R0 \
+	BGT row \
+	RET
+
+#define BINARYVN(OP) \
+row: \
+	MOVD R7, R8 \
+	FMOVS (R4), F16 \
+	VDUP V16.S[0], V16.S4 \
+	SUBS $16, R8 \
+	BLT tail4 \
+loop16: \
+	VLD1.P 64(R2), [V0.S4, V1.S4, V2.S4, V3.S4] \
+	OP(16, 0, 0) \
+	OP(16, 1, 1) \
+	OP(16, 2, 2) \
+	OP(16, 3, 3) \
+	VST1.P [V0.S4, V1.S4, V2.S4, V3.S4], 64(R1) \
+	SUBS $16, R8 \
+	BGE loop16 \
+tail4: \
+	ADDS $12, R8 \
+	BLT tail1 \
+loop4: \
+	VLD1.P 16(R2), [V0.S4] \
+	OP(16, 0, 0) \
+	VST1.P [V0.S4], 16(R1) \
+	SUBS $4, R8 \
+	BGE loop4 \
+tail1: \
+	ADDS $4, R8 \
+	BEQ next \
+loop1: \
+	FMOVS.P 4(R2), F0 \
+	OP(16, 0, 0) \
+	FMOVS.P F0, 4(R1) \
+	SUBS $1, R8 \
+	BGT loop1 \
+next: \
+	ADD R3, R2 \
+	ADD R5, R4 \
+	SUBS $1, R0 \
+	BGT row \
+	RET
+
+#define BINARYNV(OP) \
+row: \
+	MOVD R7, R8 \
+	FMOVS (R2), F16 \
+	VDUP V16.S[0], V16.S4 \
+	SUBS $16, R8 \
+	BLT tail4 \
+loop16: \
+	VLD1.P 64(R4), [V4.S4, V5.S4, V6.S4, V7.S4] \
+	OP(4, 16, 0) \
+	OP(5, 16, 1) \
+	OP(6, 16, 2) \
+	OP(7, 16, 3) \
+	VST1.P [V0.S4, V1.S4, V2.S4, V3.S4], 64(R1) \
+	SUBS $16, R8 \
+	BGE loop16 \
+tail4: \
+	ADDS $12, R8 \
+	BLT tail1 \
+loop4: \
+	VLD1.P 16(R4), [V4.S4] \
+	OP(4, 16, 0) \
+	VST1.P [V0.S4], 16(R1) \
+	SUBS $4, R8 \
+	BGE loop4 \
+tail1: \
+	ADDS $4, R8 \
+	BEQ next \
+loop1: \
+	FMOVS.P 4(R4), F4 \
+	OP(4, 16, 0) \
+	FMOVS.P F0, 4(R1) \
+	SUBS $1, R8 \
+	BGT loop1 \
+next: \
+	ADD R3, R2 \
+	ADD R5, R4 \
+	SUBS $1, R0 \
+	BGT row \
+	RET
+
+// func addVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·addVV(SB), NOSPLIT, $0-56
+	MOVD rows+0(FP), R0
+	MOVD n+8(FP), R7
+	MOVD out+16(FP), R1
+	MOVD a+24(FP), R2
+	MOVD nextA+32(FP), R3
+	MOVD b+40(FP), R4
+	MOVD nextB+48(FP), R5
+	BINARYVV(FADD)
+
+// func addVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·addVN(SB), NOSPLIT, $0-56
+	MOVD rows+0(FP), R0
+	MOVD n+8(FP), R7
+	MOVD out+16(FP), R1
+	MOVD a+24(FP), R2
+	MOVD nextA+32(FP), R3
+	MOVD b+40(FP), R4
+	MOVD nextB+48(FP), R5
+	BINARYVN(FADD)
+
+// func mulVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·mulVV(SB), NOSPLIT, $0-56
+	MOVD rows+0(FP), R0
+	MOVD n+8(FP), R7
+	MOVD out+16(FP), R1
+	MOVD a+24(FP), R2
+	MOVD nextA+32(FP), R3
+	MOVD b+40(FP), R4
+	MOVD nextB+48(FP), R5
+	BINARYVV(FMUL)
+
+// func mulVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·mulVN(SB), NOSPLIT, $0-56
+	MOVD rows+0(FP), R0
+	MOVD n+8(FP), R7
+	MOVD out+16(FP), R1
+	MOVD a+24(FP), R2
+	MOVD nextA+32(FP), R3
+	MOVD b+40(FP), R4
+	MOVD nextB+48(FP), R5
+	BINARYVN(FMUL)
+
+// func subVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·subVV(SB), NOSPLIT, $0-56
+	MOVD rows+0(FP), R0
+	MOVD n+8(FP), R7
+	MOVD out+16(FP), R1
+	MOVD a+24(FP), R2
+	MOVD nextA+32(FP), R3
+	MOVD b+40(FP), R4
+	MOVD nextB+48(FP), R5
+	BINARYVV(FSUB)
+
+// func subVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·subVN(SB), NOSPLIT, $0-56
+	MOVD rows+0(FP), R0
+	MOVD n+8(FP), R7
+	MOVD out+16(FP), R1
+	MOVD a+24(FP), R2
+	MOVD nextA+32(FP), R3
+	MOVD b+40(FP), R4
+	MOVD nextB+48(FP), R5
+	BINARYVN(FSUB)
+
+// func subNV(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·subNV(SB), NOSPLIT, $0-56
+	MOVD rows+0(FP), R0
+	MOVD n+8(FP), R7
+	MOVD out+16(FP), R1
+	MOVD a+24(FP), R2
+	MOVD nextA+32(FP), R3
+	MOVD b+40(FP), R4
+	MOVD nextB+48(FP), R5
+	BINARYNV(FSUB)
+
+// func divVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·divVV(SB), NOSPLIT, $0-56
+	MOVD rows+0(FP), R0
+	MOVD n+8(FP), R7
+	MOVD out+16(FP), R1
+	MOVD a+24(FP), R2
+	MOVD nextA+32(FP), R3
+	MOVD b+40(FP), R4
+	MOVD nextB+48(FP), R5
+	BINARYVV(FDIV)
+
+// func divVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·divVN(SB), NOSPLIT, $0-56
+	MOVD rows+0(FP), R0
+	MOVD n+8(FP), R7
+	MOVD out+16(FP), R1
+	MOVD a+24(FP), R2
+	MOVD nextA+32(FP), R3
+	MOVD b+40(FP), R4
+	MOVD nextB+48(FP), R5
+	BINARYVN(FDIV)
+
+// func divNV(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·divNV(SB), NOSPLIT, $0-56
+	MOVD rows+0(FP), R0
+	MOVD n+8(FP), R7
+	MOVD out+16(FP), R1
+	MOVD a+24(FP), R2
+	MOVD nextA+32(FP), R3
+	MOVD b+40(FP), R4
+	MOVD nextB+48(FP), R5
+	BINARYNV(FDIV)

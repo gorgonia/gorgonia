@@ -101,3 +101,37 @@ func gatherStride2F32(n int, dst, src *float32)
 //
 //go:noescape
 func gatherStride2I8(n int, dst, src *int8)
+
+// The loops for operations on two operands compute rows of n elements, which must both be positive. V in the name is an operand with n
+// elements for a row, and N one with a single number for it. nextA and nextB are how many bytes it is from the end of what a row has read
+// to the next one. That is not after the number, but at the number itself.
+
+//go:noescape
+func addVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func addVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func mulVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func mulVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func subVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func subVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func subNV(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func divVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func divVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func divNV(rows, n int, out, a *float32, nextA int, b *float32, nextB int)

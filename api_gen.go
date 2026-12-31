@@ -125,52 +125,32 @@ func Ne(a, b *Node, retSame bool) (*Node, error) {
 	return binOpNode(op, a, b)
 }
 
-//Add performs a add. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
+// BroadcastAdd performs a add. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
 func BroadcastAdd(a, b *Node, leftPattern, rightPattern []byte) (*Node, error) {
-	a2, b2, err := Broadcast(a, b, NewBroadcastPattern(leftPattern, rightPattern))
-	if err != nil {
-		return nil, err
-	}
-	return Add(a2, b2)
+	return broadcastBinOp(addOpType, Add, a, b, leftPattern, rightPattern)
 }
 
-//Sub performs a sub. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
+// BroadcastSub performs a sub. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
 func BroadcastSub(a, b *Node, leftPattern, rightPattern []byte) (*Node, error) {
-	a2, b2, err := Broadcast(a, b, NewBroadcastPattern(leftPattern, rightPattern))
-	if err != nil {
-		return nil, err
-	}
-	return Sub(a2, b2)
+	return broadcastBinOp(subOpType, Sub, a, b, leftPattern, rightPattern)
 }
 
-//HadamardProd performs a hadamardprod. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
+// BroadcastHadamardProd performs a hadamardprod. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
 func BroadcastHadamardProd(a, b *Node, leftPattern, rightPattern []byte) (*Node, error) {
-	a2, b2, err := Broadcast(a, b, NewBroadcastPattern(leftPattern, rightPattern))
-	if err != nil {
-		return nil, err
-	}
-	return HadamardProd(a2, b2)
+	return broadcastBinOp(mulOpType, HadamardProd, a, b, leftPattern, rightPattern)
 }
 
-//HadamardDiv performs a hadamarddiv. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
+// BroadcastHadamardDiv performs a hadamarddiv. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
 func BroadcastHadamardDiv(a, b *Node, leftPattern, rightPattern []byte) (*Node, error) {
-	a2, b2, err := Broadcast(a, b, NewBroadcastPattern(leftPattern, rightPattern))
-	if err != nil {
-		return nil, err
-	}
-	return HadamardDiv(a2, b2)
+	return broadcastBinOp(divOpType, HadamardDiv, a, b, leftPattern, rightPattern)
 }
 
-//Pow performs a pow. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
+// BroadcastPow performs a pow. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
 func BroadcastPow(a, b *Node, leftPattern, rightPattern []byte) (*Node, error) {
-	a2, b2, err := Broadcast(a, b, NewBroadcastPattern(leftPattern, rightPattern))
-	if err != nil {
-		return nil, err
-	}
-	return Pow(a2, b2)
+	return broadcastBinOp(powOpType, Pow, a, b, leftPattern, rightPattern)
 }
 
-//Lt performs a lt. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
+// BroadcastLt performs a lt. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
 func BroadcastLt(a, b *Node, retSame bool, leftPattern, rightPattern []byte) (*Node, error) {
 	a2, b2, err := Broadcast(a, b, NewBroadcastPattern(leftPattern, rightPattern))
 	if err != nil {
@@ -179,7 +159,7 @@ func BroadcastLt(a, b *Node, retSame bool, leftPattern, rightPattern []byte) (*N
 	return Lt(a2, b2, retSame)
 }
 
-//Gt performs a gt. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
+// BroadcastGt performs a gt. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
 func BroadcastGt(a, b *Node, retSame bool, leftPattern, rightPattern []byte) (*Node, error) {
 	a2, b2, err := Broadcast(a, b, NewBroadcastPattern(leftPattern, rightPattern))
 	if err != nil {
@@ -188,7 +168,7 @@ func BroadcastGt(a, b *Node, retSame bool, leftPattern, rightPattern []byte) (*N
 	return Gt(a2, b2, retSame)
 }
 
-//Lte performs a lte. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
+// BroadcastLte performs a lte. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
 func BroadcastLte(a, b *Node, retSame bool, leftPattern, rightPattern []byte) (*Node, error) {
 	a2, b2, err := Broadcast(a, b, NewBroadcastPattern(leftPattern, rightPattern))
 	if err != nil {
@@ -197,7 +177,7 @@ func BroadcastLte(a, b *Node, retSame bool, leftPattern, rightPattern []byte) (*
 	return Lte(a2, b2, retSame)
 }
 
-//Gte performs a gte. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
+// BroadcastGte performs a gte. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
 func BroadcastGte(a, b *Node, retSame bool, leftPattern, rightPattern []byte) (*Node, error) {
 	a2, b2, err := Broadcast(a, b, NewBroadcastPattern(leftPattern, rightPattern))
 	if err != nil {
@@ -206,7 +186,7 @@ func BroadcastGte(a, b *Node, retSame bool, leftPattern, rightPattern []byte) (*
 	return Gte(a2, b2, retSame)
 }
 
-//Eq performs a eq. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
+// BroadcastEq performs a eq. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
 func BroadcastEq(a, b *Node, retSame bool, leftPattern, rightPattern []byte) (*Node, error) {
 	a2, b2, err := Broadcast(a, b, NewBroadcastPattern(leftPattern, rightPattern))
 	if err != nil {
@@ -215,7 +195,7 @@ func BroadcastEq(a, b *Node, retSame bool, leftPattern, rightPattern []byte) (*N
 	return Eq(a2, b2, retSame)
 }
 
-//Ne performs a ne. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
+// BroadcastNe performs a ne. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
 func BroadcastNe(a, b *Node, retSame bool, leftPattern, rightPattern []byte) (*Node, error) {
 	a2, b2, err := Broadcast(a, b, NewBroadcastPattern(leftPattern, rightPattern))
 	if err != nil {
