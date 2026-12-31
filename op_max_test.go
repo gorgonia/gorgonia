@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 	"gorgonia.org/tensor"
@@ -96,6 +97,25 @@ func TestMaxAlong(t *testing.T) {
 		require.Error(t, want)
 		require.EqualError(t, err, want.Error())
 	}
+}
+
+// gpuEngine has memory that Go can't access. It really can, so that a test which does it anyway fails, but doesn't crash.
+type gpuEngine struct{ tensor.StdEng }
+
+type gpuMemory []float32
+
+func (m gpuMemory) Uintptr() uintptr { return uintptr(unsafe.Pointer(&m[0])) }
+func (m gpuMemory) MemSize() uintptr { return uintptr(4 * len(m)) }
+
+func (gpuEngine) AllocAccessible() bool                   { return false }
+func (gpuEngine) Alloc(size int64) (tensor.Memory, error) { return make(gpuMemory, (size+3)/4), nil }
+
+func TestMaxInaccessibleMemory(t *testing.T) {
+	x := tensor.New(tensor.WithEngine(gpuEngine{}), tensor.WithShape(4, 8), tensor.Of(tensor.Float32))
+	setEngine(x, StandardEngine{}) // like the machines do
+	require.False(t, x.IsNativelyAccessible())
+	_, err := newMaxOp(axes{1}, 2).Do(x)
+	require.Error(t, err)
 }
 
 // The value and the gradient of a maximum in a graph.
