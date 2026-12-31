@@ -30,6 +30,10 @@ func kernelI8DequantAddReLU(k4 int, pa, pb *int8, pc *float32, ldc int, pScale, 
 	kernelI8DequantAddReLUGeneric(k4, pa, pb, pc, ldc, pScale, pBias, pRes, ldres)
 }
 
+func kernelI8Gemv(k4 int, pa, pb *int8, pc, pScale, pBias, pColScale *float32, relu int) {
+	kernelI8GemvGeneric(k4, pa, pb, pc, pScale, pBias, pColScale, relu)
+}
+
 func maxAbsF32(n int, pSrc *float32) float32 {
 	src := unsafe.Slice(pSrc, n)
 	var m float32

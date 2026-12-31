@@ -222,8 +222,6 @@ func TestEagerRelease(t *testing.T) {
 	}))
 
 	// Tracking maps must be cleared on outermost NoGrad exit (no unbounded leak).
-	assert.Empty(t, m.origF32)
-	assert.Empty(t, m.origF64)
 	assert.Empty(t, m.owned)
 	assert.Empty(t, m.aliasCount)
 

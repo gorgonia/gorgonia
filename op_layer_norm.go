@@ -16,12 +16,13 @@ import (
 //
 // To normalize over the channels of BCHW images, transpose them to BHWC first.
 func LayerNorm(x, scale, bias *Node, epsilon float64) (*Node, error) {
-	return ApplyOp(layerNormOp{epsilon: epsilon, d: x.Dims()}, x, scale, bias)
+	return ApplyOp(layerNormOp{epsilon: epsilon, d: x.Dims(), serial: isSerialNode(x)}, x, scale, bias)
 }
 
 type layerNormOp struct {
 	epsilon float64
 	d       int
+	serial  bool
 }
 
 func (op layerNormOp) Arity() int { return 3 }
@@ -149,7 +150,7 @@ func layerNorm[T float](op layerNormOp, out []T, in []*tensor.Dense) {
 		sc32 := any(scale).([]float32)
 		bi32 := any(bias).([]float32)
 		eps32 := float32(op.epsilon)
-		parallelFor(len(x32)/c, grainOf(2*c), func(from, to int) {
+		opPar(op.serial)(len(x32)/c, grainOf(2*c), func(from, to int) {
 			for i := from; i < to; i++ {
 				off := i * c
 				simd.LayerNormRow(out32[off:off+c], x32[off:off+c], sc32, bi32, eps32)
@@ -157,7 +158,7 @@ func layerNorm[T float](op layerNormOp, out []T, in []*tensor.Dense) {
 		})
 		return
 	}
-	parallelFor(len(x)/c, grainOf(2*c), func(from, to int) {
+	opPar(op.serial)(len(x)/c, grainOf(2*c), func(from, to int) {
 		for i := from; i < to; i++ {
 			row := chunk(x, i, c)
 			mean, rstd := rowMoments(op, row)

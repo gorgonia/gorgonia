@@ -38,7 +38,7 @@ func DepthwiseConv2dBHWC(x, w, bias *Node, pad, stride []int) (*Node, error) {
 	if p[0] < 0 || p[1] < 0 || s[0] < 1 || s[1] < 1 {
 		return nil, errors.Errorf("DepthwiseConv2dBHWC: invalid pad=%v stride=%v", p, s)
 	}
-	op := dwConv2dBHWCOp{pad: p, stride: s, hasBias: bias != nil}
+	op := dwConv2dBHWCOp{pad: p, stride: s, hasBias: bias != nil, serial: isSerialNode(x)}
 	if bias != nil {
 		return ApplyOp(op, x, w, bias)
 	}
@@ -48,6 +48,7 @@ func DepthwiseConv2dBHWC(x, w, bias *Node, pad, stride []int) (*Node, error) {
 type dwConv2dBHWCOp struct {
 	pad, stride [2]int
 	hasBias     bool
+	serial      bool
 }
 
 func (op dwConv2dBHWCOp) Arity() int {
@@ -151,7 +152,7 @@ func dwConvBHWCForwardF32(op dwConv2dBHWCOp, out []float32, in []*tensor.Dense) 
 	strH, strW := op.stride[0], op.stride[1]
 
 	totalRows := n * oh
-	parallelFor(totalRows, grainOf(max(1, ow*c*kSize/8)), func(from, to int) {
+	opPar(op.serial)(totalRows, grainOf(max(1, ow*c*kSize/8)), func(from, to int) {
 		for rowIdx := from; rowIdx < to; rowIdx++ {
 			bi := rowIdx / oh
 			oy := rowIdx % oh

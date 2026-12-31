@@ -24,7 +24,7 @@ func MultiHeadAttention(q, k, v *Node, nHeads int, scale float32) (*Node, error)
 	if nHeads < 1 {
 		return nil, errors.Errorf("MultiHeadAttention: nHeads must be >= 1, got %d", nHeads)
 	}
-	return ApplyOp(mhaOp{nHeads: nHeads, scale: scale}, q, k, v)
+	return ApplyOp(mhaOp{nHeads: nHeads, scale: scale, serial: isSerialNode(q)}, q, k, v)
 }
 
 // MultiHeadAttentionPackedQK is like MultiHeadAttention when Q and K are packed
@@ -34,13 +34,14 @@ func MultiHeadAttentionPackedQK(qk, v *Node, nHeads int, scale float32) (*Node, 
 	if nHeads < 1 {
 		return nil, errors.Errorf("MultiHeadAttentionPackedQK: nHeads must be >= 1, got %d", nHeads)
 	}
-	return ApplyOp(mhaOp{nHeads: nHeads, scale: scale, packedQK: true}, qk, v)
+	return ApplyOp(mhaOp{nHeads: nHeads, scale: scale, packedQK: true, serial: isSerialNode(qk)}, qk, v)
 }
 
 type mhaOp struct {
 	nHeads   int
 	scale    float32
 	packedQK bool
+	serial   bool
 }
 
 func (op mhaOp) Arity() int {
@@ -334,7 +335,7 @@ func mhaForward[T float](op mhaOp, out []T, in []*tensor.Dense) {
 	headDim := dModel / op.nHeads
 	scale := T(op.scale)
 
-	parallelFor(op.nHeads, 1, func(from, to int) {
+	opPar(op.serial)(op.nHeads, 1, func(from, to int) {
 		scoresBuf := borrowMHAScores[T](sq * sk)
 		scores := *scoresBuf
 		for h := from; h < to; h++ {

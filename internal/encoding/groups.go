@@ -1,15 +1,15 @@
 package encoding
 
-var groupIndex int
+import "sync/atomic"
+
+var groupIndex atomic.Int64
 
 // NewGroup creates a new group with a generated ID
 func NewGroup(name string) Group {
-	g := Group{
-		ID:   groupIndex,
+	return Group{
+		ID:   int(groupIndex.Add(1) - 1),
 		Name: name,
 	}
-	groupIndex++
-	return g
 }
 
 // Group represent a cluster of elements

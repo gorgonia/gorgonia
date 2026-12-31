@@ -509,3 +509,87 @@ pbt12_loop:
 
 pbt12_done:
 	RET
+
+// func kernelI8Gemv(k4 int, a, b *int8, c, rowScale, rowBias, colScale *float32, relu int)
+// Computes an 8x1 matrix-vector product over k4 groups of 4 int8 elements and
+// writes float32(acc[r])*(*colScale)*rowScale[r] + rowBias[r] (+ ReLU) to c[0..7].
+TEXT ·kernelI8Gemv(SB), NOSPLIT, $0-64
+	MOVD k4+0(FP), R0
+	MOVD a+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD c+24(FP), R3
+	MOVD rowScale+32(FP), R4
+	MOVD rowBias+40(FP), R5
+	MOVD colScale+48(FP), R6
+	MOVD relu+56(FP), R7
+
+	VEOR V8.B16, V8.B16, V8.B16
+	VEOR V9.B16, V9.B16, V9.B16
+
+	CMP  $4, R0
+	BLT  gemv_rem_check
+
+	VEOR V10.B16, V10.B16, V10.B16
+	VEOR V11.B16, V11.B16, V11.B16
+	VEOR V12.B16, V12.B16, V12.B16
+	VEOR V13.B16, V13.B16, V13.B16
+	VEOR V14.B16, V14.B16, V14.B16
+	VEOR V15.B16, V15.B16, V15.B16
+
+gemv_loop4:
+	VLD1.P 16(R2), [V0.B16]
+	VLD1.P 32(R1), [V3.B16, V4.B16]
+	SDOT(0, 0, 3, 8)
+	SDOT(0, 0, 4, 9)
+	VLD1.P 32(R1), [V5.B16, V6.B16]
+	SDOT(1, 0, 5, 10)
+	SDOT(1, 0, 6, 11)
+	VLD1.P 32(R1), [V3.B16, V4.B16]
+	SDOT(2, 0, 3, 12)
+	SDOT(2, 0, 4, 13)
+	VLD1.P 32(R1), [V5.B16, V6.B16]
+	SDOT(3, 0, 5, 14)
+	SDOT(3, 0, 6, 15)
+	SUB  $4, R0
+	CMP  $4, R0
+	BGE  gemv_loop4
+
+	VADD V10.S4, V8.S4, V8.S4
+	VADD V11.S4, V9.S4, V9.S4
+	VADD V12.S4, V8.S4, V8.S4
+	VADD V13.S4, V9.S4, V9.S4
+	VADD V14.S4, V8.S4, V8.S4
+	VADD V15.S4, V9.S4, V9.S4
+
+gemv_rem_check:
+	CBZ  R0, gemv_dequant
+
+gemv_loop1:
+	MOVW.P 4(R2), R10
+	VMOV   R10, V0.S[0]
+	VLD1.P 32(R1), [V3.B16, V4.B16]
+	SDOT(0, 0, 3, 8)
+	SDOT(0, 0, 4, 9)
+	SUBS $1, R0
+	BNE  gemv_loop1
+
+gemv_dequant:
+	SCVTF(8, 8)
+	SCVTF(9, 9)
+	FMOVS (R6), F5
+	FMUL_S(0, 5, 8, 8)
+	FMUL_S(0, 5, 9, 9)
+	VLD1 (R4), [V1.S4, V2.S4]
+	VLD1 (R5), [V3.S4, V4.S4]
+	FMUL(1, 8, 8)
+	FMUL(2, 9, 9)
+	FADD(3, 8, 8)
+	FADD(4, 9, 9)
+	CBZ  R7, gemv_store
+	VEOR V7.B16, V7.B16, V7.B16
+	FMAX(7, 8, 8)
+	FMAX(7, 9, 9)
+
+gemv_store:
+	VST1 [V8.S4, V9.S4], (R3)
+	RET

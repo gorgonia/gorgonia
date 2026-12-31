@@ -32,6 +32,7 @@ func returnNode(n *Node) {
 	n.groups = nil
 	n.g = nil
 	n.boundTo = nil
+	n.origBuf = nil
 	n.derivOf = nil
 	n.deriv = nil
 	n.hash = 0

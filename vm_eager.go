@@ -44,10 +44,11 @@ type EagerMachine struct {
 	g      *ExprGraph
 	engine tensor.Engine
 
-	noGrad   bool // when true, operations are executed but not recorded
-	evalMode bool
-	watchNaN bool
-	watchInf bool
+	noGrad    bool // when true, operations are executed but not recorded
+	evalMode  bool
+	serialOps bool
+	watchNaN  bool
+	watchInf  bool
 
 	types map[eagerTypeKey]hm.Type // cache of inferred types
 
@@ -59,23 +60,23 @@ type EagerMachine struct {
 	// Released NoGrad buffers are pooled by power-of-2 capacity bucket so
 	// varying input shapes (e.g. different image aspect ratios) share the
 	// same bounded scratch memory instead of accumulating per-shape pools.
-	// origF32/origF64 preserve each borrowed slice's full original capacity
-	// across tensor.WithBacking (which views only [:need]).
+	// Full original capacities travel on each *Node (n.origBuf) so unreleased
+	// intermediates are collected immediately with their nodes instead of being
+	// pinned by machine-level maps.
 	// owned tracks backing pointers allocated by this machine during the
 	// active NoGrad scope so Release never recycles caller-owned inputs or
 	// weights, and aliasCount tracks shared view pointers so Release never
 	// recycles a slice still referenced by a sibling view node.
-	freeF32    map[int][][]float32
-	freeF64    map[int][][]float64
-	origF32    map[*float32][]float32
-	origF64    map[*float64][]float64
-	owned      map[uintptr]struct{}
-	aliasCount map[uintptr]int
+	freeF32     map[int][][]float32
+	freeF64     map[int][][]float64
+	owned       map[uintptr]struct{}
+	aliasCount  map[uintptr]int
+	hasReleased bool
 }
 
 // NewEagerMachine creates a VM that executes operations as they are applied. Nodes have to be created in the graph returned by Graph().
 //
-// The supported options are EvalMode, WithNaNWatch, WithInfWatch and WithEngine.
+// The supported options are EvalMode, WithSerialOps, WithNaNWatch, WithInfWatch and WithEngine.
 func NewEagerMachine(opts ...VMOpt) *EagerMachine {
 	m := &EagerMachine{g: NewGraph(), types: make(map[eagerTypeKey]hm.Type)}
 	m.g.eager = m
@@ -102,10 +103,9 @@ func (m *EagerMachine) Reset() {
 	m.free = nil
 	m.freeF32 = nil
 	m.freeF64 = nil
-	m.origF32 = nil
-	m.origF64 = nil
 	m.owned = nil
 	m.aliasCount = nil
+	m.hasReleased = false
 }
 
 // Close does the same as Reset: the machine holds no external resources. It exists to satisfy the VM interface.
@@ -130,10 +130,7 @@ func (m *EagerMachine) NoGrad(fn func() error) error {
 		m.noGrad = saved
 		if !saved && !m.inBackward {
 			// Clear per-scope tracking maps on outermost NoGrad exit so
-			// unreleased returned outputs never pin oversized slices or
-			// grow aliasCount across repeated inference calls.
-			m.origF32 = nil
-			m.origF64 = nil
+			// owned and aliasCount do not grow across repeated inference calls.
 			m.owned = nil
 			m.aliasCount = nil
 		}
@@ -247,7 +244,7 @@ func (m *EagerMachine) apply(op Op, children Nodes) (*Node, error) {
 type eagerTypeKey struct {
 	op      interface{} // an Op if all of it matters. Otherwise a value that identifies the kind of Op, which makes use of a, b and c
 	a, b, c int
-	args    [2]hm.Type
+	args    [3]hm.Type
 }
 
 type eagerOpKind byte
@@ -257,6 +254,18 @@ const (
 	eagerReshapeOp
 	eagerRepeatOp
 	eagerSumOp
+	eagerQLinearOp
+	eagerQConv2dOp
+	eagerQMHAOp
+	eagerRMSNormOp
+	eagerLayerNormOp
+	eagerGELUOp
+	eagerSiLUOp
+	eagerReLUOp
+	eagerAddReLUOp
+	eagerDWConvBHWCOp
+	eagerLinearOp
+	eagerMHAOp
 )
 
 // inferType is a cached inferNodeType. The same few combinations of operations and types come up over and over again
@@ -289,6 +298,33 @@ func (m *EagerMachine) inferType(op Op, children Nodes) (hm.Type, error) {
 			axes |= 1 << uint(axis)
 		}
 		key.op, key.a, key.b, key.c = eagerSumOp, o.d, len(o.along), axes
+	case qLinearOp:
+		key.op = eagerQLinearOp
+	case qConv2dOp:
+		key.op = eagerQConv2dOp
+		if o.hasRes {
+			key.a = 1
+		}
+	case qMHAOp:
+		key.op, key.a = eagerQMHAOp, o.Arity()
+	case rmsNormOp:
+		key.op, key.a = eagerRMSNormOp, o.d
+	case layerNormOp:
+		key.op, key.a = eagerLayerNormOp, o.d
+	case geluOp:
+		key.op = eagerGELUOp
+	case siluOp:
+		key.op = eagerSiLUOp
+	case reluOp:
+		key.op = eagerReLUOp
+	case addReluOp:
+		key.op = eagerAddReLUOp
+	case dwConv2dBHWCOp:
+		key.op, key.a = eagerDWConvBHWCOp, o.Arity()
+	case linearOp:
+		key.op, key.a, key.b = eagerLinearOp, o.d, o.Arity()
+	case mhaOp:
+		key.op, key.a = eagerMHAOp, o.Arity()
 	default:
 		return inferNodeType(op, children...)
 	}
@@ -367,13 +403,18 @@ func (m *EagerMachine) exec(n *Node) error {
 
 	if outStart, _ := denseByteRange(v); outStart != 0 {
 		aliased := false
-		for _, in := range inputs {
+		for i, in := range inputs {
 			inStart, inEnd := denseByteRange(in)
 			if inStart == 0 {
 				continue
 			}
 			if inStart == outStart {
 				aliased = true
+				if n.origBuf == nil && i < len(n.children) && n.children[i] != nil {
+					// Preserve full backing capacity on zero-copy views so releasing
+					// the parent before the view does not shrink the pooled slice.
+					n.origBuf = n.children[i].origBuf
+				}
 				if m.aliasCount == nil {
 					m.aliasCount = make(map[uintptr]int)
 				}
@@ -493,100 +534,140 @@ func (m *EagerMachine) Release(nodes ...*Node) {
 			continue
 		}
 		delete(m.owned, ptr)
+		orig := n.origBuf
+		n.origBuf = nil
 		switch t.Dtype() {
 		case tensor.Float32:
 			s := t.Float32s()
 			if len(s) == 0 {
 				continue
 			}
-			if orig, ok := m.origF32[&s[0]]; ok {
-				delete(m.origF32, &s[0])
-				s = orig
+			if o, ok := orig.([]float32); ok && len(o) > 0 && &o[0] == &s[0] && cap(o) > cap(s) {
+				s = o
 			}
-			b := sizeBucket(cap(s))
-			if m.freeF32 == nil {
-				m.freeF32 = make(map[int][][]float32)
-			}
-			if len(m.freeF32[b]) < maxReleasedPerBucket {
-				m.freeF32[b] = append(m.freeF32[b], s[:cap(s)])
-			}
+			m.hasReleased = true
+			m.returnNoGradF32(s)
 			n.boundTo = nil
 		case tensor.Float64:
 			s := t.Float64s()
 			if len(s) == 0 {
 				continue
 			}
-			if orig, ok := m.origF64[&s[0]]; ok {
-				delete(m.origF64, &s[0])
-				s = orig
+			if o, ok := orig.([]float64); ok && len(o) > 0 && &o[0] == &s[0] && cap(o) > cap(s) {
+				s = o
 			}
-			b := sizeBucket(cap(s))
-			if m.freeF64 == nil {
-				m.freeF64 = make(map[int][][]float64)
-			}
-			if len(m.freeF64[b]) < maxReleasedPerBucket {
-				m.freeF64[b] = append(m.freeF64[b], s[:cap(s)])
-			}
+			m.hasReleased = true
+			m.returnNoGradF64(s)
 			n.boundTo = nil
 		}
 	}
 }
 
-func (m *EagerMachine) borrowNoGrad(dt tensor.Dtype, shape tensor.Shape) Value {
+func (m *EagerMachine) returnNoGradF32(s []float32) {
+	if cap(s) == 0 {
+		return
+	}
+	b := sizeBucket(cap(s))
+	if m.freeF32 == nil {
+		m.freeF32 = make(map[int][][]float32)
+	}
+	if len(m.freeF32[b]) < maxReleasedPerBucket {
+		m.freeF32[b] = append(m.freeF32[b], s[:cap(s)])
+	}
+}
+
+func (m *EagerMachine) returnNoGradF64(s []float64) {
+	if cap(s) == 0 {
+		return
+	}
+	b := sizeBucket(cap(s))
+	if m.freeF64 == nil {
+		m.freeF64 = make(map[int][][]float64)
+	}
+	if len(m.freeF64[b]) < maxReleasedPerBucket {
+		m.freeF64[b] = append(m.freeF64[b], s[:cap(s)])
+	}
+}
+
+// maxPow2PreallocElems caps power-of-2 capacity rounding for NoGrad buffer
+// allocations (active once the machine has seen at least one Release) so
+// varying medium/small shapes reuse pooled buffers without inflating RSS on
+// giant feature maps or non-releasing callers.
+const maxPow2PreallocElems = 1 << 22 // 16 MB for float32, 32 MB for float64
+
+func (m *EagerMachine) borrowOrAllocNoGrad(dt tensor.Dtype, shape tensor.Shape) (Value, any) {
 	need := shape.TotalSize()
 	if need <= 0 {
-		return nil
+		return nil, nil
 	}
 	b := sizeBucket(need)
 	switch dt {
 	case tensor.Float32:
-		if len(m.freeF32) == 0 {
-			return nil
-		}
-		for k := b; k <= b+1; k++ {
-			list := m.freeF32[k]
-			for i := len(list) - 1; i >= 0; i-- {
-				if cap(list[i]) >= need {
-					orig := list[i]
-					list[i] = list[len(list)-1]
-					list[len(list)-1] = nil
-					m.freeF32[k] = list[:len(list)-1]
-					s := orig[:need]
-					if cap(orig) > need {
-						if m.origF32 == nil {
-							m.origF32 = make(map[*float32][]float32)
+		if len(m.freeF32) > 0 {
+			for k := b; k <= b+1; k++ {
+				list := m.freeF32[k]
+				for i := len(list) - 1; i >= 0; i-- {
+					if cap(list[i]) >= need {
+						orig := list[i]
+						list[i] = list[len(list)-1]
+						list[len(list)-1] = nil
+						m.freeF32[k] = list[:len(list)-1]
+						var origAny any
+						if cap(orig) > need {
+							origAny = orig[:cap(orig)]
 						}
-						m.origF32[&orig[0]] = orig
+						return tensor.New(tensor.WithShape(shape.Clone()...), tensor.WithBacking(orig[:need])), origAny
 					}
-					return tensor.New(tensor.WithShape(shape.Clone()...), tensor.WithBacking(s))
 				}
 			}
 		}
+		if !m.hasReleased || need > maxPow2PreallocElems {
+			return nil, nil
+		}
+		capN := 1 << b
+		if capN < need {
+			capN = need
+		}
+		orig := make([]float32, need, capN)
+		var origAny any
+		if capN > need {
+			origAny = orig[:capN]
+		}
+		return tensor.New(tensor.WithShape(shape.Clone()...), tensor.WithBacking(orig)), origAny
 	case tensor.Float64:
-		if len(m.freeF64) == 0 {
-			return nil
-		}
-		for k := b; k <= b+1; k++ {
-			list := m.freeF64[k]
-			for i := len(list) - 1; i >= 0; i-- {
-				if cap(list[i]) >= need {
-					orig := list[i]
-					list[i] = list[len(list)-1]
-					list[len(list)-1] = nil
-					m.freeF64[k] = list[:len(list)-1]
-					s := orig[:need]
-					if cap(orig) > need {
-						if m.origF64 == nil {
-							m.origF64 = make(map[*float64][]float64)
+		if len(m.freeF64) > 0 {
+			for k := b; k <= b+1; k++ {
+				list := m.freeF64[k]
+				for i := len(list) - 1; i >= 0; i-- {
+					if cap(list[i]) >= need {
+						orig := list[i]
+						list[i] = list[len(list)-1]
+						list[len(list)-1] = nil
+						m.freeF64[k] = list[:len(list)-1]
+						var origAny any
+						if cap(orig) > need {
+							origAny = orig[:cap(orig)]
 						}
-						m.origF64[&orig[0]] = orig
+						return tensor.New(tensor.WithShape(shape.Clone()...), tensor.WithBacking(orig[:need])), origAny
 					}
-					return tensor.New(tensor.WithShape(shape.Clone()...), tensor.WithBacking(s))
 				}
 			}
 		}
+		if !m.hasReleased || need > maxPow2PreallocElems {
+			return nil, nil
+		}
+		capN := 1 << b
+		if capN < need {
+			capN = need
+		}
+		orig := make([]float64, need, capN)
+		var origAny any
+		if capN > need {
+			origAny = orig[:capN]
+		}
+		return tensor.New(tensor.WithShape(shape.Clone()...), tensor.WithBacking(orig)), origAny
 	}
-	return nil
+	return nil, nil
 }
 
 // OwnsResultOp is implemented by external UsePreallocDoer ops that always write
@@ -608,8 +689,7 @@ type OwnsResultOp interface {
 // do executes the op of n, reusing memory from m.free (in Backward) or from
 // released NoGrad capacity buckets when available.
 func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
-	hasNoGradPool := m.noGrad && (len(m.freeF32) > 0 || len(m.freeF64) > 0)
-	if (!m.inBackward && !hasNoGradPool) || n.IsScalar() || n.shape.Dims() > 4 {
+	if (!m.inBackward && !m.noGrad) || n.IsScalar() || n.shape.Dims() > 4 {
 		return n.op.Do(inputs...)
 	}
 
@@ -638,6 +718,7 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 	}
 
 	var buf Value
+	var orig any
 	if m.inBackward {
 		key := eagerBufKey{dt: n.Dtype(), dims: n.shape.Dims()}
 		copy(key.size[:], n.shape)
@@ -646,14 +727,31 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 			m.free[key] = bufs[:len(bufs)-1]
 		}
 	} else {
-		buf = m.borrowNoGrad(n.Dtype(), n.shape)
+		buf, orig = m.borrowOrAllocNoGrad(n.Dtype(), n.shape)
 	}
 
 	var v Value
 	var err error
 	if buf != nil {
 		if v, err = op.UsePreallocDo(buf, inputs...); err != nil {
+			// Return unused NoGrad buffer immediately on fallback.
+			if !m.inBackward {
+				if o, ok := orig.([]float32); ok {
+					m.returnNoGradF32(o)
+				} else if o, ok := orig.([]float64); ok {
+					m.returnNoGradF64(o)
+				} else if d, ok := buf.(*tensor.Dense); ok {
+					switch d.Dtype() {
+					case tensor.Float32:
+						m.returnNoGradF32(d.Float32s())
+					case tensor.Float64:
+						m.returnNoGradF64(d.Float64s())
+					}
+				}
+			}
 			v, err = n.op.Do(inputs...)
+		} else if !m.inBackward && orig != nil && v == buf {
+			n.origBuf = orig
 		}
 	} else {
 		v, err = n.op.Do(inputs...)

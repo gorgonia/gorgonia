@@ -25,6 +25,26 @@ type ownsResult interface {
 	ownsResult()
 }
 
+// serialFor executes fn sequentially over [0, n) on the caller's goroutine.
+func serialFor(n, _ int, fn func(from, to int)) {
+	if n > 0 {
+		fn(0, n)
+	}
+}
+
+// opPar selects either serialFor or parallelFor for an op.
+func opPar(serial bool) func(n, grain int, fn func(from, to int)) {
+	if serial {
+		return serialFor
+	}
+	return parallelFor
+}
+
+// isSerialNode reports whether x belongs to an EagerMachine configured with WithSerialOps.
+func isSerialNode(x *Node) bool {
+	return x != nil && x.g != nil && x.g.eager != nil && x.g.eager.serialOps
+}
+
 // parallelFor calls fn with consecutive ranges that make up [0, n), possibly at the same time. Ranges have at least grain elements, except for the last one.
 // n and grain should be chosen such that a range takes much longer than starting a goroutine does.
 func parallelFor(n, grain int, fn func(from, to int)) {

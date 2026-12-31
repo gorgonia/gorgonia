@@ -146,7 +146,7 @@ func Rectify(x *Node) (retVal *Node, err error) {
 		return nil, errors.Errorf(nyiFail, "ReLu", dt)
 	}
 
-	if retVal, err = ApplyOp(reluOp{}, x); err != nil {
+	if retVal, err = ApplyOp(reluOp{serial: isSerialNode(x)}, x); err != nil {
 		return nil, errors.Wrap(err, applyOpFail)
 	}
 	retVal.groups = retVal.groups.Upsert(group)

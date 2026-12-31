@@ -532,3 +532,214 @@ func TestEagerMachine_gradWithoutNodes(t *testing.T) {
 	_, err := Grad(Must(Square(x)))
 	require.Error(t, err)
 }
+
+func TestEagerMachine_WithSerialOpsParityAndPool(t *testing.T) {
+	// Large enough (> parallelFor grains & qgemm 1<<17 threshold) so non-serial
+	// mode genuinely dispatches parallel work while serial mode stays on-thread.
+	const rows, inDim, outDim = 256, 256, 256
+	wData := make([]float32, outDim*inDim)
+	for i := range wData {
+		wData[i] = float32((i%11)-5) * 0.05
+	}
+	bData := make([]float32, outDim)
+	for i := range bData {
+		bData[i] = float32(i%5) * 0.05
+	}
+	qw, err := PackQWeights(
+		tensor.New(tensor.WithShape(outDim, inDim), tensor.WithBacking(wData)),
+		tensor.New(tensor.WithShape(outDim), tensor.WithBacking(bData)),
+	)
+	require.NoError(t, err)
+
+	scaleData := make([]float32, inDim)
+	biasData := make([]float32, inDim)
+	for i := range scaleData {
+		scaleData[i] = 1.0 + float32(i%7)*0.02
+		biasData[i] = float32(i%5) * 0.01
+	}
+	xData := make([]float32, rows*inDim)
+	for i := range xData {
+		xData[i] = float32((i%9)-4) * 0.25
+	}
+
+	run := func(serial bool) ([]float32, *EagerMachine) {
+		opts := []VMOpt{EvalMode()}
+		if serial {
+			opts = append(opts, WithSerialOps())
+		}
+		m := NewEagerMachine(opts...)
+		g := m.Graph()
+		scale := NodeFromAny(g, tensor.New(tensor.WithShape(inDim), tensor.WithBacking(append([]float32(nil), scaleData...))))
+		bias := NodeFromAny(g, tensor.New(tensor.WithShape(inDim), tensor.WithBacking(append([]float32(nil), biasData...))))
+		var out []float32
+		err := m.NoGrad(func() error {
+			x := NodeFromAny(g, tensor.New(tensor.WithShape(rows, inDim), tensor.WithBacking(append([]float32(nil), xData...))))
+			h1, err := RMSNorm(x, scale, 1e-5)
+			if err != nil {
+				return err
+			}
+			h2, err := LayerNorm(h1, scale, bias, 1e-5)
+			Release(h1)
+			if err != nil {
+				return err
+			}
+			h3, err := QLinear(h2, qw, false)
+			Release(h2)
+			if err != nil {
+				return err
+			}
+			h4, err := SiLU(h3)
+			Release(h3)
+			if err != nil {
+				return err
+			}
+			h5, err := GELU(h4)
+			Release(h4)
+			if err != nil {
+				return err
+			}
+			h6, err := Rectify(h5)
+			Release(h5)
+			if err != nil {
+				return err
+			}
+			h7, err := AddReLU(h6, x)
+			Release(h6)
+			if err != nil {
+				return err
+			}
+			out = append([]float32(nil), h7.Value().(*tensor.Dense).Float32s()...)
+			Release(h7)
+			return nil
+		})
+		require.NoError(t, err)
+		return out, m
+	}
+
+	want, mPar := run(false)
+	got, mSer := run(true)
+	require.Equal(t, len(want), len(got))
+	for i := range want {
+		assert.InDelta(t, want[i], got[i], 1e-4, "idx %d", i)
+	}
+	assert.True(t, mSer.serialOps)
+	assert.False(t, mPar.serialOps)
+
+	// Verify power-of-2 NoGrad pool activates only after first Release, recycles
+	// backing memory across non-power-of-2 sizes in the same bucket, preserves
+	// full capacity across Reshape views, and never recycles stale origBuf after
+	// UnsafeLet.
+	mPool := NewEagerMachine(EvalMode(), WithSerialOps())
+	g := mPool.Graph()
+	err = mPool.NoGrad(func() error {
+		// Before any Release, outputs allocate exact size (no 2x pow2 bloat).
+		x0 := NodeFromAny(g, tensor.New(tensor.WithShape(300), tensor.WithBacking(make([]float32, 300))))
+		y0, err := SiLU(x0)
+		if err != nil {
+			return err
+		}
+		if y0.origBuf != nil {
+			t.Fatalf("expected no pow2 prealloc before first Release, got origBuf=%T", y0.origBuf)
+		}
+		Release(y0)
+
+		// After first Release, pow2 rounding activates for subsequent allocations.
+		x1 := NodeFromAny(g, tensor.New(tensor.WithShape(300), tensor.WithBacking(make([]float32, 300))))
+		y1, err := SiLU(x1)
+		if err != nil {
+			return err
+		}
+		// Release y1's warm 300-cap buffer, then allocate a fresh 301-elem node
+		// which misses the 300-cap buffer and allocates a 512-cap pow2 buffer.
+		Release(y1)
+		x1b := NodeFromAny(g, tensor.New(tensor.WithShape(301), tensor.WithBacking(make([]float32, 301))))
+		y1b, err := SiLU(x1b)
+		if err != nil {
+			return err
+		}
+		ptr1 := denseBasePtr(y1b.Value())
+
+		// Zero-copy Reshape view must inherit origBuf so releasing parent first
+		// still returns full 512-elem capacity to the pool.
+		view, err := Reshape(y1b, tensor.Shape{1, 301})
+		if err != nil {
+			return err
+		}
+		Release(y1b)
+		Release(view)
+
+		x2 := NodeFromAny(g, tensor.New(tensor.WithShape(450), tensor.WithBacking(make([]float32, 450))))
+		y2, err := SiLU(x2)
+		if err != nil {
+			return err
+		}
+		ptr2 := denseBasePtr(y2.Value())
+		if ptr1 != ptr2 {
+			t.Fatalf("expected pow2 bucket reuse across 301 -> view -> 450 elems, got %#x != %#x", ptr1, ptr2)
+		}
+
+		// UnsafeLet replacing a node's bound value must NOT recycle its old origBuf
+		// when a view still references that old buffer.
+		liveView, err := Reshape(y2, tensor.Shape{1, 450})
+		if err != nil {
+			return err
+		}
+		sentinel := make([]float32, 450)
+		for i := range sentinel {
+			sentinel[i] = 7.5
+		}
+		copy(liveView.Value().(*tensor.Dense).Float32s(), sentinel)
+		other := tensor.New(tensor.WithShape(450), tensor.WithBacking(make([]float32, 450)))
+		UnsafeLet(y2, other)
+		Release(y2)
+		// Allocate a fresh 450-elem op: it must NOT overwrite liveView.
+		y3, err := SiLU(x2)
+		if err != nil {
+			return err
+		}
+		if got := liveView.Value().(*tensor.Dense).Float32s()[0]; got != 7.5 {
+			t.Fatalf("liveView corrupted after UnsafeLet+Release: got %v, want 7.5", got)
+		}
+		Release(y3)
+		Release(liveView)
+
+		// Unbind must clear origBuf alongside boundTo.
+		y4, err := SiLU(x2)
+		if err != nil {
+			return err
+		}
+		Unbind(y4)
+		if y4.origBuf != nil || y4.boundTo != nil {
+			t.Fatalf("Unbind did not clear boundTo/origBuf")
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.NotEmpty(t, mPool.freeF32)
+
+	// Verify float64 Rectify also runs cleanly in serial mode.
+	err = mPool.NoGrad(func() error {
+		d64 := make([]float64, 16384)
+		for i := range d64 {
+			d64[i] = float64(i%7 - 3)
+		}
+		xf64 := NodeFromAny(g, tensor.New(tensor.WithShape(16384), tensor.WithBacking(d64)))
+		yf64, err := Rectify(xf64)
+		if err != nil {
+			return err
+		}
+		out := yf64.Value().(*tensor.Dense).Float64s()
+		for i, v := range d64 {
+			want := v
+			if want < 0 {
+				want = 0
+			}
+			if out[i] != want {
+				t.Fatalf("Rectify f64[%d] = %v, want %v", i, out[i], want)
+			}
+		}
+		Release(yf64)
+		return nil
+	})
+	require.NoError(t, err)
+}
