@@ -224,7 +224,7 @@ func TestBroadcastBinOpEager(t *testing.T) {
 }
 
 func TestBroadcastOpErrors(t *testing.T) {
-	op := broadcastOp{addOpType, NewBroadcastPattern(nil, []byte{1}), tensor.Shape{3, 4}, tensor.Shape{3, 1}}
+	op := broadcastOp{ot: addOpType, pattern: NewBroadcastPattern(nil, []byte{1}), shapeA: tensor.Shape{3, 4}, shapeB: tensor.Shape{3, 1}}
 	for _, shapes := range [][2]tensor.Shape{
 		{{3, 4}, {3, 4}}, {{3, 4}, {2, 1}}, {{3, 4}, {4}}, {{1, 4}, {3, 1}}, {{3, 4, 5}, {3, 1, 5}},
 	} {
@@ -245,11 +245,11 @@ func TestBroadcastOpErrors(t *testing.T) {
 	seen := map[uint32]string{}
 	for _, op := range []broadcastOp{
 		op,
-		{subOpType, op.pattern, op.shapeA, op.shapeB},
-		{addOpType, NewBroadcastPattern([]byte{1}, nil), op.shapeA, op.shapeB},
-		{addOpType, NewBroadcastPattern(nil, []byte{0}), op.shapeA, op.shapeB},
-		{addOpType, op.pattern, tensor.Shape{3, 5}, op.shapeB},
-		{addOpType, op.pattern, op.shapeA, tensor.Shape{4, 1}},
+		{ot: subOpType, pattern: op.pattern, shapeA: op.shapeA, shapeB: op.shapeB},
+		{ot: addOpType, pattern: NewBroadcastPattern([]byte{1}, nil), shapeA: op.shapeA, shapeB: op.shapeB},
+		{ot: addOpType, pattern: NewBroadcastPattern(nil, []byte{0}), shapeA: op.shapeA, shapeB: op.shapeB},
+		{ot: addOpType, pattern: op.pattern, shapeA: tensor.Shape{3, 5}, shapeB: op.shapeB},
+		{ot: addOpType, pattern: op.pattern, shapeA: op.shapeA, shapeB: tensor.Shape{4, 1}},
 	} {
 		name := fmt.Sprintf("%v %v %v", op, op.shapeA, op.shapeB)
 		assert.Empty(t, seen[op.Hashcode()], name)
@@ -265,7 +265,7 @@ func TestBroadcastOpLayouts(t *testing.T) {
 	col := tensor.New(tensor.Of(Float64), tensor.WithShape(2, 3), tensor.AsFortran(nil))
 	require.NoError(t, tensor.Copy(col, view))
 	row := tensor.New(tensor.WithShape(1, 3), tensor.WithBacking([]float64{100, 200, 300}))
-	op := broadcastOp{addOpType, NewBroadcastPattern(nil, []byte{0}), tensor.Shape{2, 3}, tensor.Shape{1, 3}}
+	op := broadcastOp{ot: addOpType, pattern: NewBroadcastPattern(nil, []byte{0}), shapeA: tensor.Shape{2, 3}, shapeB: tensor.Shape{1, 3}}
 	for _, in := range []Value{view, col} {
 		out := tensor.New(tensor.WithShape(2, 3), tensor.WithBacking([]float64{1, 2, 3, 4, 5, 6}))
 		got, err := op.UsePreallocDo(out, in, row)
@@ -647,7 +647,9 @@ func TestBroadcastParallel(t *testing.T) {
 		a, b := broadcastValue(Float32, r, s[1]), broadcastValue(Float32, r, s[2])
 		out, want := make([]float32, s[0].TotalSize()), make([]float32, s[0].TotalSize())
 		broadcastRange(simd.BinaryGeneric[float32], simd.Div, want, a.Float32s(), b.Float32s(), broadcastDims(s[1], s[2]), 0, len(want))
-		broadcast(simd.Binary, simd.Div, out, a.Float32s(), b.Float32s(), s[1], s[2])
+		broadcast(simd.Binary, simd.Div, false, out, a.Float32s(), b.Float32s(), s[1], s[2])
+		assert.Equal(t, want, out)
+		broadcast(simd.Binary, simd.Div, true, out, a.Float32s(), b.Float32s(), s[1], s[2])
 		assert.Equal(t, want, out)
 	}
 }
@@ -712,7 +714,7 @@ func TestBroadcastInaccessibleMemory(t *testing.T) {
 	vector, err := foreignTensor(8, 2).Slice(nil, tensor.S(0)) // it needs another shape
 	require.NoError(t, err)
 
-	add := broadcastOp{addOpType, NewBroadcastPattern(nil, []byte{0}), tensor.Shape{4, 8}, tensor.Shape{1, 8}}
+	add := broadcastOp{ot: addOpType, pattern: NewBroadcastPattern(nil, []byte{0}), shapeA: tensor.Shape{4, 8}, shapeB: tensor.Shape{1, 8}}
 	for name, inputs := range map[string][]Value{
 		"left": {foreign, row}, "right": {x, foreignTensor(1, 8)}, "rows": {rows, row}, "columns": {cols, row}, "vector": {x, vector},
 	} {
@@ -724,4 +726,55 @@ func TestBroadcastInaccessibleMemory(t *testing.T) {
 	require.Error(t, err)
 	_, err = add.Do(x, row)
 	require.NoError(t, err)
+}
+
+type countingAddEngine struct {
+	StandardEngine
+	adds *int
+}
+
+func (e countingAddEngine) Add(a, b tensor.Tensor, opts ...tensor.FuncOpt) (tensor.Tensor, error) {
+	*e.adds++
+	return e.StandardEngine.Add(a, b, opts...)
+}
+
+func TestBroadcastCustomEngineAndSerial(t *testing.T) {
+	if CUDA {
+		t.Skip("broadcastOp isn't used with CUDA")
+	}
+	// Custom tensor engines must not be bypassed by broadcastOp.
+	adds := 0
+	eng := countingAddEngine{adds: &adds}
+	a := tensor.New(tensor.WithShape(3, 4), tensor.WithBacking(tensor.Range(Float32, 0, 12)), tensor.WithEngine(eng))
+	b := tensor.New(tensor.WithShape(1, 4), tensor.WithBacking([]float32{10, 20, 30, 40}), tensor.WithEngine(eng))
+	op := broadcastOp{ot: addOpType, pattern: NewBroadcastPattern(nil, []byte{0}), shapeA: tensor.Shape{3, 4}, shapeB: tensor.Shape{1, 4}}
+	out, err := op.Do(a, b)
+	require.NoError(t, err)
+	require.Equal(t, 1, adds)
+	require.Equal(t, []float32{10, 21, 32, 43, 14, 25, 36, 47, 18, 29, 40, 51}, out.Data())
+
+	// WithSerialOps must produce exact parity with parallel BroadcastAdd.
+	run := func(serial bool) []float32 {
+		var opts []VMOpt
+		opts = append(opts, EvalMode())
+		if serial {
+			opts = append(opts, WithSerialOps())
+		}
+		m := NewEagerMachine(opts...)
+		defer m.Close()
+		var got []float32
+		require.NoError(t, m.NoGrad(func() error {
+			xa := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(512, 512), tensor.WithBacking(tensor.Range(Float32, 0, 512*512))))
+			xb := NodeFromAny(m.Graph(), tensor.New(tensor.WithShape(1, 512), tensor.WithBacking(tensor.Range(Float32, 1, 513))))
+			y, err := BroadcastAdd(xa, xb, nil, []byte{0})
+			if err != nil {
+				return err
+			}
+			got = append([]float32(nil), y.Value().(*tensor.Dense).Float32s()...)
+			Release(y)
+			return nil
+		}))
+		return got
+	}
+	require.Equal(t, run(false), run(true))
 }

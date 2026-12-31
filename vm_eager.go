@@ -266,6 +266,7 @@ const (
 	eagerDWConvBHWCOp
 	eagerLinearOp
 	eagerMHAOp
+	eagerBroadcastOp
 )
 
 // inferType is a cached inferNodeType. The same few combinations of operations and types come up over and over again
@@ -325,6 +326,8 @@ func (m *EagerMachine) inferType(op Op, children Nodes) (hm.Type, error) {
 		key.op, key.a, key.b = eagerLinearOp, o.d, o.Arity()
 	case mhaOp:
 		key.op, key.a = eagerMHAOp, o.Arity()
+	case broadcastOp:
+		key.op, key.a = eagerBroadcastOp, o.shapeA.Dims()
 	default:
 		return inferNodeType(op, children...)
 	}

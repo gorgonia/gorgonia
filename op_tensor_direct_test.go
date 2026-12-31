@@ -1,6 +1,7 @@
 package gorgonia
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"reflect"
@@ -313,5 +314,69 @@ func TestSliceOp_inaccessibleEmpty(t *testing.T) {
 	}
 	if !v.Shape().Eq(tensor.Shape{0, 4}) {
 		t.Errorf("got shape %v", v.Shape())
+	}
+}
+
+// failingPreallocOp is an OwnsResultOp whose UsePreallocDo always returns an
+// error, exercising EagerMachine.do's fallback and single buffer-return path.
+type failingPreallocOp struct{ reluOp }
+
+func (failingPreallocOp) OwnsResult() bool { return true }
+func (failingPreallocOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
+	return nil, errors.New("prealloc rejected")
+}
+
+func TestEagerNoGradPreallocErrorNoDoubleReturn(t *testing.T) {
+	m := NewEagerMachine(EvalMode(), WithSerialOps())
+	defer m.Close()
+	g := m.Graph()
+	require.NoError(t, m.NoGrad(func() error {
+		x := NodeFromAny(g, tensor.New(tensor.WithShape(64), tensor.WithBacking(tensor.Range(Float32, 1, 65))))
+		seed, err := SiLU(x)
+		if err != nil {
+			return err
+		}
+		Release(seed)
+
+		// Triggers UsePreallocDo error -> Do fallback; borrowed buffer must return once, not twice.
+		y, err := ApplyOp(failingPreallocOp{}, x)
+		if err != nil {
+			return err
+		}
+		// Two subsequent live nodes must never alias the same backing slice.
+		a, err := Add(x, x)
+		if err != nil {
+			return err
+		}
+		b, err := HadamardProd(x, x)
+		if err != nil {
+			return err
+		}
+		require.NotEqual(t, denseBasePtr(a.Value()), denseBasePtr(b.Value()))
+		require.Equal(t, float32(2), a.Value().(*tensor.Dense).Float32s()[0])
+		require.Equal(t, float32(1), b.Value().(*tensor.Dense).Float32s()[0])
+		Release(y, a, b)
+		return nil
+	}))
+}
+
+func TestStandardEngineColumnMajorTranspose(t *testing.T) {
+	for _, dt := range []tensor.Dtype{Float32, Float64} {
+		x := tensor.New(tensor.WithShape(3, 4), tensor.AsFortran(tensor.Range(dt, 0, 12)), tensor.WithEngine(StandardEngine{}))
+		want := tensor.New(tensor.WithShape(3, 4), tensor.AsFortran(tensor.Range(dt, 0, 12)))
+		got, err := tensor.Transpose(x, 1, 0)
+		require.NoError(t, err)
+		exp, err := tensor.Transpose(want, 1, 0)
+		require.NoError(t, err)
+		require.Equal(t, exp.Shape(), got.Shape())
+		for i := 0; i < 4; i++ {
+			for j := 0; j < 3; j++ {
+				gv, err := got.At(i, j)
+				require.NoError(t, err)
+				ev, err := exp.At(i, j)
+				require.NoError(t, err)
+				require.Equal(t, ev, gv)
+			}
+		}
 	}
 }
