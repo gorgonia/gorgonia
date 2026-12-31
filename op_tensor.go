@@ -624,6 +624,11 @@ func (op *sliceOp) Do(inputs ...Value) (retVal Value, err error) {
 				retVal = out
 			}
 		} else {
+			// Materialize doesn't return an error if it can't copy, but a tensor with zeros
+			if d, ok := v.(*tensor.Dense); ok && !d.IsNativelyAccessible() && d.Shape().TotalSize() > 0 &&
+				(d.RequiresIterator() || !d.DataOrder().IsRowMajor()) {
+				return nil, errors.Errorf("Cannot perform %v: Go can't access the memory of the tensor", op)
+			}
 			retVal = v.(tensor.View).Materialize()
 		}
 	case Scalar:

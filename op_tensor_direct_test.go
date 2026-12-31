@@ -276,3 +276,42 @@ func BenchmarkSlice(b *testing.B) {
 func BenchmarkTranspose(b *testing.B) {
 	benchmarkTensorOp(b, func(x *Node) (*Node, error) { return Transpose(x, 0, 2, 3, 1) })
 }
+
+// otherMemoryEngine has memory that Go can't access.
+type otherMemoryEngine struct{ tensor.StdEng }
+
+func (otherMemoryEngine) AllocAccessible() bool { return false }
+
+// A slice that can't be copied is an error. It used to be a tensor with zeros.
+func TestSliceOp_inaccessibleMemory(t *testing.T) {
+	masked := tensor.New(tensor.WithShape(4, 8), tensor.WithBacking(tensor.Range(tensor.Float32, 0, 32), make([]bool, 32)))
+	colMajor := tensor.New(tensor.WithShape(4, 8), tensor.Of(tensor.Float32), tensor.AsFortran(nil))
+	for name, v := range map[string]*tensor.Dense{"masked": masked, "column-major": colMajor} {
+		g := NewGraph()
+		x := NodeFromAny(g, v, WithName("x"))
+		if _, err := Slice(x, nil, S(1, 5)); err != nil {
+			t.Fatal(err)
+		}
+		m := NewTapeMachine(g, WithEngine(otherMemoryEngine{}))
+		if err := m.RunAll(); err == nil {
+			t.Errorf("%v: expected an error", name)
+		}
+		m.Close()
+	}
+}
+
+// There is nothing to copy for a tensor without elements.
+func TestSliceOp_inaccessibleEmpty(t *testing.T) {
+	x := NewMatrix(NewGraph(), Float32, WithShape(0, 8), WithName("x"))
+	y, err := Slice(x, nil, S(1, 5))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := y.op.Do(tensor.New(tensor.WithEngine(otherMemoryEngine{}), tensor.WithShape(0, 8), tensor.Of(tensor.Float32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !v.Shape().Eq(tensor.Shape{0, 4}) {
+		t.Errorf("got shape %v", v.Shape())
+	}
+}
