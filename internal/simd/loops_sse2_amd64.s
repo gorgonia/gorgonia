@@ -110,6 +110,160 @@ TEXT ·geluSSE2(SB), NOSPLIT, $0-24
 	MOVQ out+8(FP), DI
 	MOVQ x+16(FP), SI
 
+// Nearly every instruction needs the result of the one before. Two groups of 4 numbers give processors that don't look far ahead something
+// to do while they wait.
+loop8:
+	CMPQ CX, $8
+	JLT loop4
+	// t = 1/(1+k*|x|). It is first, because a division takes long, and the exponential does not need it
+	MOVUPS loopConst<>+96(SB), X15
+	MOVUPS 0(SI), X1
+	MOVUPS 16(SI), X7
+	ANDPS X15, X1
+	ANDPS X15, X7
+	MOVUPS loopConst<>+448(SB), X15
+	MULPS X15, X1
+	MULPS X15, X7
+	MOVUPS loopConst<>+0(SB), X15
+	ADDPS X15, X1
+	ADDPS X15, X7
+	MOVAPS X15, X3
+	MOVAPS X15, X9
+	DIVPS X1, X3
+	DIVPS X7, X9
+	// r = -x²/2 - n*log(2), exp(r) is the series up to r^6/720, and n is added to the exponent
+	MOVUPS 0(SI), X2
+	MOVUPS 16(SI), X8
+	MULPS X2, X2
+	MULPS X8, X8
+	MOVUPS loopConst<>+64(SB), X15
+	MULPS X15, X2
+	MULPS X15, X8
+	MOVUPS loopConst<>+736(SB), X15
+	MOVAPS X2, X6
+	MOVAPS X8, X12
+	CMPPS X15, X6, $1
+	CMPPS X15, X12, $1
+	MOVAPS X15, X1
+	MOVAPS X15, X7
+	MAXPS X2, X1
+	MAXPS X8, X7
+	MOVAPS X1, X2
+	MOVAPS X7, X8
+	MOVUPS loopConst<>+224(SB), X15
+	MOVAPS X2, X4
+	MOVAPS X8, X10
+	MULPS X15, X4
+	MULPS X15, X10
+	CVTPS2PL X4, X4
+	CVTPS2PL X10, X10
+	CVTPL2PS X4, X1
+	CVTPL2PS X10, X7
+	MOVUPS loopConst<>+256(SB), X14
+	MOVAPS X14, X15
+	MULPS X1, X14
+	MULPS X7, X15
+	SUBPS X14, X2
+	SUBPS X15, X8
+	MOVUPS loopConst<>+288(SB), X14
+	MOVAPS X14, X15
+	MULPS X1, X14
+	MULPS X7, X15
+	SUBPS X14, X2
+	SUBPS X15, X8
+	MOVUPS loopConst<>+416(SB), X15
+	MOVAPS X15, X5
+	MOVAPS X15, X11
+	MULPS X2, X5
+	MULPS X8, X11
+	MOVUPS loopConst<>+384(SB), X15
+	ADDPS X15, X5
+	ADDPS X15, X11
+	MULPS X2, X5
+	MULPS X8, X11
+	MOVUPS loopConst<>+352(SB), X15
+	ADDPS X15, X5
+	ADDPS X15, X11
+	MULPS X2, X5
+	MULPS X8, X11
+	MOVUPS loopConst<>+320(SB), X15
+	ADDPS X15, X5
+	ADDPS X15, X11
+	MULPS X2, X5
+	MULPS X8, X11
+	MOVUPS loopConst<>+32(SB), X15
+	ADDPS X15, X5
+	ADDPS X15, X11
+	MULPS X2, X5
+	MULPS X8, X11
+	MOVUPS loopConst<>+0(SB), X15
+	ADDPS X15, X5
+	ADDPS X15, X11
+	MULPS X2, X5
+	MULPS X8, X11
+	MOVUPS loopConst<>+0(SB), X15
+	ADDPS X15, X5
+	ADDPS X15, X11
+	PSLLL $23, X4
+	PSLLL $23, X10
+	PADDL X4, X5
+	PADDL X10, X11
+	ANDNPS X5, X6
+	ANDNPS X11, X12
+	MOVUPS loopConst<>+608(SB), X15
+	MOVAPS X15, X5
+	MOVAPS X15, X11
+	MULPS X3, X5
+	MULPS X9, X11
+	MOVUPS loopConst<>+576(SB), X15
+	ADDPS X15, X5
+	ADDPS X15, X11
+	MULPS X3, X5
+	MULPS X9, X11
+	MOVUPS loopConst<>+544(SB), X15
+	ADDPS X15, X5
+	ADDPS X15, X11
+	MULPS X3, X5
+	MULPS X9, X11
+	MOVUPS loopConst<>+512(SB), X15
+	ADDPS X15, X5
+	ADDPS X15, X11
+	MULPS X3, X5
+	MULPS X9, X11
+	MOVUPS loopConst<>+480(SB), X15
+	ADDPS X15, X5
+	ADDPS X15, X11
+	MULPS X3, X5
+	MULPS X9, X11
+	MULPS X6, X5
+	MULPS X12, X11
+	// Φ(x) is 1 minus that if x is positive
+	MOVUPS loopConst<>+0(SB), X15
+	MOVAPS X15, X4
+	MOVAPS X15, X10
+	SUBPS X5, X4
+	SUBPS X11, X10
+	MOVUPS 0(SI), X1
+	MOVUPS 16(SI), X7
+	MOVAPS X1, X2
+	MOVAPS X7, X8
+	PSRAL $31, X2
+	PSRAL $31, X8
+	ANDPS X2, X5
+	ANDPS X8, X11
+	ANDNPS X4, X2
+	ANDNPS X10, X8
+	ORPS X5, X2
+	ORPS X11, X8
+	MULPS X1, X2
+	MULPS X7, X8
+	MOVUPS X2, 0(DI)
+	MOVUPS X8, 16(DI)
+	ADDQ $32, DI
+	ADDQ $32, SI
+	SUBQ $8, CX
+	JMP loop8
+
 loop4:
 	CMPQ CX, $4
 	JLT done
