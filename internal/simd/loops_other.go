@@ -125,3 +125,16 @@ func dwConvBHWCPixel(c int, pDst, pIn, pW, pBias *float32, kRows, kCols, inRowSt
 func dwConvBHWC4Pixels16(c int, pDst, pIn, pW, pBias *float32, kRows, kCols, inRowStride, wRowStride int) {
 	panic("unreachable")
 }
+
+// The loops for operations on two operands are only used if they are in assembly.
+
+func addVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int) { panic("not available") }
+func addVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int) { panic("not available") }
+func mulVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int) { panic("not available") }
+func mulVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int) { panic("not available") }
+func subVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int) { panic("not available") }
+func subVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int) { panic("not available") }
+func subNV(rows, n int, out, a *float32, nextA int, b *float32, nextB int) { panic("not available") }
+func divVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int) { panic("not available") }
+func divVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int) { panic("not available") }
+func divNV(rows, n int, out, a *float32, nextA int, b *float32, nextB int) { panic("not available") }

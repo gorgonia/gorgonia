@@ -66,8 +66,8 @@ func Example_monad_raison_detre() {
 	// act2 is a *gorgonia.Node (note it's wrapped in the `Result` type)
 	//
 	// Both g and h are the same graph:
-	// g: [w, b, x, A × B(%2, %0), Reshape(1, 100)(%1), SizeOf=32(%3), Repeat0(%4, %5), + false(%3, %6), tanh(%7)]
-	// h: [w, b, x, A × B(%2, %0), Reshape(1, 100)(%1), SizeOf=32(%3), Repeat0(%4, %5), + false(%3, %6), tanh(%7)]
+	// g: [w, b, x, A × B(%2, %0), Broadcast{+, left=[], right=[0]}(%3, %1), tanh(%4)]
+	// h: [w, b, x, A × B(%2, %0), Broadcast{+, left=[], right=[0]}(%3, %1), tanh(%4)]
 }
 
 // This example showcases dealing with errors. This is part 2 of the raison d'être of the more complicated functions - dealing with errors

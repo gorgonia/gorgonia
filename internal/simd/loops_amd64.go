@@ -91,6 +91,86 @@ func dwConvBHWC4Pixels16(c int, pDst, pIn, pW, pBias *float32, kRows, kCols, inR
 	dwConvBHWC4Pixels16SSE2(c, pDst, pIn, pW, pBias, kRows, kCols, inRowStride, wRowStride)
 }
 
+func addVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int) {
+	if useAVX2 {
+		addVVAVX2(rows, n, out, a, nextA, b, nextB)
+		return
+	}
+	addVVSSE2(rows, n, out, a, nextA, b, nextB)
+}
+
+func addVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int) {
+	if useAVX2 {
+		addVNAVX2(rows, n, out, a, nextA, b, nextB)
+		return
+	}
+	addVNSSE2(rows, n, out, a, nextA, b, nextB)
+}
+
+func mulVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int) {
+	if useAVX2 {
+		mulVVAVX2(rows, n, out, a, nextA, b, nextB)
+		return
+	}
+	mulVVSSE2(rows, n, out, a, nextA, b, nextB)
+}
+
+func mulVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int) {
+	if useAVX2 {
+		mulVNAVX2(rows, n, out, a, nextA, b, nextB)
+		return
+	}
+	mulVNSSE2(rows, n, out, a, nextA, b, nextB)
+}
+
+func subVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int) {
+	if useAVX2 {
+		subVVAVX2(rows, n, out, a, nextA, b, nextB)
+		return
+	}
+	subVVSSE2(rows, n, out, a, nextA, b, nextB)
+}
+
+func subVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int) {
+	if useAVX2 {
+		subVNAVX2(rows, n, out, a, nextA, b, nextB)
+		return
+	}
+	subVNSSE2(rows, n, out, a, nextA, b, nextB)
+}
+
+func subNV(rows, n int, out, a *float32, nextA int, b *float32, nextB int) {
+	if useAVX2 {
+		subNVAVX2(rows, n, out, a, nextA, b, nextB)
+		return
+	}
+	subNVSSE2(rows, n, out, a, nextA, b, nextB)
+}
+
+func divVV(rows, n int, out, a *float32, nextA int, b *float32, nextB int) {
+	if useAVX2 {
+		divVVAVX2(rows, n, out, a, nextA, b, nextB)
+		return
+	}
+	divVVSSE2(rows, n, out, a, nextA, b, nextB)
+}
+
+func divVN(rows, n int, out, a *float32, nextA int, b *float32, nextB int) {
+	if useAVX2 {
+		divVNAVX2(rows, n, out, a, nextA, b, nextB)
+		return
+	}
+	divVNSSE2(rows, n, out, a, nextA, b, nextB)
+}
+
+func divNV(rows, n int, out, a *float32, nextA int, b *float32, nextB int) {
+	if useAVX2 {
+		divNVAVX2(rows, n, out, a, nextA, b, nextB)
+		return
+	}
+	divNVSSE2(rows, n, out, a, nextA, b, nextB)
+}
+
 //go:noescape
 func correlateAVX2(n int, out, in *float32, stride int, w *float32, kh, kw int, init float32)
 
@@ -150,3 +230,63 @@ func dwConvBHWC4Pixels16AVX2(c int, dst, inBase, wBase, bias *float32, kRows, kC
 
 //go:noescape
 func dwConvBHWC4Pixels16SSE2(c int, dst, inBase, wBase, bias *float32, kRows, kCols, inRowStride, wRowStride int)
+
+//go:noescape
+func addVVAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func addVVSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func addVNAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func addVNSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func mulVVAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func mulVVSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func mulVNAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func mulVNSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func subVVAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func subVVSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func subVNAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func subVNSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func subNVAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func subNVSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func divVVAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func divVVSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func divVNAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func divVNSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func divNVAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+
+//go:noescape
+func divNVSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)

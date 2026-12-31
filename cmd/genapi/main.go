@@ -57,11 +57,15 @@ func {{.FnName}}(a, b *Node{{if .AsSame}}, retSame bool{{end}}) (*Node, error) {
 
 const broadcastTemplateRaw = `// Broadcast{{.FnName}} performs a {{lower .FnName}}. The operation is precomposed with a broadcast such that the shapes matches before operations commence.
 func Broadcast{{.FnName}}(a, b *Node{{if .AsSame}}, retSame bool{{end}}, leftPattern, rightPattern []byte)(*Node, error) {
+{{- if .AsSame}}
 	a2, b2, err := Broadcast(a, b, NewBroadcastPattern(leftPattern, rightPattern))
 	if err != nil {
 		return nil, err
 	}
-	return {{.FnName}}(a2, b2{{if .AsSame}}, retSame{{end}})
+	return {{.FnName}}(a2, b2, retSame)
+{{- else}}
+	return broadcastBinOp({{.OpType}}, {{.FnName}}, a, b, leftPattern, rightPattern)
+{{- end}}
 }
 `
 

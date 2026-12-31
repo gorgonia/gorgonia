@@ -1122,3 +1122,288 @@ tap:
 	SUBQ $8, c+0(FP)
 	JNE channels
 	RET
+
+// BINARYSSE2 computes rows of n elements, of which each is OP of an element of a and one of b. V in the name is an operand with n elements for a row, and N
+// one with a single number for it. After a row, R8 and R9 are added to the pointers to the operands. BX is n for the rest of a row.
+// OP works on more elements than there are for the last ones. The others are 0, and are not stored.
+#define BINARYSSE2VV(OP) \
+row: \
+	MOVQ CX, BX \
+	SUBQ $16, BX \
+	JLT tail4 \
+loop16: \
+	MOVUPS 0(SI), X0 \
+	MOVUPS 0(DX), X4 \
+	OP X4, X0 \
+	MOVUPS 16(SI), X1 \
+	MOVUPS 16(DX), X5 \
+	OP X5, X1 \
+	MOVUPS 32(SI), X2 \
+	MOVUPS 32(DX), X6 \
+	OP X6, X2 \
+	MOVUPS 48(SI), X3 \
+	MOVUPS 48(DX), X7 \
+	OP X7, X3 \
+	MOVUPS X0, 0(DI) \
+	MOVUPS X1, 16(DI) \
+	MOVUPS X2, 32(DI) \
+	MOVUPS X3, 48(DI) \
+	ADDQ $64, SI \
+	ADDQ $64, DX \
+	ADDQ $64, DI \
+	SUBQ $16, BX \
+	JGE loop16 \
+tail4: \
+	ADDQ $12, BX \
+	JLT tail1 \
+loop4: \
+	MOVUPS 0(SI), X0 \
+	MOVUPS 0(DX), X4 \
+	OP X4, X0 \
+	MOVUPS X0, 0(DI) \
+	ADDQ $16, SI \
+	ADDQ $16, DX \
+	ADDQ $16, DI \
+	SUBQ $4, BX \
+	JGE loop4 \
+tail1: \
+	ADDQ $4, BX \
+	JZ next \
+loop1: \
+	MOVSS 0(SI), X0 \
+	MOVSS 0(DX), X4 \
+	OP X4, X0 \
+	MOVSS X0, 0(DI) \
+	ADDQ $4, SI \
+	ADDQ $4, DX \
+	ADDQ $4, DI \
+	SUBQ $1, BX \
+	JGT loop1 \
+next: \
+	ADDQ R8, SI \
+	ADDQ R9, DX \
+	SUBQ $1, AX \
+	JGT row \
+	RET
+
+#define BINARYSSE2VN(OP) \
+row: \
+	MOVQ CX, BX \
+	MOVSS 0(DX), X8 \
+	SHUFPS $0, X8, X8 \
+	SUBQ $16, BX \
+	JLT tail4 \
+loop16: \
+	MOVUPS 0(SI), X0 \
+	OP X8, X0 \
+	MOVUPS 16(SI), X1 \
+	OP X8, X1 \
+	MOVUPS 32(SI), X2 \
+	OP X8, X2 \
+	MOVUPS 48(SI), X3 \
+	OP X8, X3 \
+	MOVUPS X0, 0(DI) \
+	MOVUPS X1, 16(DI) \
+	MOVUPS X2, 32(DI) \
+	MOVUPS X3, 48(DI) \
+	ADDQ $64, SI \
+	ADDQ $64, DI \
+	SUBQ $16, BX \
+	JGE loop16 \
+tail4: \
+	ADDQ $12, BX \
+	JLT tail1 \
+loop4: \
+	MOVUPS 0(SI), X0 \
+	OP X8, X0 \
+	MOVUPS X0, 0(DI) \
+	ADDQ $16, SI \
+	ADDQ $16, DI \
+	SUBQ $4, BX \
+	JGE loop4 \
+tail1: \
+	ADDQ $4, BX \
+	JZ next \
+loop1: \
+	MOVSS 0(SI), X0 \
+	OP X8, X0 \
+	MOVSS X0, 0(DI) \
+	ADDQ $4, SI \
+	ADDQ $4, DI \
+	SUBQ $1, BX \
+	JGT loop1 \
+next: \
+	ADDQ R8, SI \
+	ADDQ R9, DX \
+	SUBQ $1, AX \
+	JGT row \
+	RET
+
+#define BINARYSSE2NV(OP) \
+row: \
+	MOVQ CX, BX \
+	MOVSS 0(SI), X8 \
+	SHUFPS $0, X8, X8 \
+	SUBQ $16, BX \
+	JLT tail4 \
+loop16: \
+	MOVAPS X8, X0 \
+	MOVUPS 0(DX), X4 \
+	OP X4, X0 \
+	MOVAPS X8, X1 \
+	MOVUPS 16(DX), X5 \
+	OP X5, X1 \
+	MOVAPS X8, X2 \
+	MOVUPS 32(DX), X6 \
+	OP X6, X2 \
+	MOVAPS X8, X3 \
+	MOVUPS 48(DX), X7 \
+	OP X7, X3 \
+	MOVUPS X0, 0(DI) \
+	MOVUPS X1, 16(DI) \
+	MOVUPS X2, 32(DI) \
+	MOVUPS X3, 48(DI) \
+	ADDQ $64, DX \
+	ADDQ $64, DI \
+	SUBQ $16, BX \
+	JGE loop16 \
+tail4: \
+	ADDQ $12, BX \
+	JLT tail1 \
+loop4: \
+	MOVAPS X8, X0 \
+	MOVUPS 0(DX), X4 \
+	OP X4, X0 \
+	MOVUPS X0, 0(DI) \
+	ADDQ $16, DX \
+	ADDQ $16, DI \
+	SUBQ $4, BX \
+	JGE loop4 \
+tail1: \
+	ADDQ $4, BX \
+	JZ next \
+loop1: \
+	MOVAPS X8, X0 \
+	MOVSS 0(DX), X4 \
+	OP X4, X0 \
+	MOVSS X0, 0(DI) \
+	ADDQ $4, DX \
+	ADDQ $4, DI \
+	SUBQ $1, BX \
+	JGT loop1 \
+next: \
+	ADDQ R8, SI \
+	ADDQ R9, DX \
+	SUBQ $1, AX \
+	JGT row \
+	RET
+
+// func addVVSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·addVVSSE2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYSSE2VV(ADDPS)
+
+// func addVNSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·addVNSSE2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYSSE2VN(ADDPS)
+
+// func mulVVSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·mulVVSSE2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYSSE2VV(MULPS)
+
+// func mulVNSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·mulVNSSE2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYSSE2VN(MULPS)
+
+// func subVVSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·subVVSSE2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYSSE2VV(SUBPS)
+
+// func subVNSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·subVNSSE2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYSSE2VN(SUBPS)
+
+// func subNVSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·subNVSSE2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYSSE2NV(SUBPS)
+
+// func divVVSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·divVVSSE2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYSSE2VV(DIVPS)
+
+// func divVNSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·divVNSSE2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYSSE2VN(DIVPS)
+
+// func divNVSSE2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·divNVSSE2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYSSE2NV(DIVPS)

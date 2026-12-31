@@ -35,6 +35,7 @@ func TestInstructionSets(t *testing.T) {
 			t.Run("SiLU", TestSiLU)
 			t.Run("ReLU", TestReLU)
 			t.Run("AddReLU", TestAddReLU)
+			t.Run("Binary", TestBinary)
 			t.Run("DWConvBHWCPixel", TestDWConvBHWCPixel)
 			t.Run("DWConvBHWC4Pixels", TestDWConvBHWC4Pixels)
 		})

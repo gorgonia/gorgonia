@@ -1159,3 +1159,312 @@ tap:
 	JNE channels
 	VZEROUPPER
 	RET
+
+// BINARYAVX2 computes rows of n elements, of which each is OP of an element of a and one of b. V in the name is an operand with n elements for a row, and N
+// one with a single number for it. After a row, R8 and R9 are added to the pointers to the operands. BX is n for the rest of a row.
+// OP works on more elements than there are for the last ones. The others are 0, and are not stored.
+#define BINARYAVX2VV(OP) \
+row: \
+	MOVQ CX, BX \
+	SUBQ $32, BX \
+	JLT tail8 \
+loop32: \
+	VMOVUPS 0(SI), Y0 \
+	VMOVUPS 0(DX), Y4 \
+	OP Y4, Y0, Y0 \
+	VMOVUPS 32(SI), Y1 \
+	VMOVUPS 32(DX), Y5 \
+	OP Y5, Y1, Y1 \
+	VMOVUPS 64(SI), Y2 \
+	VMOVUPS 64(DX), Y6 \
+	OP Y6, Y2, Y2 \
+	VMOVUPS 96(SI), Y3 \
+	VMOVUPS 96(DX), Y7 \
+	OP Y7, Y3, Y3 \
+	VMOVUPS Y0, 0(DI) \
+	VMOVUPS Y1, 32(DI) \
+	VMOVUPS Y2, 64(DI) \
+	VMOVUPS Y3, 96(DI) \
+	ADDQ $128, SI \
+	ADDQ $128, DX \
+	ADDQ $128, DI \
+	SUBQ $32, BX \
+	JGE loop32 \
+tail8: \
+	ADDQ $24, BX \
+	JLT tail4 \
+loop8: \
+	VMOVUPS 0(SI), Y0 \
+	VMOVUPS 0(DX), Y4 \
+	OP Y4, Y0, Y0 \
+	VMOVUPS Y0, 0(DI) \
+	ADDQ $32, SI \
+	ADDQ $32, DX \
+	ADDQ $32, DI \
+	SUBQ $8, BX \
+	JGE loop8 \
+tail4: \
+	ADDQ $4, BX \
+	JLT tail1 \
+	VMOVUPS 0(SI), X0 \
+	VMOVUPS 0(DX), X4 \
+	OP X4, X0, X0 \
+	VMOVUPS X0, 0(DI) \
+	ADDQ $16, SI \
+	ADDQ $16, DX \
+	ADDQ $16, DI \
+	SUBQ $4, BX \
+tail1: \
+	ADDQ $4, BX \
+	JZ next \
+loop1: \
+	VMOVSS 0(SI), X0 \
+	VMOVSS 0(DX), X4 \
+	OP X4, X0, X0 \
+	VMOVSS X0, 0(DI) \
+	ADDQ $4, SI \
+	ADDQ $4, DX \
+	ADDQ $4, DI \
+	SUBQ $1, BX \
+	JGT loop1 \
+next: \
+	ADDQ R8, SI \
+	ADDQ R9, DX \
+	SUBQ $1, AX \
+	JGT row \
+	VZEROUPPER \
+	RET
+
+#define BINARYAVX2VN(OP) \
+row: \
+	MOVQ CX, BX \
+	VBROADCASTSS 0(DX), Y8 \
+	SUBQ $32, BX \
+	JLT tail8 \
+loop32: \
+	VMOVUPS 0(SI), Y0 \
+	OP Y8, Y0, Y0 \
+	VMOVUPS 32(SI), Y1 \
+	OP Y8, Y1, Y1 \
+	VMOVUPS 64(SI), Y2 \
+	OP Y8, Y2, Y2 \
+	VMOVUPS 96(SI), Y3 \
+	OP Y8, Y3, Y3 \
+	VMOVUPS Y0, 0(DI) \
+	VMOVUPS Y1, 32(DI) \
+	VMOVUPS Y2, 64(DI) \
+	VMOVUPS Y3, 96(DI) \
+	ADDQ $128, SI \
+	ADDQ $128, DI \
+	SUBQ $32, BX \
+	JGE loop32 \
+tail8: \
+	ADDQ $24, BX \
+	JLT tail4 \
+loop8: \
+	VMOVUPS 0(SI), Y0 \
+	OP Y8, Y0, Y0 \
+	VMOVUPS Y0, 0(DI) \
+	ADDQ $32, SI \
+	ADDQ $32, DI \
+	SUBQ $8, BX \
+	JGE loop8 \
+tail4: \
+	ADDQ $4, BX \
+	JLT tail1 \
+	VMOVUPS 0(SI), X0 \
+	OP X8, X0, X0 \
+	VMOVUPS X0, 0(DI) \
+	ADDQ $16, SI \
+	ADDQ $16, DI \
+	SUBQ $4, BX \
+tail1: \
+	ADDQ $4, BX \
+	JZ next \
+loop1: \
+	VMOVSS 0(SI), X0 \
+	OP X8, X0, X0 \
+	VMOVSS X0, 0(DI) \
+	ADDQ $4, SI \
+	ADDQ $4, DI \
+	SUBQ $1, BX \
+	JGT loop1 \
+next: \
+	ADDQ R8, SI \
+	ADDQ R9, DX \
+	SUBQ $1, AX \
+	JGT row \
+	VZEROUPPER \
+	RET
+
+#define BINARYAVX2NV(OP) \
+row: \
+	MOVQ CX, BX \
+	VBROADCASTSS 0(SI), Y8 \
+	SUBQ $32, BX \
+	JLT tail8 \
+loop32: \
+	VMOVUPS 0(DX), Y0 \
+	OP Y0, Y8, Y0 \
+	VMOVUPS 32(DX), Y1 \
+	OP Y1, Y8, Y1 \
+	VMOVUPS 64(DX), Y2 \
+	OP Y2, Y8, Y2 \
+	VMOVUPS 96(DX), Y3 \
+	OP Y3, Y8, Y3 \
+	VMOVUPS Y0, 0(DI) \
+	VMOVUPS Y1, 32(DI) \
+	VMOVUPS Y2, 64(DI) \
+	VMOVUPS Y3, 96(DI) \
+	ADDQ $128, DX \
+	ADDQ $128, DI \
+	SUBQ $32, BX \
+	JGE loop32 \
+tail8: \
+	ADDQ $24, BX \
+	JLT tail4 \
+loop8: \
+	VMOVUPS 0(DX), Y0 \
+	OP Y0, Y8, Y0 \
+	VMOVUPS Y0, 0(DI) \
+	ADDQ $32, DX \
+	ADDQ $32, DI \
+	SUBQ $8, BX \
+	JGE loop8 \
+tail4: \
+	ADDQ $4, BX \
+	JLT tail1 \
+	VMOVUPS 0(DX), X0 \
+	OP X0, X8, X0 \
+	VMOVUPS X0, 0(DI) \
+	ADDQ $16, DX \
+	ADDQ $16, DI \
+	SUBQ $4, BX \
+tail1: \
+	ADDQ $4, BX \
+	JZ next \
+loop1: \
+	VMOVSS 0(DX), X0 \
+	OP X0, X8, X0 \
+	VMOVSS X0, 0(DI) \
+	ADDQ $4, DX \
+	ADDQ $4, DI \
+	SUBQ $1, BX \
+	JGT loop1 \
+next: \
+	ADDQ R8, SI \
+	ADDQ R9, DX \
+	SUBQ $1, AX \
+	JGT row \
+	VZEROUPPER \
+	RET
+
+// func addVVAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·addVVAVX2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYAVX2VV(VADDPS)
+
+// func addVNAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·addVNAVX2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYAVX2VN(VADDPS)
+
+// func mulVVAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·mulVVAVX2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYAVX2VV(VMULPS)
+
+// func mulVNAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·mulVNAVX2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYAVX2VN(VMULPS)
+
+// func subVVAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·subVVAVX2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYAVX2VV(VSUBPS)
+
+// func subVNAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·subVNAVX2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYAVX2VN(VSUBPS)
+
+// func subNVAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·subNVAVX2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYAVX2NV(VSUBPS)
+
+// func divVVAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·divVVAVX2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYAVX2VV(VDIVPS)
+
+// func divVNAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·divVNAVX2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYAVX2VN(VDIVPS)
+
+// func divNVAVX2(rows, n int, out, a *float32, nextA int, b *float32, nextB int)
+TEXT ·divNVAVX2(SB), NOSPLIT, $0-56
+	MOVQ rows+0(FP), AX
+	MOVQ n+8(FP), CX
+	MOVQ out+16(FP), DI
+	MOVQ a+24(FP), SI
+	MOVQ nextA+32(FP), R8
+	MOVQ b+40(FP), DX
+	MOVQ nextB+48(FP), R9
+	BINARYAVX2NV(VDIVPS)
