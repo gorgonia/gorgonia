@@ -5,6 +5,7 @@ import (
 	"hash"
 	"hash/fnv"
 	"log"
+	"math"
 
 	"github.com/chewxy/hm"
 	"github.com/pkg/errors"
@@ -16,7 +17,7 @@ type randomGenF func() float64
 type dropoutOp struct {
 	probability float64
 	isTraining  bool
-	kept        []bool // the elements that the last run has kept, or nil if it kept all. The derivative has to fit to it, also if the mode has changed since.
+	dropped     bool // whether the last run dropped elements. The derivative has to fit to it, also if the mode has changed since.
 	rndGen      randomGenF
 }
 
@@ -79,7 +80,7 @@ func (op *dropoutOp) Do(inputs ...Value) (retVal Value, err error) {
 	}
 
 	if op.probability == 0 || !op.isTraining {
-		op.kept = nil
+		op.dropped = false
 		return inputTensor, nil
 	}
 
@@ -97,46 +98,42 @@ func (op *dropoutOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 	}
 
 	if op.probability == 0 || !op.isTraining {
-		op.kept = nil
+		op.dropped = false
 		return inputTensor, nil
 	}
 
-	prealloc.(tensor.Tensor).Zero() // do only sets the elements that it keeps
 	op.do(inputTensor.Data(), prealloc.Data())
 
 	return prealloc, nil
 }
 
-// resetKept makes room for which of n elements are kept.
-func (op *dropoutOp) resetKept(n int) {
-	if cap(op.kept) < n {
-		op.kept = make([]bool, n)
-	}
-	op.kept = op.kept[:n]
-}
-
+// do sets the elements that it drops to -0, and never one that it keeps. That equals 0, but tells the derivative which elements were kept, as a kept
+// one can be 0 too. Storing that in the op would not work, because clones of a graph share it and can run at the same time.
 func (op *dropoutOp) do(input, output interface{}) {
+	op.dropped = true
 	keepProb := 1.0 - op.probability
 
 	switch v := input.(type) {
 	case []float32:
-		op.resetKept(len(v))
+		dropped := float32(math.Copysign(0, -1))
 		outputV := output.([]float32)
 		for i, d := range v {
 			r := float32(op.rndGen())
-			op.kept[i] = r < float32(keepProb)
-			if op.kept[i] {
-				outputV[i] = d / float32(keepProb)
+			if r < float32(keepProb) {
+				outputV[i] = d/float32(keepProb) + 0 // -0 + 0 is 0
+			} else {
+				outputV[i] = dropped
 			}
 		}
 	case []float64:
-		op.resetKept(len(v))
+		dropped := math.Copysign(0, -1)
 		outputV := output.([]float64)
 		for i, d := range v {
 			r := op.rndGen()
-			op.kept[i] = r < keepProb
-			if op.kept[i] {
-				outputV[i] = d / keepProb
+			if r < keepProb {
+				outputV[i] = d/keepProb + 0 // -0 + 0 is 0
+			} else {
+				outputV[i] = dropped
 			}
 		}
 	default:
@@ -218,9 +215,10 @@ func (op *dropoutDiffOp) Do(values ...Value) (Value, error) {
 func (op *dropoutDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal Value, err error) {
 	input := inputs[0].(*tensor.Dense)
 	result := prealloc.(*tensor.Dense)
+	output := inputs[1].(*tensor.Dense)
 	outGrad := inputs[2].(*tensor.Dense)
 
-	if op.kept == nil {
+	if !op.dropped {
 		return prealloc, tensor.Copy(result, outGrad)
 	}
 	keepProb := 1 - op.probability // the elements that Do keeps are divided by this
@@ -229,9 +227,10 @@ func (op *dropoutDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal 
 	case Float64:
 		dy := outGrad.Float64s()
 		dx := result.Float64s()
+		out := output.Float64s()
 
 		for i := 0; i < len(dy); i++ {
-			if op.kept[i] {
+			if out[i] != 0 || !math.Signbit(out[i]) {
 				dx[i] = dy[i] / keepProb
 			} else {
 				dx[i] = 0.0
@@ -240,9 +239,10 @@ func (op *dropoutDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal 
 	case Float32:
 		dy := outGrad.Float32s()
 		dx := result.Float32s()
+		out := output.Float32s()
 
 		for i := 0; i < len(dy); i++ {
-			if op.kept[i] {
+			if out[i] != 0 || !math.Signbit(float64(out[i])) {
 				dx[i] = dy[i] / float32(keepProb)
 			} else {
 				dx[i] = 0.0

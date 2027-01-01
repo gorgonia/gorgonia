@@ -521,17 +521,31 @@ func TestLispMachine_gradientOfScalar(t *testing.T) {
 	}
 }
 
-// An element that is 0 can be kept too.
+// An element that is kept has a derivative, also if it is 0. Clones of a graph share the op, so it can run again before the derivative is calculated.
 func TestDropout_gradientOfZero(t *testing.T) {
 	for _, dt := range []tensor.Dtype{Float64, Float32} {
-		x := tensor.New(tensor.WithShape(4), tensor.Of(dt))
-		r := []float64{0, 0.9, 0.1, 0.8}
-		op := newDropoutOp(0.5, func() float64 { r = append(r[1:], r[0]); return r[3] })
-		y, err := op.Do(x)
-		require.NoError(t, err)
-		grad, err := (&dropoutDiffOp{op}).Do(x, y, tensor.Ones(dt, 4))
-		require.NoError(t, err)
-		require.Equal(t, []float64{2, 0, 2, 0}, toFloat64s(grad))
+		for _, zero := range []float64{0, math.Copysign(0, -1)} {
+			x := tensor.New(tensor.WithShape(4), tensor.Of(dt))
+			if dt == Float64 {
+				require.NoError(t, x.Memset(zero))
+			} else {
+				require.NoError(t, x.Memset(float32(zero)))
+			}
+			r := []float64{0.1, 0.8, 0, 0.9, 0.7, 0.2, 0.6, 0.3}
+			op := newDropoutOp(0.5, func() float64 { r = append(r[1:], r[0]); return r[7] })
+			y, err := op.Do(x)
+			require.NoError(t, err)
+			y2, err := op.Do(x)
+			require.NoError(t, err)
+			for _, run := range []struct {
+				y    Value
+				want []float64
+			}{{y, []float64{2, 0, 2, 0}}, {y2, []float64{0, 2, 0, 2}}} {
+				grad, err := (&dropoutDiffOp{op}).Do(x, run.y, tensor.Ones(dt, 4))
+				require.NoError(t, err)
+				require.Equal(t, run.want, toFloat64s(grad))
+			}
+		}
 	}
 }
 
