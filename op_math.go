@@ -318,6 +318,40 @@ func (op elemBinOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (er
 		return
 	}
 
+	// The derivative of a scalar is summed up below if the result is a tensor. What other ops have added to it before must not be part of
+	// the sum, because it would be counted once for each element.
+	var before [2]Value
+	defer func() {
+		if err == nil {
+			return
+		}
+		for i, d := range before {
+			if d != nil {
+				inputs[i].boundTo.(*dualValue).SetDeriv(d)
+			}
+		}
+	}()
+	if !output.IsScalar() {
+		if outdv := output.boundTo.(*dualValue); output.Device() == CPU && (inputs[0].IsScalar() || inputs[1].IsScalar()) {
+			// the derivative of a scalar is calculated in the tensor of the output's derivative, which is then returned to the pool
+			d := outdv.d
+			if outdv.d, err = CloneValue(d); err != nil {
+				return errors.Wrapf(err, cloneFail, d)
+			}
+			defer func() { outdv.d = d }()
+		}
+		for i, in := range inputs {
+			if indv := in.boundTo.(*dualValue); in.IsScalar() {
+				if d, ok := indv.d.(Scalar); ok {
+					before[i] = d
+					if err = indv.SetDeriv(zero(d.Dtype())); err != nil {
+						return
+					}
+				}
+			}
+		}
+	}
+
 	b := op.ʘBinaryOperator.binOpType()
 	if err = ʘBinOpDiffFns[b](ctx, inputs[0], inputs[1], output); err != nil {
 		if _, ok := err.(AutoDiffError); !ok {
@@ -327,7 +361,7 @@ func (op elemBinOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (er
 	}
 
 	//handle scalar gradients
-	for _, in := range inputs {
+	for i, in := range inputs {
 		indv := in.boundTo.(*dualValue)
 		if _, ok := indv.d.(Scalar); in.IsScalar() && !ok {
 			indvdT := indv.d.(tensor.Tensor)
@@ -342,6 +376,11 @@ func (op elemBinOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (er
 
 			d, _ = anyToScalar(t.ScalarValue())
 			indv.SetDeriv(d)
+		}
+		if before[i] != nil {
+			if err = addDeriv(indv, before[i]); err != nil {
+				return
+			}
 		}
 	}
 	return

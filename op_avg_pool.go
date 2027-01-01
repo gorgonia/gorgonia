@@ -217,10 +217,7 @@ func (op *avgPoolOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (e
 	op2 = *op
 	diff := &avgPoolDiffOp{op2}
 
-	if _, err = diff.UsePreallocDo(inputDV.d, inputDV.Value, outDV.Value, outDV.d); err != nil {
-		return errors.Wrapf(err, doFail, diff)
-	}
-	return
+	return addDerivOf(inputDV, diff, inputDV.Value, outDV.Value, outDV.d)
 }
 
 func (op *avgPoolOp) checkInput(inputs ...Value) (tensor.Tensor, error) {

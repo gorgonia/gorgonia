@@ -148,13 +148,6 @@ func (g *ExprGraph) AddNode(n *Node) (retVal *Node) {
 			g.to[retVal] = nil
 		}
 	}()
-	// check for node with the same name in the graph
-	// we don't update the graph if this is the case
-	for _, node := range g.constants {
-		if node.name == n.name && n.isConstant() {
-			return node
-		}
-	}
 	hash := n.Hashcode()
 	if existing, ok := g.byHash[hash]; ok {
 		if existing == nil {
@@ -165,6 +158,7 @@ func (g *ExprGraph) AddNode(n *Node) (retVal *Node) {
 					return e
 				}
 			}
+			n = g.ownConstant(n)
 			g.evac[hash] = append(g.evac[hash], n)
 			g.addToAll(n)
 			incrCC() // collision counter
@@ -172,6 +166,7 @@ func (g *ExprGraph) AddNode(n *Node) (retVal *Node) {
 		}
 
 		if !nodeEq(n, existing) {
+			n = g.ownConstant(n)
 			g.evac[hash] = Nodes{existing, n}
 			g.byHash[hash] = nil // to signal that it's collided
 			g.addToAll(n)
@@ -182,14 +177,20 @@ func (g *ExprGraph) AddNode(n *Node) (retVal *Node) {
 		return existing
 	}
 
-	if n.isConstant() {
-		n = n.clone()
-		g.constants = g.constants.Add(n)
-		n.g = g
-	}
-
+	n = g.ownConstant(n)
 	g.addToAll(n)
 	g.byHash[hash] = n
+	return n
+}
+
+// ownConstant returns a copy of n for this graph if n is a constant, because several graphs can use the same one.
+func (g *ExprGraph) ownConstant(n *Node) *Node {
+	if !n.isConstant() {
+		return n
+	}
+	n = n.clone()
+	n.g = g
+	g.constants = g.constants.Add(n)
 	return n
 }
 
@@ -212,9 +213,13 @@ func (g *ExprGraph) RemoveNode(node graph.Node) {
 
 	hash := n.Hashcode()
 
-	delete(g.byHash, hash)
+	if others := g.evac[hash].remove(n); len(others) > 0 {
+		g.evac[hash] = others // and byHash still says that there are collisions
+	} else {
+		delete(g.byHash, hash)
+		delete(g.evac, hash)
+	}
 	delete(g.to, n)
-	g.evac[hash] = g.evac[hash].remove(n)
 	g.all = g.all.remove(n)
 }
 
@@ -318,8 +323,14 @@ func (g *ExprGraph) Constant(v Value) *Node {
 func (g *ExprGraph) String() string {
 	var buf bytes.Buffer
 	buf.WriteString("Graph: [\n")
-	for _, n := range g.byHash {
-		fmt.Fprintf(&buf, "\t%d: %s\n", n.Hashcode(), n)
+	for hash, n := range g.byHash {
+		nodes := Nodes{n}
+		if n == nil { // several nodes have this hash
+			nodes = g.evac[hash]
+		}
+		for _, n := range nodes {
+			fmt.Fprintf(&buf, "\t%d: %s\n", hash, n)
+		}
 	}
 	buf.WriteString("]")
 	return buf.String()

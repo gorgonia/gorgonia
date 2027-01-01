@@ -69,7 +69,7 @@ func (op *yoloOp) ReturnsPtr() bool { return false }
 func (op *yoloOp) CallsExtern() bool { return false }
 
 func (op *yoloOp) WriteHash(h hash.Hash) {
-	fmt.Fprintf(h, "YOLO{}(anchors: (%v))", op.anchors)
+	fmt.Fprintf(h, "YOLO{%v, %v, %v, %v, %v, %v}", op.anchors, op.masks, op.ignoreTresh, op.dimensions, op.numClasses, op.trainMode)
 }
 func (op *yoloOp) Hashcode() uint32 { return simpleHash(op) }
 
@@ -154,6 +154,7 @@ func (op *yoloOp) Do(inputs ...Value) (retVal Value, err error) {
 		if err != nil {
 			return nil, errors.Wrap(err, "Can't check YOLO input")
 		}
+		inputTensor = inputTensor.Clone().(tensor.Tensor) // evaluateYOLO_f32 changes it, and other ops can use it too
 		batchSize := inputTensor.Shape()[0]
 		stride := op.dimensions / inputTensor.Shape()[2]
 		gridSize := inputTensor.Shape()[2]
@@ -161,10 +162,10 @@ func (op *yoloOp) Do(inputs ...Value) (retVal Value, err error) {
 		numAnchors := len(op.anchors) / 2
 		currentAnchors := []float32{}
 		for i := range op.masks {
-			if op.masks[i] >= numAnchors {
+			if op.masks[i] < 0 || op.masks[i] >= numAnchors {
 				return nil, fmt.Errorf("Incorrect mask %v for anchors in YOLO layer", op.masks)
 			}
-			currentAnchors = append(currentAnchors, op.anchors[i*2], op.anchors[i*2+1])
+			currentAnchors = append(currentAnchors, op.anchors[op.masks[i]*2], op.anchors[op.masks[i]*2+1])
 		}
 		return op.evaluateYOLO_f32(inputTensor, batchSize, stride, gridSize, bboxAttributes, len(op.masks), currentAnchors)
 	}
@@ -190,10 +191,10 @@ func (op *yoloOp) Do(inputs ...Value) (retVal Value, err error) {
 	numAnchors := len(op.masks)
 	currentAnchors := []float32{}
 	for i := range op.masks {
-		if op.masks[i] >= (len(op.anchors) / 2) {
+		if op.masks[i] < 0 || op.masks[i] >= (len(op.anchors)/2) {
 			return nil, fmt.Errorf("Incorrect mask %v for anchors in YOLO layer [Training mode]", op.masks)
 		}
-		currentAnchors = append(currentAnchors, op.anchors[i*2], op.anchors[i*2+1])
+		currentAnchors = append(currentAnchors, op.anchors[op.masks[i]*2], op.anchors[op.masks[i]*2+1])
 	}
 
 	targets := []float32{}
