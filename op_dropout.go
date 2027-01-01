@@ -16,7 +16,7 @@ type randomGenF func() float64
 type dropoutOp struct {
 	probability float64
 	isTraining  bool
-	dropped     bool // whether the last run dropped elements. The derivative has to fit to it, also if the mode has changed since.
+	kept        []bool // the elements that the last run has kept, or nil if it kept all. The derivative has to fit to it, also if the mode has changed since.
 	rndGen      randomGenF
 }
 
@@ -78,7 +78,8 @@ func (op *dropoutOp) Do(inputs ...Value) (retVal Value, err error) {
 		return nil, fmt.Errorf("Can't check Dropout input: %w", err)
 	}
 
-	if op.dropped = op.probability != 0 && op.isTraining; !op.dropped {
+	if op.probability == 0 || !op.isTraining {
+		op.kept = nil
 		return inputTensor, nil
 	}
 
@@ -95,7 +96,8 @@ func (op *dropoutOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 		return nil, fmt.Errorf("Can't check Dropout input: %w", err)
 	}
 
-	if op.dropped = op.probability != 0 && op.isTraining; !op.dropped {
+	if op.probability == 0 || !op.isTraining {
+		op.kept = nil
 		return inputTensor, nil
 	}
 
@@ -105,23 +107,35 @@ func (op *dropoutOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 	return prealloc, nil
 }
 
+// resetKept makes room for which of n elements are kept.
+func (op *dropoutOp) resetKept(n int) {
+	if cap(op.kept) < n {
+		op.kept = make([]bool, n)
+	}
+	op.kept = op.kept[:n]
+}
+
 func (op *dropoutOp) do(input, output interface{}) {
 	keepProb := 1.0 - op.probability
 
 	switch v := input.(type) {
 	case []float32:
+		op.resetKept(len(v))
 		outputV := output.([]float32)
 		for i, d := range v {
 			r := float32(op.rndGen())
-			if r < float32(keepProb) {
+			op.kept[i] = r < float32(keepProb)
+			if op.kept[i] {
 				outputV[i] = d / float32(keepProb)
 			}
 		}
 	case []float64:
+		op.resetKept(len(v))
 		outputV := output.([]float64)
 		for i, d := range v {
 			r := op.rndGen()
-			if r < keepProb {
+			op.kept[i] = r < keepProb
+			if op.kept[i] {
 				outputV[i] = d / keepProb
 			}
 		}
@@ -204,10 +218,9 @@ func (op *dropoutDiffOp) Do(values ...Value) (Value, error) {
 func (op *dropoutDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal Value, err error) {
 	input := inputs[0].(*tensor.Dense)
 	result := prealloc.(*tensor.Dense)
-	output := inputs[1].(*tensor.Dense)
 	outGrad := inputs[2].(*tensor.Dense)
 
-	if !op.dropped {
+	if op.kept == nil {
 		return prealloc, tensor.Copy(result, outGrad)
 	}
 	keepProb := 1 - op.probability // the elements that Do keeps are divided by this
@@ -216,10 +229,9 @@ func (op *dropoutDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal 
 	case Float64:
 		dy := outGrad.Float64s()
 		dx := result.Float64s()
-		outputA := output.Float64s()
 
 		for i := 0; i < len(dy); i++ {
-			if outputA[i] != 0 {
+			if op.kept[i] {
 				dx[i] = dy[i] / keepProb
 			} else {
 				dx[i] = 0.0
@@ -228,10 +240,9 @@ func (op *dropoutDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal 
 	case Float32:
 		dy := outGrad.Float32s()
 		dx := result.Float32s()
-		outputA := output.Float32s()
 
 		for i := 0; i < len(dy); i++ {
-			if outputA[i] != 0 {
+			if op.kept[i] {
 				dx[i] = dy[i] / float32(keepProb)
 			} else {
 				dx[i] = 0.0

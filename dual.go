@@ -205,7 +205,8 @@ func dvUnitManaged(v Value, op *ExternalOp) (*dualValue, error) {
 	if err != nil {
 		return nil, err
 	}
-	retVal.d = d
+	op.Signal() // the memory can have been used before, by work that is still queued
+	retVal.d = ZeroValue(d)
 
 	return retVal, nil
 }

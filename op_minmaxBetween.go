@@ -168,12 +168,17 @@ func minmaxSymDiff(a, b *Node, out *Node, grad *Node) (Nodes, error) {
 }
 
 func minmaxAutoDiff(ctx ExecutionContext, a, b *Node, output *Node) (err error) {
-	adv, bdv, outdv := getDV3(a, b, output)
+	// These ops run on the CPU, but a and b can be on another device
+	av, _, err := a.ValueOnDevice(CPU, ctx.External)
+	if err != nil {
+		return errors.Wrapf(err, "Cannot get value of %v on %v", a, CPU)
+	}
+	outdv := output.boundTo.(*dualValue)
 
 	// The derivative goes to a where it is the result, and to b everywhere else, like in minmaxSymDiff
-	eq := newEBOByType(eqOpType, TypeOf(adv.Value), TypeOf(outdv.Value))
+	eq := newEBOByType(eqOpType, TypeOf(av), TypeOf(outdv.Value))
 	eq.retSame = true
-	mask, err := eq.Do(adv.Value, outdv.Value)
+	mask, err := eq.Do(av, outdv.Value)
 	if err != nil {
 		return errors.Wrap(err, "Unable to get mask")
 	}
@@ -186,8 +191,8 @@ func minmaxAutoDiff(ctx ExecutionContext, a, b *Node, output *Node) (err error) 
 		return errors.Wrap(err, "Unable to get the derivative of b")
 	}
 
-	if err = addDeriv(adv, gradA); err != nil {
+	if err = addDerivFrom(ctx, a, gradA, CPU); err != nil {
 		return err
 	}
-	return addDeriv(bdv, gradB)
+	return addDerivFrom(ctx, b, gradB, CPU)
 }

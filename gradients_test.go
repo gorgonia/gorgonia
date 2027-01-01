@@ -71,6 +71,16 @@ func gradientCases() map[string]func(input func(shape ...int) *Node) (*Node, err
 		"Conv2d": func(in in) (*Node, error) {
 			return Conv2d(in(2, 3, 5, 6), in(4, 3, 3, 3), tensor.Shape{3, 3}, []int{1, 1}, []int{1, 1}, []int{1, 1})
 		},
+		// In a build with CUDA the first ops run on the GPU, and the others don't
+		"Reshape after Tanh": func(in func(...int) *Node) (*Node, error) {
+			return SoftMax(Must(Reshape(Must(Tanh(Must(Add(in(2, 6), in(2, 6))))), tensor.Shape{3, 4})))
+		},
+		"MaxBetween after Tanh": func(in func(...int) *Node) (*Node, error) {
+			return MaxBetween(Must(Tanh(in(3, 4))), Must(Square(in(3, 4))))
+		},
+		"MinBetween before Tanh": func(in func(...int) *Node) (*Node, error) {
+			return Tanh(Must(MinBetween(Must(Tanh(in(3, 4))), Must(Square(in(3, 4))))))
+		},
 		"Dropout 0.2":    dropout(0.2),
 		"Dropout 0.5":    dropout(0.5),
 		"Dropout 0":      dropout(0),
@@ -265,7 +275,18 @@ func TestGradients(t *testing.T) {
 				for _, dt := range []tensor.Dtype{Float64, Float32} {
 					for _, machine := range []string{"lisp", "tape"} {
 						g := newGradientGraph(t, build, dt, &values, use)
-						check := func(i int, grad Value) {
+						var m VM
+						if machine == "lisp" {
+							m = NewLispMachine(g.ExprGraph, opts...)
+						} else {
+							_, err := Grad(g.cost, g.inputs...)
+							require.NoError(t, err)
+							m = NewTapeMachine(g.ExprGraph, append([]VMOpt{BindDualValues(g.inputs...)}, opts...)...)
+						}
+						require.NoError(t, m.RunAll(), "%s, %v, input used %s", machine, dt, when)
+						for i, x := range g.inputs {
+							grad, err := x.Grad()
+							require.NoError(t, err)
 							got := toFloat64s(grad)
 							require.Len(t, got, len(want[i]))
 							for j := range got {
@@ -276,22 +297,7 @@ func TestGradients(t *testing.T) {
 								require.InDelta(t, want[i][j], got[j], tolerance, "%s, %v, input %d used %s, element %d", machine, dt, i, when, j)
 							}
 						}
-						run := func(m VM) {
-							defer m.Close()
-							require.NoError(t, m.RunAll(), "%s, %v, input used %s", machine, dt, when)
-						}
-						if machine == "lisp" {
-							run(NewLispMachine(g.ExprGraph, opts...))
-						} else {
-							_, err := Grad(g.cost, g.inputs...)
-							require.NoError(t, err)
-							run(NewTapeMachine(g.ExprGraph, append([]VMOpt{BindDualValues(g.inputs...)}, opts...)...))
-						}
-						for i, x := range g.inputs {
-							grad, err := x.Grad()
-							require.NoError(t, err)
-							check(i, grad)
-						}
+						m.Close() // not earlier, because memory on a GPU is freed then
 					}
 				}
 			}
@@ -496,4 +502,56 @@ func TestGrad_unrelatedCosts(t *testing.T) {
 		require.InDelta(t, 6.0, grads[0].Value().Data(), 1e-12, name)
 		m.Close()
 	}
+}
+
+// The derivative of the output is for its own consumers only, also if the input is a scalar that other ops use.
+func TestLispMachine_gradientOfScalar(t *testing.T) {
+	g := NewGraph()
+	x := NewScalar(g, Float64, WithName("x"), WithValue(2.0))
+	y := Must(Reshape(x, tensor.Shape{1, 1}))
+	five := NodeFromAny(g, tensor.New(tensor.WithShape(1, 1), tensor.WithBacking([]float64{5})), WithName("five"))
+	Must(Add(Must(Sum(Must(HadamardProd(y, five)))), Must(Square(x))))
+	m := NewLispMachine(g)
+	defer m.Close()
+	require.NoError(t, m.RunAll())
+	for n, want := range map[*Node]float64{x: 9, y: 5} {
+		grad, err := n.Grad()
+		require.NoError(t, err)
+		require.Equal(t, []float64{want}, toFloat64s(grad), "%v", n)
+	}
+}
+
+// An element that is 0 can be kept too.
+func TestDropout_gradientOfZero(t *testing.T) {
+	for _, dt := range []tensor.Dtype{Float64, Float32} {
+		x := tensor.New(tensor.WithShape(4), tensor.Of(dt))
+		r := []float64{0, 0.9, 0.1, 0.8}
+		op := newDropoutOp(0.5, func() float64 { r = append(r[1:], r[0]); return r[3] })
+		y, err := op.Do(x)
+		require.NoError(t, err)
+		grad, err := (&dropoutDiffOp{op}).Do(x, y, tensor.Ones(dt, 4))
+		require.NoError(t, err)
+		require.Equal(t, []float64{2, 0, 2, 0}, toFloat64s(grad))
+	}
+}
+
+// If the derivative of an op fails, the scalar keeps what other ops have added to it.
+func TestElemBinOp_gradientAfterError(t *testing.T) {
+	g := NewGraph()
+	x := NewScalar(g, Float64, WithName("x"), WithValue(2.0))
+	y := NodeFromAny(g, tensor.New(tensor.WithBacking([]float64{1, 2})), WithName("y"))
+	z := Must(HadamardProd(x, y))
+	for n, v := range map[*Node]*dualValue{
+		x: {Value: NewF64(2), d: NewF64(7)},
+		y: {Value: y.Value(), d: tensor.New(tensor.WithBacking([]float64{0, 0}))},
+		z: {Value: tensor.New(tensor.WithBacking([]float64{2, 4})), d: tensor.New(tensor.WithBacking([]float64{1, 1, 1}))}, // the wrong size
+	} {
+		n.boundTo = v
+	}
+	m := NewLispMachine(g)
+	defer m.Close()
+	require.Error(t, z.op.(ADOp).DoDiff(ExecutionContext{External: m, Device: CPU}, Nodes{x, y}, z))
+	grad, err := x.Grad()
+	require.NoError(t, err)
+	require.Equal(t, []float64{7}, toFloat64s(grad))
 }

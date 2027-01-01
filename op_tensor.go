@@ -1503,42 +1503,16 @@ func (op reshapeOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (er
 		return
 	}
 	x := inputs[0]
-	xdv, ydv := getDV(x, output)
+	_, ydv := getDV(x, output)
 	if ydv.d.Dtype() == Bool {
 		return nil // it has no derivative, and can't be added
 	}
 	back := reshapeOp{from: op.to, to: op.from}
-	dev := x.Device()
-	if dev == CPU && output.Device() == CPU {
-		return addDerivOf(xdv, back, ydv.d)
-	}
-
-	// The memory is on another device, so that has to do the addition
-	xd, extra, err := x.GradOnDevice(dev, ctx.External)
-	if err != nil {
-		return errors.Wrapf(err, gradOnDeviceFail, x, dev)
-	}
-	if extra {
-		defer ctx.PutValue(dev, xd)
-	}
-	yd, extra, err := output.GradOnDevice(dev, ctx.External)
-	if err != nil {
-		return errors.Wrapf(err, gradOnDeviceFail, output, dev)
-	}
-	if extra {
-		defer ctx.PutValue(dev, yd)
-	}
-	d, err := back.Do(yd)
+	d, err := back.Do(ydv.d)
 	if err != nil {
 		return errors.Wrapf(err, doFail, back)
 	}
-	add := NewAddOp(x, x, ctx)
-	add.Device = dev
-	add.UseUnsafe = true
-	if d, err = add.Do(xd, d); err != nil {
-		return errors.Wrapf(err, doFail, add)
-	}
-	return xdv.SetDeriv(d)
+	return addDerivFrom(ctx, x, d, output.Device())
 }
 
 /* PRIVATE FUNCTIONS */

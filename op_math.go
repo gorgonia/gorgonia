@@ -254,6 +254,16 @@ func (op elemBinOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (er
 	// The derivative of a scalar is summed up below if the result is a tensor. What other ops have added to it before must not be part of
 	// the sum, because it would be counted once for each element.
 	var before [2]Value
+	defer func() {
+		if err == nil {
+			return
+		}
+		for i, d := range before {
+			if d != nil {
+				inputs[i].boundTo.(*dualValue).SetDeriv(d)
+			}
+		}
+	}()
 	if !output.IsScalar() {
 		for i, in := range inputs {
 			if indv := in.boundTo.(*dualValue); in.IsScalar() {

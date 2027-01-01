@@ -1358,7 +1358,7 @@ type BatchNormOp struct {
 	training bool
 
 	// trained is whether the last run was one for training. The derivative has to fit to it, also if the mode has changed since.
-	trained *bool
+	trained bool
 }
 
 // Arity
@@ -1636,7 +1636,7 @@ func (op *BatchNormOp) f64s(input, output *tensor.Dense) (err error) {
 
 	var alpha, beta []float64
 
-	*op.trained = op.training
+	op.trained = op.training
 	if op.training {
 		saveMean, saveVar := op.updateStatsF64(batchSize, channels, spatialDim, input)
 		alpha, beta = op.calculateAlphaAndBetaF64(batchSize, channels, spatialDim, saveMean, saveVar)
@@ -1781,7 +1781,7 @@ func (op *BatchNormOp) f32s(input, output *tensor.Dense) (err error) {
 
 	var alpha, beta []float32
 
-	*op.trained = op.training
+	op.trained = op.training
 	if op.training {
 		saveMean, saveVar := op.updateStatsF32(batchSize, channels, spatialDim, input)
 		alpha, beta = op.calculateAlphaAndBetaF32(batchSize, channels, spatialDim, saveMean, saveVar)
@@ -1947,7 +1947,7 @@ func (op *batchnormDiffOp) f64s(input, prealloc, outGrad *tensor.Dense) (err err
 			// grad_mean = dySum / N
 			gradMean := sum / float64(n)
 
-			if *op.trained {
+			if op.trained {
 				k := float64(dotp*invstd*invstd) / float64(n)
 
 				for s := 0; s < n; s++ {
@@ -1989,7 +1989,7 @@ func (op *batchnormDiffOp) f64s(input, prealloc, outGrad *tensor.Dense) (err err
 			// grad_mean = dySum / N
 			gradMean := sum / float64(n)
 
-			if *op.trained {
+			if op.trained {
 				for s := 0; s < batchSize; s++ {
 					for d := 0; d < spatialDim; d++ {
 						i := s*channels*spatialDim + c*spatialDim + d
@@ -2049,7 +2049,7 @@ func (op *batchnormDiffOp) f32s(input, prealloc, outGrad *tensor.Dense) (err err
 			// grad_mean = dySum / N
 			gradMean := sum / float32(n)
 
-			if *op.trained {
+			if op.trained {
 				k := float32(dotp*invstd*invstd) / float32(n)
 
 				for s := 0; s < n; s++ {
@@ -2091,7 +2091,7 @@ func (op *batchnormDiffOp) f32s(input, prealloc, outGrad *tensor.Dense) (err err
 			// grad_mean = dySum / N
 			gradMean := sum / float32(n)
 
-			if *op.trained {
+			if op.trained {
 				for s := 0; s < batchSize; s++ {
 					for d := 0; d < spatialDim; d++ {
 						i := s*channels*spatialDim + c*spatialDim + d
