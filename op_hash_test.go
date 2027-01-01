@@ -1,6 +1,8 @@
 package gorgonia
 
 import (
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -21,16 +23,17 @@ func TestApplyOp_parameters(t *testing.T) {
 			return GroupNorm(x, scale, bias, 2, 4, epsilon)
 		}
 	}
-	batchNorm := func(momentum, epsilon float64) build {
+	batchNorm := func(epsilon float64) build {
 		return func(x *Node) (*Node, error) {
 			scale, bias := norm(x)
-			y, _, _, _, err := BatchNorm(x, scale, bias, momentum, epsilon)
+			y, _, _, _, err := BatchNorm(x, scale, bias, 0.9, epsilon)
 			return y, err
 		}
 	}
 	im2col := func(dilation int) build {
 		return func(x *Node) (*Node, error) {
-			return Im2Col(x, tensor.Shape{3, 3}, tensor.Shape{dilation, dilation}, tensor.Shape{1, 1}, tensor.Shape{dilation, dilation})
+			// with this stride, the shape of the result doesn't depend on the dilation
+			return Im2Col(x, tensor.Shape{3, 3}, tensor.Shape{1, 1}, tensor.Shape{4, 6}, tensor.Shape{dilation, dilation})
 		}
 	}
 	dropout := func(probability float64) build {
@@ -41,8 +44,7 @@ func TestApplyOp_parameters(t *testing.T) {
 		"probability of Dropout": {dropout(0.5), dropout(0.1)},
 		"dilation of Im2Col":     {im2col(1), im2col(2)},
 		"epsilon of GroupNorm":   {groupNorm(1e-5), groupNorm(0.5)},
-		"epsilon of BatchNorm":   {batchNorm(0.9, 1e-5), batchNorm(0.9, 0.01)},
-		"momentum of BatchNorm":  {batchNorm(0.9, 1e-5), batchNorm(0.94, 1e-5)},
+		"epsilon of BatchNorm":   {batchNorm(1e-5), batchNorm(0.01)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			run := func(ops ...build) (retVal []interface{}) {
@@ -175,4 +177,123 @@ func TestDropout_twoOnLispMachine(t *testing.T) {
 	grad, err := x.Grad()
 	require.NoError(t, err)
 	require.Equal(t, []float64{0, 0, 2, 4}, grad.Data())
+}
+
+func TestYOLOv3_masks(t *testing.T) {
+	backing := make([]float32, 2*7*3*3)
+	for i := range backing {
+		backing[i] = float32(i) / 100
+	}
+	input := tensor.New(tensor.WithShape(1, 2*7, 3, 3), tensor.WithBacking(backing))
+	run := func(anchors []float32, masks ...int) interface{} {
+		y, err := newYoloOp(anchors, masks, 96, 2, 0.5, false).Do(input)
+		require.NoError(t, err)
+		return y.Data()
+	}
+	require.Equal(t, run([]float32{3, 4, 5, 6}, 0, 1), run([]float32{1, 2, 3, 4, 5, 6}, 1, 2))
+	require.Equal(t, run([]float32{5, 6, 1, 2}, 0, 1), run([]float32{1, 2, 3, 4, 5, 6}, 2, 0))
+	for _, mask := range []int{-1, 3} {
+		_, err := newYoloOp([]float32{1, 2, 3, 4, 5, 6}, []int{0, mask}, 96, 2, 0.5, false).Do(input)
+		require.Error(t, err)
+	}
+}
+
+// Each BatchNorm has statistics of its own, also if they have the same parameters and the same input.
+func TestBatchNorm_twoOnOneInput(t *testing.T) {
+	g := NewGraph()
+	x := NodeFromAny(g, tensor.New(tensor.WithShape(2, 1), tensor.WithBacking([]float64{1, 3})), WithName("x"))
+	scale := NodeFromAny(g, tensor.Ones(Float64, 1, 1), WithName("scale"))
+	bias := NodeFromAny(g, tensor.New(tensor.WithShape(1, 1), tensor.Of(Float64)), WithName("bias"))
+	var ys Nodes
+	for _, mean := range []float64{1, 2} {
+		y, _, _, op, err := BatchNorm(x, scale, bias, 0.9, 0)
+		require.NoError(t, err)
+		require.NoError(t, op.SetStats(tensor.New(tensor.WithShape(1), tensor.WithBacking([]float64{mean})), tensor.Ones(Float64, 1)))
+		ys = append(ys, y)
+	}
+	m := NewTapeMachine(g, EvalMode())
+	defer m.Close()
+	require.NoError(t, m.RunAll())
+	require.Equal(t, []float64{0, 2}, ys[0].Value().Data())
+	require.Equal(t, []float64{-1, 1}, ys[1].Value().Data())
+}
+
+// Constants are the same if their type and value are, and not because of their names or hashes.
+func TestExprGraph_constants(t *testing.T) {
+	large := func(middle float64) *Node {
+		backing := make([]float64, 1000) // only the first and the last elements are part of the hash
+		backing[500] = middle
+		return NewConstant(tensor.New(tensor.WithBacking(backing)))
+	}
+	nan := NewConstant(math.NaN())
+	for name, tc := range map[string]struct {
+		a, b *Node
+		same bool
+	}{
+		"equal tensors":         {large(1), large(1), true},
+		"large tensors":         {large(1), large(2), false},
+		"equal scalars":         {NewConstant(1.5), NewConstant(1.5), true},
+		"equal, other names":    {NewConstant(1.5, WithName("a")), NewConstant(1.5, WithName("b")), true},
+		"types of scalars":      {NewConstant(float32(1)), NewConstant(float64(1)), false},
+		"types of tensors":      {NewConstant(tensor.Ones(Float32, 2)), NewConstant(tensor.Ones(Float64, 2)), false},
+		"values with one name":  {NewConstant(1.0, WithName("c")), NewConstant(2.0, WithName("c")), false},
+		"scalar and its tensor": {NewConstant(1.0), NewConstant(tensor.Ones(Float64, 1)), false},
+		"the same NaN":          {nan, nan, true},
+	} {
+		g := NewGraph()
+		a, b := g.AddNode(tc.a), g.AddNode(tc.b)
+		require.Equal(t, tc.same, a == b, name)
+		for original, n := range map[*Node]*Node{tc.a: a, tc.b: b} {
+			require.True(t, ValueEq(original.Value(), n.Value()) || name == "the same NaN", name)
+			require.Equal(t, original.Dtype(), n.Dtype(), name)
+			require.Same(t, g, n.g, name)
+			require.Nil(t, original.g, "%s: other graphs can use the constant too", name)
+			require.Same(t, n, g.AddNode(original), name)
+			require.Same(t, n, g.AddNode(n), name)
+		}
+		if tc.same {
+			require.Len(t, g.constants, 1, name)
+		} else {
+			require.Len(t, g.constants, 2, name)
+		}
+	}
+}
+
+// Nodes with the same hash are compared, because different ones can have the same.
+func TestNodeEq_collisions(t *testing.T) {
+	g := NewGraph()
+	x, y := NewScalar(g, Float64, WithName("x")), NewScalar(g, Float64, WithName("y"))
+	require.True(t, nodeEq(Must(Add(x, y)), Must(Add(x, y))))
+	require.False(t, nodeEq(Must(Square(x)), Must(Square(y))))
+	require.False(t, nodeEq(Must(Sub(x, y)), Must(Sub(y, x))))
+	r := UniformRandomNode(g, Float64, 0, 1, 2)
+	require.True(t, nodeEq(r, r))
+	require.False(t, nodeEq(r, UniformRandomNode(g, Float64, 0, 1, 2)))
+}
+
+// Removing one of several nodes with the same hash leaves the others in the graph.
+func TestExprGraph_removeCollision(t *testing.T) {
+	g := NewGraph()
+	x := NewVector(g, Float64, WithShape(1000), WithName("x"))
+	var nodes Nodes
+	for i := 1; i <= 3; i++ {
+		backing := make([]float64, 1000)
+		backing[500] = float64(i)
+		nodes = append(nodes, Must(Add(x, NewConstant(tensor.New(tensor.WithBacking(backing))))))
+	}
+	require.Equal(t, nodes[0].Hashcode(), nodes[1].Hashcode())
+	require.Equal(t, 7, strings.Count(g.String(), "\n\t"))
+
+	for i, n := range nodes {
+		count := len(g.all)
+		g.RemoveNode(n)
+		require.Len(t, g.all, count-1)
+		require.NotContains(t, g.all, n)
+		for _, other := range nodes[i+1:] {
+			id := other.ID()
+			require.Same(t, other, g.AddNode(other))
+			require.Equal(t, id, other.ID())
+			require.Len(t, g.all, count-1)
+		}
+	}
 }

@@ -573,16 +573,17 @@ func (op *ctcLossDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, 
 	targetLengthsT := inputs[3].(*tensor.Dense)
 	gradOutT := inputs[4]
 
+	var err error
 	switch logProbsT.Dtype() {
 	case Float64:
-		op.f64s(logProbsT, targetsT, inputLengthsT, targetLengthsT, prealloc.(*tensor.Dense), gradOutT.(*F64))
+		err = op.f64s(logProbsT, targetsT, inputLengthsT, targetLengthsT, prealloc.(*tensor.Dense), gradOutT.(*F64))
 	case Float32:
-		op.f32s(logProbsT, targetsT, inputLengthsT, targetLengthsT, prealloc.(*tensor.Dense), gradOutT.(*F32))
+		err = op.f32s(logProbsT, targetsT, inputLengthsT, targetLengthsT, prealloc.(*tensor.Dense), gradOutT.(*F32))
 	default:
 		log.Panicf("%T type is not supported for CTCLoss op", logProbsT.Dtype())
 	}
 
-	return prealloc, nil
+	return prealloc, err
 }
 
 func (op *ctcLossDiffOp) f64s(logProbsT, targetsT, inputLengthsT, targetLengthsT, gradT *tensor.Dense, gradOutT *F64) error {

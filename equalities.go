@@ -186,13 +186,17 @@ func nodeEq(a, b *Node) bool {
 			return false
 		}
 		if a.isRandom() || b.isRandom() {
-			return a.isRandom() && b.isRandom() && a.op.Hashcode() == b.op.Hashcode()
+			return a.isRandom() && b.isRandom() && a.op.(randomOp).id == b.op.(randomOp).id
 		}
 		return a.name == b.name
 	}
 
 	if b.isInput() {
 		return false
+	}
+
+	if a.isConstant() || b.isConstant() {
+		return a.isConstant() && b.isConstant() && a.t == b.t && sameConstant(a.op.(constant), b.op.(constant))
 	}
 
 	// hashcode is good for comparing Op (TODO: benchmark this vs reflect.DeepEq)
@@ -212,5 +216,17 @@ func nodeEq(a, b *Node) bool {
 		return false
 	}
 
+	// The children are in the graph already, so equal ones are the same node
+	for i, child := range a.children {
+		if child != b.children[i] {
+			return false
+		}
+	}
+
 	return true
+}
+
+// sameConstant returns whether two constants of the same type have the same value.
+func sameConstant(a, b constant) bool {
+	return a.Value() == b.Value() || ValueEq(a.Value(), b.Value()) // the first one is also true for the same NaN
 }

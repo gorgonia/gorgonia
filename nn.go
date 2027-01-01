@@ -2,6 +2,7 @@ package gorgonia
 
 import (
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	rng "github.com/leesper/go_rng"
@@ -401,6 +402,7 @@ func BatchNorm(x, scale, bias *Node, momentum, epsilon float64) (retVal, γ, β 
 	}
 
 	op = &BatchNormOp{
+		id:       atomic.AddInt64(&batchNormID, 1),
 		momentum: momentum,
 		epsilon:  epsilon,
 

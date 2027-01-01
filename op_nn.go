@@ -1350,6 +1350,8 @@ func (op *clampOp) String() string   { return fmt.Sprintf("ConstClamp{%f, %f}()"
 // 	γ(x - μ) / σ + β
 // γ is the scaling factor and β is the offset factor. These are created by BatchNorm()
 type BatchNormOp struct {
+	id int64 // each one has running statistics of its own, so two of them must not be treated as a common subexpression
+
 	momentum float64 // momentum for the moving average
 	epsilon  float64 // small variance to be added to avoid dividing by 0
 	dims     int     // 2 or 4. defaults to 4
@@ -1367,6 +1369,8 @@ type BatchNormOp struct {
 	// trained is whether the last run was one for training. The derivative has to fit to it, also if the mode has changed since.
 	trained bool
 }
+
+var batchNormID int64
 
 // Arity
 func (op *BatchNormOp) Arity() int { return 1 }
@@ -1417,7 +1421,7 @@ func (op *BatchNormOp) OverwritesInput() int { return -1 }
 
 // WriteHash ...
 func (op *BatchNormOp) WriteHash(h hash.Hash) {
-	fmt.Fprintf(h, "batchnorm-%v-%v", op.momentum, op.epsilon)
+	fmt.Fprintf(h, "batchnorm-%v-%v-#%d", op.momentum, op.epsilon, op.id)
 }
 
 // Hashcode ...
