@@ -1,5 +1,5 @@
-// Package safetensors reads Hugging Face .safetensors weight files into
-// Gorgonia dense tensors without external dependencies.
+// Package safetensors reads and writes Hugging Face .safetensors weight files
+// using Gorgonia dense tensors without external dependencies.
 package safetensors
 
 import (

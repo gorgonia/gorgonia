@@ -11,17 +11,33 @@ import (
 )
 
 // CrossEntropy returns the mean cross entropy between the softmax of logits, a matrix of shape (samples, classes), and
-// targets, a vector of type Int with the class of each sample. It runs on the CPU only.
+// targets, a vector of type Int with the class of each sample.
 //
 // With label smoothing, the target distribution is a mixture of the given class (1 - smoothing) and all classes evenly (smoothing).
 func CrossEntropy(logits, targets *Node, smoothing float64) (*Node, error) {
 	if smoothing < 0 || smoothing > 1 {
 		return nil, errors.Errorf("Expected a label smoothing in [0, 1]. Got %v", smoothing)
 	}
-	return ApplyOp(crossEntropyOp{smoothing}, logits, targets)
+	return ApplyOp(crossEntropyOp{smoothing: smoothing}, logits, targets)
 }
 
-type crossEntropyOp struct{ smoothing float64 }
+// CrossEntropyIgnore returns the mean cross entropy between the softmax of logits
+// (shape [samples, classes]) and targets (shape [samples], dtype Int), ignoring
+// samples whose target equals ignoreIndex. Ignored samples contribute 0 to both
+// loss and gradient, and the mean is taken over the non-ignored samples (or 0 if
+// all samples are ignored).
+func CrossEntropyIgnore(logits, targets *Node, smoothing float64, ignoreIndex int) (*Node, error) {
+	if smoothing < 0 || smoothing > 1 {
+		return nil, errors.Errorf("Expected a label smoothing in [0, 1]. Got %v", smoothing)
+	}
+	return ApplyOp(crossEntropyOp{smoothing: smoothing, hasIgnore: true, ignoreIndex: ignoreIndex}, logits, targets)
+}
+
+type crossEntropyOp struct {
+	smoothing   float64
+	hasIgnore   bool
+	ignoreIndex int
+}
 
 func (op crossEntropyOp) Arity() int { return 2 }
 
@@ -58,6 +74,9 @@ func (op crossEntropyOp) check(inputs []Value) (logits *tensor.Dense, targets []
 	}
 	targets = t.Ints()
 	for i, c := range targets {
+		if op.hasIgnore && c == op.ignoreIndex {
+			continue
+		}
 		if c < 0 || c >= logits.Shape()[1] {
 			return nil, nil, errors.Errorf("The target of sample %d is class %d, but there are %d classes", i, c, logits.Shape()[1])
 		}
@@ -88,6 +107,9 @@ func (op crossEntropyOp) OverwritesInput() int  { return -1 }
 func (op crossEntropyOp) WriteHash(h hash.Hash) { fmt.Fprint(h, op.String()) }
 func (op crossEntropyOp) Hashcode() uint32      { return simpleHash(op) }
 func (op crossEntropyOp) String() string {
+	if op.hasIgnore {
+		return fmt.Sprintf("CrossEntropy{smoothing=%v, ignore=%d}", op.smoothing, op.ignoreIndex)
+	}
 	return fmt.Sprintf("CrossEntropy{smoothing=%v}", op.smoothing)
 }
 func (op crossEntropyOp) DiffWRT(inputs int) []bool { return []bool{true, false} }
@@ -160,7 +182,12 @@ func maxAndLogSum[T float](row []T) (max, logSum float64) {
 
 func crossEntropy[T float](op crossEntropyOp, logits []T, targets []int) (loss float64) {
 	c := len(logits) / len(targets)
+	active := 0
 	for i, target := range targets {
+		if op.hasIgnore && target == op.ignoreIndex {
+			continue
+		}
+		active++
 		row := chunk(logits, i, c)
 		max, logSum := maxAndLogSum(row)
 		loss -= (1 - op.smoothing) * (float64(row[target]) - max - logSum)
@@ -172,15 +199,33 @@ func crossEntropy[T float](op crossEntropyOp, logits []T, targets []int) (loss f
 			loss -= op.smoothing * sum / float64(c)
 		}
 	}
-	return loss / float64(len(targets))
+	if active == 0 {
+		return 0
+	}
+	return loss / float64(active)
 }
 
 func crossEntropyDiff[T float](op crossEntropyOp, out, logits []T, targets []int, grad float64) {
 	n := len(targets)
 	c := len(logits) / n
-	scale := grad / float64(n)
+	active := 0
+	for _, target := range targets {
+		if !op.hasIgnore || target != op.ignoreIndex {
+			active++
+		}
+	}
+	if active == 0 {
+		clear(out)
+		return
+	}
+	scale := grad / float64(active)
 	for i, target := range targets {
-		row, dst := chunk(logits, i, c), chunk(out, i, c)
+		dst := chunk(out, i, c)
+		if op.hasIgnore && target == op.ignoreIndex {
+			clear(dst)
+			continue
+		}
+		row := chunk(logits, i, c)
 		max, logSum := maxAndLogSum(row)
 		for j, v := range row {
 			p := math.Exp(float64(v) - max - logSum)

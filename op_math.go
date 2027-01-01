@@ -76,14 +76,15 @@ func newElemBinOp(ot ʘBinaryOperatorType, a, b *Node) elemBinOp {
 func (op elemBinOp) Arity() int { return 2 }
 
 // elemBinOp has either of these types:
-// 		elemBinOp :: (Floats a) ⇒ Tensor a → Tensor a → Tensor a
-// 		elemBinOp :: (Floats a) ⇒ Tensor a → a → Tensor a
-//		elemBinOp :: (Floats a) ⇒ a → Tensor a → a
-//		elemBinOp :: (Floats a) ⇒ a → a → a
-//		elemBinOp :: (Floats a) ⇒ a → a → Bool
-// 		elemBinOp :: (Floats a) ⇒ Tensor a → Tensor a → Tensor Bool
-// 		elemBinOp :: (Floats a) ⇒ Tensor a → a → Tensor Bool
-//		elemBinOp :: (Floats a) ⇒ a → Tensor a → Bool
+//
+//	elemBinOp :: (Floats a) ⇒ Tensor a → Tensor a → Tensor a
+//	elemBinOp :: (Floats a) ⇒ Tensor a → a → Tensor a
+//	elemBinOp :: (Floats a) ⇒ a → Tensor a → a
+//	elemBinOp :: (Floats a) ⇒ a → a → a
+//	elemBinOp :: (Floats a) ⇒ a → a → Bool
+//	elemBinOp :: (Floats a) ⇒ Tensor a → Tensor a → Tensor Bool
+//	elemBinOp :: (Floats a) ⇒ Tensor a → a → Tensor Bool
+//	elemBinOp :: (Floats a) ⇒ a → Tensor a → Bool
 //
 // To make things clearer, it helps to consider elemBinOp to be the representation of
 // a dispatch table for different functions. In a sense it's "overloading" functions.
@@ -131,9 +132,10 @@ func (op elemBinOp) Type() hm.Type {
 }
 
 // elemBinOp has these allowed shapes:
-// 		op :: () → () → ()
-//		op :: () → (...) → (...)
-//		op :: (...) → () → (...)
+//
+//	op :: () → () → ()
+//	op :: () → (...) → (...)
+//	op :: (...) → () → (...)
 func (op elemBinOp) InferShape(inputs ...DimSizer) (retVal tensor.Shape, err error) {
 	shapeLogf("Inferring shape of %v", op)
 	enterLogScope()
@@ -190,10 +192,13 @@ func (op elemBinOp) InferShape(inputs ...DimSizer) (retVal tensor.Shape, err err
 
 // DiffWRT gives info on whether or not the operation is actually differentiable
 // For example, this is differentiable:
-//		c = a ** b
+//
+//	c = a ** b
+//
 // The result of the differentiation wrt to a and b would be:
-// 		dc/da = b * a ** (b-1)
-// 		dc/db = a ** b * ln(a)
+//
+//	dc/da = b * a ** (b-1)
+//	dc/db = a ** b * ln(a)
 //
 // However, operators like < and > are NOT differentiable
 //
@@ -222,15 +227,77 @@ func (op elemBinOp) SymDiff(inputs Nodes, output, gradNode *Node) (retVal Nodes,
 	}
 
 	b := op.ʘBinaryOperator.binOpType()
-
-	if retVal, err = ʘBinOpDiffExprs[b](inputs[0], inputs[1], output, gradNode); err == nil {
-		for _, n := range retVal {
-			n.setGroup(gradClust)
+	need0 := !output.isEager() || inputs[0].requiresGrad
+	need1 := !output.isEager() || inputs[1].requiresGrad
+	if output.isEager() && (!need0 || !need1) {
+		a, x := inputs[0], inputs[1]
+		switch b {
+		case addOpType:
+			retVal = Nodes{nil, nil}
+			if need0 {
+				retVal[0] = gradNode
+			}
+			if need1 {
+				retVal[1] = gradNode
+			}
+		case subOpType:
+			retVal = Nodes{nil, nil}
+			if need0 {
+				retVal[0] = gradNode
+			}
+			if need1 {
+				if retVal[1], err = Neg(gradNode); err != nil {
+					return nil, err
+				}
+			}
+		case mulOpType:
+			retVal = Nodes{nil, nil}
+			if need0 {
+				if retVal[0], err = HadamardProd(gradNode, x); err != nil {
+					return nil, err
+				}
+			}
+			if need1 {
+				if retVal[1], err = HadamardProd(gradNode, a); err != nil {
+					return nil, err
+				}
+			}
+		case divOpType:
+			retVal = Nodes{nil, nil}
+			var da *Node
+			if da, err = HadamardDiv(gradNode, x); err != nil {
+				return nil, err
+			}
+			if need0 {
+				retVal[0] = da
+			}
+			if need1 {
+				var d *Node
+				if d, err = HadamardProd(da, output); err != nil {
+					return nil, err
+				}
+				if retVal[1], err = Neg(d); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if retVal == nil {
+		if retVal, err = ʘBinOpDiffExprs[b](inputs[0], inputs[1], output, gradNode); err != nil {
+			return
 		}
 	}
 
-	// needed to handle scalar gradients such as b in the logit regression example
 	for i, grad := range retVal {
+		if grad == nil {
+			continue
+		}
+		if output.isEager() && !inputs[i].requiresGrad {
+			retVal[i] = nil
+			continue
+		}
+		grad.setGroup(gradClust)
+		// needed to handle scalar gradients such as b in the logit regression example
 		if inputs[i].IsScalar() && !grad.IsScalar() {
 			if retVal[i], err = Sum(grad); err != nil {
 				err = errors.Wrap(err, operationError)
@@ -419,7 +486,8 @@ func (op elemUnaryOp) supported() bool {
 func (op elemUnaryOp) Arity() int { return 1 }
 
 // all pointwise unary operations have this type:
-//		op :: (Arithable a) ⇒ a → a
+//
+//	op :: (Arithable a) ⇒ a → a
 func (op elemUnaryOp) Type() hm.Type {
 	a := hm.TypeVariable('a')
 	return hm.NewFnType(a, a)

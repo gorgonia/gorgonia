@@ -245,25 +245,46 @@ func (op broadcastOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
 		}
 		return ApplyOp(broadcastOp{ot: ot, pattern: rightPattern(axes), shapeA: output.Shape().Clone(), shapeB: n.Shape().Clone(), serial: op.serial}, grad, n)
 	}
+	needA := !output.isEager() || a.requiresGrad
+	needB := !output.isEager() || b.requiresGrad
 	var da, db *Node
 	var err error
 	switch op.ot {
 	case addOpType:
-		da, db = grad, grad
+		if needA {
+			da = grad
+		}
+		if needB {
+			db = grad
+		}
 	case subOpType:
-		da = grad
-		db, err = Neg(grad)
+		if needA {
+			da = grad
+		}
+		if needB {
+			db, err = Neg(grad)
+		}
 	case mulOpType:
-		if da, err = with(mulOpType, HadamardProd, grad, b, on[1]); err == nil {
+		if needA {
+			da, err = with(mulOpType, HadamardProd, grad, b, on[1])
+		}
+		if err == nil && needB {
 			db, err = with(mulOpType, HadamardProd, grad, a, on[0])
 		}
 	case divOpType:
-		if da, err = with(divOpType, HadamardDiv, grad, b, on[1]); err != nil {
-			break
-		}
-		// d(a/b)/db = -(a/b)/b
-		if db, err = HadamardProd(da, output); err == nil {
-			db, err = Neg(db)
+		if needA || needB {
+			if da, err = with(divOpType, HadamardDiv, grad, b, on[1]); err != nil {
+				break
+			}
+			// d(a/b)/db = -(a/b)/b
+			if needB {
+				if db, err = HadamardProd(da, output); err == nil {
+					db, err = Neg(db)
+				}
+			}
+			if !needA {
+				da = nil
+			}
 		}
 	}
 	if err != nil {
@@ -271,7 +292,7 @@ func (op broadcastOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
 	}
 	retVal := Nodes{da, db}
 	for i, n := range inputs {
-		if len(on[i]) == 0 {
+		if retVal[i] == nil || len(on[i]) == 0 {
 			continue
 		}
 		if retVal[i], err = Sum(retVal[i], on[i]...); err != nil {
@@ -282,7 +303,9 @@ func (op broadcastOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
 		}
 	}
 	for _, n := range retVal {
-		n.setGroup(gradClust)
+		if n != nil {
+			n.setGroup(gradClust)
+		}
 	}
 	return retVal, nil
 }

@@ -34,7 +34,7 @@ var _ VM = &EagerMachine{}
 //   - Only nodes created with RequiresGrad() (and whatever was computed from them) are differentiated.
 //   - The numerical stabilization rewrites (see UseStabilization) are not applied, because they would replace nodes that
 //     have already been computed, and which the user may still be holding. Use Log1p, Expm1, Softplus etc. explicitly.
-//   - Execution is on the CPU only.
+//   - Execution is on the CPU, unless the machine was created with NewMetalMachine.
 //
 // Backward and Grad use the values that the nodes hold at the time they are called. Do not modify a value (e.g. with a Solver or Let)
 // between computing a result and differentiating it.
@@ -43,6 +43,7 @@ var _ VM = &EagerMachine{}
 type EagerMachine struct {
 	g      *ExprGraph
 	engine tensor.Engine
+	device eagerDevice // nil for the CPU
 
 	noGrad    bool // when true, operations are executed but not recorded
 	evalMode  bool
@@ -106,11 +107,22 @@ func (m *EagerMachine) Reset() {
 	m.owned = nil
 	m.aliasCount = nil
 	m.hasReleased = false
+	if m.device != nil {
+		m.device.reset()
+	}
 }
 
-// Close does the same as Reset: the machine holds no external resources. It exists to satisfy the VM interface.
+// Close releases pooled memory and any device resources held by the machine.
 func (m *EagerMachine) Close() error {
-	m.Reset()
+	m.free = nil
+	m.freeF32 = nil
+	m.freeF64 = nil
+	m.owned = nil
+	m.aliasCount = nil
+	m.hasReleased = false
+	if m.device != nil {
+		return m.device.close()
+	}
 	return nil
 }
 
@@ -152,13 +164,44 @@ func (m *EagerMachine) Backward(loss *Node) error {
 		if err != nil {
 			return err
 		}
+		synced := false
+		acc, hasGPUAcc := m.device.(gradAccumulator)
 		for n, grad := range grads {
 			if !n.isArg() {
 				continue
 			}
-			if err = accumulateGrad(n, grad.Value()); err != nil {
+			gv := grad.value()
+			if hasGPUAcc {
+				dv, ok := n.boundTo.(*dualValue)
+				var dst Value
+				if ok {
+					dst = dv.d
+				}
+				if newD, err := acc.accumulateGrad(dst, gv); err != nil {
+					return errors.Wrapf(err, "Failed to accumulate the gradient of %v", n)
+				} else if newD != nil {
+					if !ok {
+						dv = &dualValue{Value: n.boundTo}
+						n.boundTo = dv
+					}
+					if err = dv.SetDeriv(newD); err != nil {
+						return errors.Wrapf(err, "Failed to accumulate the gradient of %v", n)
+					}
+					continue
+				}
+			}
+			if !synced {
+				if err = m.Sync(); err != nil {
+					return err
+				}
+				synced = true
+			}
+			if err = accumulateGrad(n, gv); err != nil {
 				return errors.Wrapf(err, "Failed to accumulate the gradient of %v", n)
 			}
+		}
+		if m.device != nil {
+			return m.device.lastErr()
 		}
 		return nil
 	})
@@ -190,8 +233,12 @@ func (m *EagerMachine) Grad(cost *Node, wrt ...*Node) (Nodes, error) {
 
 // ZeroGrad zeroes the accumulated gradients of the given nodes.
 func (m *EagerMachine) ZeroGrad(nodes ...*Node) {
+	acc, hasGPUAcc := m.device.(gradAccumulator)
 	for _, n := range nodes {
 		if dv, ok := n.boundTo.(*dualValue); ok && dv.d != nil {
+			if hasGPUAcc && acc.zeroGrad(dv.d) {
+				continue
+			}
 			dv.d = ZeroValue(dv.d)
 		}
 	}
@@ -350,7 +397,7 @@ func (m *EagerMachine) inferType(op Op, children Nodes) (hm.Type, error) {
 func (m *EagerMachine) exec(n *Node) error {
 	inputs := make([]Value, len(n.children))
 	for i, child := range n.children {
-		if inputs[i] = child.Value(); inputs[i] == nil {
+		if inputs[i] = child.value(); inputs[i] == nil {
 			return errors.Errorf("Cannot execute %v: input %d (%v) has no value", n.op, i, child)
 		}
 		if m.engine != nil {
@@ -359,6 +406,9 @@ func (m *EagerMachine) exec(n *Node) error {
 	}
 
 	if op, ok := n.op.(readOp); ok {
+		if err := m.Sync(); err != nil {
+			return err
+		}
 		*op.into = inputs[0]
 		return nil
 	}
@@ -384,6 +434,8 @@ func (m *EagerMachine) exec(n *Node) error {
 		} else {
 			v = inputs[0]
 		}
+	} else if m.device != nil {
+		v, err = m.doOnDevice(n, inputs)
 	} else {
 		v, err = m.do(n, inputs)
 	}
@@ -395,6 +447,11 @@ func (m *EagerMachine) exec(n *Node) error {
 	}
 	if m.engine != nil {
 		setEngine(v, m.engine)
+	}
+	if m.device != nil && (m.watchNaN || m.watchInf) {
+		if err = m.device.sync(); err != nil {
+			return errors.Wrapf(err, execFail, n.op, n)
+		}
 	}
 	if m.watchNaN && hasNaN(v, CPU) {
 		return errors.Errorf("NaN found in the result of %v", n)
@@ -760,6 +817,9 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 // recycle marks the end of Backward. What was used by it becomes available to the next one, and what wasn't is let go of.
 func (m *EagerMachine) recycle() {
 	m.inBackward = false
+	if m.device != nil {
+		m.device.recycle()
+	}
 	m.free = make(map[eagerBufKey][]Value, len(m.free))
 	for i, v := range m.used {
 		shape := v.Shape()
@@ -796,6 +856,26 @@ func (m *EagerMachine) backprop(output *Node, wrt Nodes) (map[*Node]*Node, error
 
 	keep := wrt.mapSet()
 	grads := map[*Node]*Node{output: m.g.AddNode(seed)}
+	br, _ := m.device.(backwardRecycler)
+	tryFreeGrad := func(g *Node) {
+		if br == nil || g == nil || g.boundTo == nil {
+			return
+		}
+		start, end, ok := br.trackedBackwardRange(g.boundTo)
+		if !ok {
+			return
+		}
+		for _, live := range grads {
+			if live == nil || live.boundTo == nil {
+				continue
+			}
+			lStart, lEnd := denseByteRange(live.boundTo)
+			if lStart != 0 && lStart < end && start < lEnd {
+				return
+			}
+		}
+		br.freeBackward(g.boundTo)
+	}
 	for _, n := range recordedHistory(output) {
 		grad, ok := grads[n]
 		if !ok || n.isArg() {
@@ -811,6 +891,7 @@ func (m *EagerMachine) backprop(output *Node, wrt Nodes) (map[*Node]*Node, error
 			return nil, errors.Wrapf(err, autodiffFail, n.op)
 		}
 
+		var replaced []*Node
 		diffs := n.diffWRT()
 		for i, child := range n.children {
 			if !child.requiresGrad || i >= len(diffs) || !diffs[i] {
@@ -823,6 +904,7 @@ func (m *EagerMachine) backprop(output *Node, wrt Nodes) (map[*Node]*Node, error
 				if grads[child], err = Add(sum, childGrads[i]); err != nil {
 					return nil, errors.Wrapf(err, "Failed to sum the gradients of %v", child)
 				}
+				replaced = append(replaced, sum, childGrads[i])
 				continue
 			}
 			grads[child] = childGrads[i]
@@ -830,6 +912,10 @@ func (m *EagerMachine) backprop(output *Node, wrt Nodes) (map[*Node]*Node, error
 
 		if !keep.Contains(n) {
 			delete(grads, n) // allows the memory to be reclaimed while still going through the rest
+			tryFreeGrad(grad)
+		}
+		for _, old := range replaced {
+			tryFreeGrad(old)
 		}
 	}
 	return grads, nil

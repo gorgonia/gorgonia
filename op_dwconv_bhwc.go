@@ -294,55 +294,435 @@ func (op dwConv2dBHWCOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error
 		return nil, err
 	}
 	xBHWC, filter := inputs[0], inputs[1]
-	c := xBHWC.Shape()[3]
-	gBCHW, err := Transpose(grad, 0, 3, 1, 2)
-	if err != nil {
-		return nil, err
-	}
-	var xBCHW *Node
-	bchwOp := conv2dOp{
-		pad:      op.pad,
-		stride:   op.stride,
-		dilation: [2]int{1, 1},
-		groups:   c,
-		bias:     op.hasBias,
-	}
 	retVal := make(Nodes, len(inputs))
 	for i := range inputs {
 		if inputs[i].isEager() && !inputs[i].requiresGrad {
 			continue
 		}
-		diff := conv2dDiffOp{conv2dOp: bchwOp, wrt: i}
+		diff := dwConv2dBHWCDiffOp{dwConv2dBHWCOp: op, wrt: i}
 		var children Nodes
 		switch i {
 		case 0:
-			sh := xBHWC.Shape()
-			diff.shape = [4]int{sh[0], sh[3], sh[1], sh[2]}
-			children = Nodes{filter, gBCHW}
+			copy(diff.shape[:], xBHWC.Shape())
+			children = Nodes{grad, filter}
 		case 1:
-			if xBCHW == nil {
-				xBCHW, err = Transpose(xBHWC, 0, 3, 1, 2)
-				if err != nil {
-					return nil, err
-				}
-			}
 			copy(diff.shape[:], filter.Shape())
-			children = Nodes{xBCHW, gBCHW}
+			children = Nodes{xBHWC, grad}
 		case 2:
 			diff.shape[0] = inputs[2].Shape()[0]
-			children = Nodes{gBCHW}
+			children = Nodes{grad}
 		}
 		g, err := ApplyOp(diff, children...)
 		if err != nil {
 			return nil, err
 		}
-		if i == 0 {
-			g, err = Transpose(g, 0, 2, 3, 1)
-			if err != nil {
-				return nil, err
-			}
-		}
 		retVal[i] = g
 	}
 	return retVal, nil
+}
+
+type dwConv2dBHWCDiffOp struct {
+	dwConv2dBHWCOp
+	wrt   int
+	shape [4]int
+}
+
+func (op dwConv2dBHWCDiffOp) Arity() int {
+	if op.wrt == 2 {
+		return 1
+	}
+	return 2
+}
+
+func (op dwConv2dBHWCDiffOp) Type() hm.Type {
+	a := hm.TypeVariable('a')
+	t4 := makeTensorType(4, a)
+	if op.wrt == 2 {
+		return hm.NewFnType(t4, makeTensorType(1, a))
+	}
+	return hm.NewFnType(t4, t4, t4)
+}
+
+func (op dwConv2dBHWCDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
+	if _, err := shapesOf(op, inputs); err != nil {
+		return nil, err
+	}
+	if op.wrt == 2 {
+		return tensor.Shape{op.shape[0]}, nil
+	}
+	return tensor.Shape(op.shape[:]).Clone(), nil
+}
+
+func (op dwConv2dBHWCDiffOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
+
+func (op dwConv2dBHWCDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
+	return doKernel(op, prealloc, inputs,
+		func(out []float32, in []*tensor.Dense) { dwConvBHWCBackwardF32(op, out, in) },
+		func(out []float64, in []*tensor.Dense) { dwConvBHWCBackward(op, out, in) })
+}
+
+func (op dwConv2dBHWCDiffOp) ownsResult()          {}
+func (op dwConv2dBHWCDiffOp) ReturnsPtr() bool     { return false }
+func (op dwConv2dBHWCDiffOp) CallsExtern() bool    { return false }
+func (op dwConv2dBHWCDiffOp) OverwritesInput() int { return -1 }
+func (op dwConv2dBHWCDiffOp) WriteHash(h hash.Hash) {
+	fmt.Fprintf(h, "DepthwiseConv2dBHWCDiff{wrt=%d,pad=%v,stride=%v,shape=%v}", op.wrt, op.pad, op.stride, op.shape)
+}
+func (op dwConv2dBHWCDiffOp) Hashcode() uint32 { return simpleHash(op) }
+func (op dwConv2dBHWCDiffOp) String() string {
+	return fmt.Sprintf("DepthwiseConv2dBHWCDiff{wrt=%d, pad=%v, stride=%v}", op.wrt, op.pad, op.stride)
+}
+func (op dwConv2dBHWCDiffOp) DiffWRT(inputs int) []bool { return make([]bool, inputs) }
+func (op dwConv2dBHWCDiffOp) SymDiff(_ Nodes, _, _ *Node) (Nodes, error) {
+	return nil, nyi("SymDiff", op)
+}
+
+func dwConvBHWCBackwardF32(op dwConv2dBHWCDiffOp, out []float32, in []*tensor.Dense) {
+	padH, padW := op.pad[0], op.pad[1]
+	strH, strW := op.stride[0], op.stride[1]
+
+	switch op.wrt {
+	case 2: // bias gradient [C] from grad [N, oH, oW, C]
+		grad := in[0].Float32s()
+		c := op.shape[0]
+		clear(out)
+		if c == 0 || len(grad) == 0 {
+			return
+		}
+		rows := len(grad) / c
+		for r := 0; r < rows; r++ {
+			gr := grad[r*c : (r+1)*c]
+			_ = gr[c-1]
+			_ = out[c-1]
+			ch := 0
+			for ; ch+4 <= c; ch += 4 {
+				out[ch] += gr[ch]
+				out[ch+1] += gr[ch+1]
+				out[ch+2] += gr[ch+2]
+				out[ch+3] += gr[ch+3]
+			}
+			for ; ch < c; ch++ {
+				out[ch] += gr[ch]
+			}
+		}
+
+	case 0: // input gradient [N, H, W, C] from grad [N, oH, oW, C] and filter [C, 1, kH, kW]
+		grad := in[0].Float32s()
+		filt := in[1].Float32s()
+		gSh, fSh := in[0].Shape(), in[1].Shape()
+		n, oh, ow, c := gSh[0], gSh[1], gSh[2], gSh[3]
+		h, w := op.shape[1], op.shape[2]
+		kh, kw := fSh[2], fSh[3]
+		kSize := kh * kw
+
+		if strH == 1 && strW == 1 {
+			// When stride == [1, 1], dx is an exact BHWC depthwise convolution of grad
+			// with the 180-degree spatially flipped filter, reusing ARM64 NEON kernels.
+			wBuf := borrowDWKernelF32(kSize * c)
+			wFlip := *wBuf
+			for ch := 0; ch < c; ch++ {
+				src := filt[ch*kSize : (ch+1)*kSize]
+				for ky := 0; ky < kh; ky++ {
+					for kx := 0; kx < kw; kx++ {
+						fk := (kh-1-ky)*kw + (kw - 1 - kx)
+						wFlip[fk*c+ch] = src[ky*kw+kx]
+					}
+				}
+			}
+			invPadH := kh - 1 - padH
+			invPadW := kw - 1 - padW
+			gRowStride := ow * c
+			wRowStride := kw * c
+			gBatchStride := oh * gRowStride
+			oBatchStride := h * w * c
+			totalRows := n * h
+			opPar(op.serial)(totalRows, grainOf(max(1, w*c*kSize/8)), func(from, to int) {
+				for rowIdx := from; rowIdx < to; rowIdx++ {
+					bi := rowIdx / h
+					iy := rowIdx % h
+					gBatch := grad[bi*gBatchStride : (bi+1)*gBatchStride]
+					oRow := out[bi*oBatchStride+iy*w*c : bi*oBatchStride+(iy+1)*w*c]
+
+					oyStart := iy - invPadH
+					ky0 := 0
+					if oyStart < 0 {
+						ky0 = -oyStart
+					}
+					ky1 := kh
+					if oyStart+kh > oh {
+						ky1 = oh - oyStart
+					}
+					kRows := ky1 - ky0
+					oy0 := oyStart + ky0
+
+					for ix := 0; ix < w; {
+						oxStart := ix - invPadW
+						if kRows > 0 && ix+4 <= w && oxStart >= 0 && oxStart+kw+3 <= ow {
+							gOff := (oy0*ow + oxStart) * c
+							wOff := ky0 * kw * c
+							simd.DWConvBHWC4Pixels(oRow[ix*c:(ix+4)*c], gBatch[gOff:], wFlip[wOff:], nil, c, kRows, kw, gRowStride, wRowStride)
+							ix += 4
+							continue
+						}
+						kx0 := 0
+						if oxStart < 0 {
+							kx0 = -oxStart
+						}
+						kx1 := kw
+						if oxStart+kw > ow {
+							kx1 = ow - oxStart
+						}
+						kCols := kx1 - kx0
+						ox0 := oxStart + kx0
+						dst := oRow[ix*c : (ix+1)*c]
+						if kRows <= 0 || kCols <= 0 {
+							clear(dst)
+							ix++
+							continue
+						}
+						gOff := (oy0*ow + ox0) * c
+						wOff := (ky0*kw + kx0) * c
+						simd.DWConvBHWCPixel(dst, gBatch[gOff:], wFlip[wOff:], nil, c, kRows, kCols, gRowStride, wRowStride)
+						ix++
+					}
+				}
+			})
+			dwKernelF32Pool.Put(wBuf)
+			return
+		}
+
+		// Strided path: parallelize across n*h rows with contiguous channel accumulation.
+		wBuf := borrowDWKernelF32(kSize * c)
+		wKC := *wBuf
+		for ch := 0; ch < c; ch++ {
+			src := filt[ch*kSize : (ch+1)*kSize]
+			for k := 0; k < kSize; k++ {
+				wKC[k*c+ch] = src[k]
+			}
+		}
+		totalRows := n * h
+		opPar(op.serial)(totalRows, grainOf(max(1, w*c*kSize/8)), func(from, to int) {
+			for rowIdx := from; rowIdx < to; rowIdx++ {
+				bi := rowIdx / h
+				iy := rowIdx % h
+				gBatch := grad[bi*oh*ow*c : (bi+1)*oh*ow*c]
+				oRow := out[(bi*h+iy)*w*c : (bi*h+iy+1)*w*c]
+				clear(oRow)
+				for ky := 0; ky < kh; ky++ {
+					oyNum := iy + padH - ky
+					if oyNum < 0 || oyNum%strH != 0 {
+						continue
+					}
+					oy := oyNum / strH
+					if oy >= oh {
+						continue
+					}
+					gRow := gBatch[oy*ow*c : (oy+1)*ow*c]
+					for kx := 0; kx < kw; kx++ {
+						ws := wKC[(ky*kw+kx)*c : (ky*kw+kx+1)*c]
+						_ = ws[c-1]
+						for ix := 0; ix < w; ix++ {
+							oxNum := ix + padW - kx
+							if oxNum < 0 || oxNum%strW != 0 {
+								continue
+							}
+							ox := oxNum / strW
+							if ox >= ow {
+								continue
+							}
+							gs := gRow[ox*c : (ox+1)*c]
+							dst := oRow[ix*c : (ix+1)*c]
+							_ = gs[c-1]
+							_ = dst[c-1]
+							ch := 0
+							for ; ch+4 <= c; ch += 4 {
+								dst[ch] += gs[ch] * ws[ch]
+								dst[ch+1] += gs[ch+1] * ws[ch+1]
+								dst[ch+2] += gs[ch+2] * ws[ch+2]
+								dst[ch+3] += gs[ch+3] * ws[ch+3]
+							}
+							for ; ch < c; ch++ {
+								dst[ch] += gs[ch] * ws[ch]
+							}
+						}
+					}
+				}
+			}
+		})
+		dwKernelF32Pool.Put(wBuf)
+
+	case 1: // filter gradient [C, 1, kH, kW] from x [N, H, W, C] and grad [N, oH, oW, C]
+		x := in[0].Float32s()
+		grad := in[1].Float32s()
+		xSh, gSh := in[0].Shape(), in[1].Shape()
+		n, h, w, c := xSh[0], xSh[1], xSh[2], xSh[3]
+		oh, ow := gSh[1], gSh[2]
+		kh, kw := op.shape[2], op.shape[3]
+		kSize := kh * kw
+		totalRows := n * oh
+
+		var mu sync.Mutex
+		accKC := make([]float32, kSize*c)
+		opPar(op.serial)(totalRows, grainOf(max(1, ow*c*kSize/8)), func(from, to int) {
+			local := make([]float32, kSize*c)
+			for rowIdx := from; rowIdx < to; rowIdx++ {
+				bi := rowIdx / oh
+				oy := rowIdx % oh
+				xBatch := x[bi*h*w*c : (bi+1)*h*w*c]
+				gRow := grad[(bi*oh+oy)*ow*c : (bi*oh+oy+1)*ow*c]
+				iy0 := oy*strH - padH
+				for ky := 0; ky < kh; ky++ {
+					iy := iy0 + ky
+					if iy < 0 || iy >= h {
+						continue
+					}
+					xRow := xBatch[iy*w*c : (iy+1)*w*c]
+					for kx := 0; kx < kw; kx++ {
+						dst := local[(ky*kw+kx)*c : (ky*kw+kx+1)*c]
+						_ = dst[c-1]
+						for ox := 0; ox < ow; ox++ {
+							ix := ox*strW - padW + kx
+							if ix < 0 || ix >= w {
+								continue
+							}
+							xs := xRow[ix*c : (ix+1)*c]
+							gs := gRow[ox*c : (ox+1)*c]
+							_ = xs[c-1]
+							_ = gs[c-1]
+							ch := 0
+							for ; ch+4 <= c; ch += 4 {
+								dst[ch] += xs[ch] * gs[ch]
+								dst[ch+1] += xs[ch+1] * gs[ch+1]
+								dst[ch+2] += xs[ch+2] * gs[ch+2]
+								dst[ch+3] += xs[ch+3] * gs[ch+3]
+							}
+							for ; ch < c; ch++ {
+								dst[ch] += xs[ch] * gs[ch]
+							}
+						}
+					}
+				}
+			}
+			mu.Lock()
+			for i, v := range local {
+				accKC[i] += v
+			}
+			mu.Unlock()
+		})
+		for ch := 0; ch < c; ch++ {
+			dst := out[ch*kSize : (ch+1)*kSize]
+			for k := 0; k < kSize; k++ {
+				dst[k] = accKC[k*c+ch]
+			}
+		}
+	}
+}
+
+func dwConvBHWCBackward[T float](op dwConv2dBHWCDiffOp, out []T, in []*tensor.Dense) {
+	padH, padW := op.pad[0], op.pad[1]
+	strH, strW := op.stride[0], op.stride[1]
+
+	switch op.wrt {
+	case 2: // bias gradient [C] from grad [N, oH, oW, C]
+		grad := elemsOf[T](in[0])
+		c := op.shape[0]
+		clear(out)
+		if c == 0 {
+			return
+		}
+		rows := len(grad) / c
+		for r := 0; r < rows; r++ {
+			gr := grad[r*c : (r+1)*c]
+			for ch := 0; ch < c; ch++ {
+				out[ch] += gr[ch]
+			}
+		}
+
+	case 0: // input gradient [N, H, W, C] from grad [N, oH, oW, C] and filter [C, 1, kH, kW]
+		grad := elemsOf[T](in[0])
+		filt := elemsOf[T](in[1])
+		gSh, fSh := in[0].Shape(), in[1].Shape()
+		n, oh, ow, c := gSh[0], gSh[1], gSh[2], gSh[3]
+		h, w := op.shape[1], op.shape[2]
+		kh, kw := fSh[2], fSh[3]
+		kSize := kh * kw
+		wKC := make([]T, kSize*c)
+		for ch := 0; ch < c; ch++ {
+			for k := 0; k < kSize; k++ {
+				wKC[k*c+ch] = filt[ch*kSize+k]
+			}
+		}
+		clear(out)
+		parallelFor(n, 1, func(from, to int) {
+			for bi := from; bi < to; bi++ {
+				gBatch := grad[bi*oh*ow*c : (bi+1)*oh*ow*c]
+				oBatch := out[bi*h*w*c : (bi+1)*h*w*c]
+				for oy := 0; oy < oh; oy++ {
+					iy0 := oy*strH - padH
+					for ox := 0; ox < ow; ox++ {
+						ix0 := ox*strW - padW
+						gs := gBatch[(oy*ow+ox)*c : (oy*ow+ox+1)*c]
+						for ky := 0; ky < kh; ky++ {
+							iy := iy0 + ky
+							if iy < 0 || iy >= h {
+								continue
+							}
+							for kx := 0; kx < kw; kx++ {
+								ix := ix0 + kx
+								if ix < 0 || ix >= w {
+									continue
+								}
+								dst := oBatch[(iy*w+ix)*c : (iy*w+ix+1)*c]
+								ws := wKC[(ky*kw+kx)*c : (ky*kw+kx+1)*c]
+								for ch := 0; ch < c; ch++ {
+									dst[ch] += gs[ch] * ws[ch]
+								}
+							}
+						}
+					}
+				}
+			}
+		})
+
+	case 1: // filter gradient [C, 1, kH, kW] from x [N, H, W, C] and grad [N, oH, oW, C]
+		x := elemsOf[T](in[0])
+		grad := elemsOf[T](in[1])
+		xSh, gSh := in[0].Shape(), in[1].Shape()
+		n, h, w, c := xSh[0], xSh[1], xSh[2], xSh[3]
+		oh, ow := gSh[1], gSh[2]
+		kh, kw := op.shape[2], op.shape[3]
+		kSize := kh * kw
+		clear(out)
+		parallelFor(c, grainOf(max(1, n*oh*ow*kSize/4)), func(from, to int) {
+			for ch := from; ch < to; ch++ {
+				dst := out[ch*kSize : (ch+1)*kSize]
+				for bi := 0; bi < n; bi++ {
+					xBase := bi * h * w * c
+					gBase := bi * oh * ow * c
+					for oy := 0; oy < oh; oy++ {
+						iy0 := oy*strH - padH
+						for ky := 0; ky < kh; ky++ {
+							iy := iy0 + ky
+							if iy < 0 || iy >= h {
+								continue
+							}
+							xRow := xBase + iy*w*c + ch
+							gRow := gBase + oy*ow*c + ch
+							kOff := ky * kw
+							for ox := 0; ox < ow; ox++ {
+								gv := grad[gRow+ox*c]
+								ix0 := ox*strW - padW
+								for kx := 0; kx < kw; kx++ {
+									ix := ix0 + kx
+									if ix >= 0 && ix < w {
+										dst[kOff+kx] += x[xRow+ix*c] * gv
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		})
+	}
 }

@@ -439,6 +439,15 @@ func (n *Node) Value() Value {
 	if n.isConstant() {
 		return n.op.(constant).Value()
 	}
+	n.wait()
+	return n.value()
+}
+
+// value is like Value, but doesn't wait until the elements are computed.
+func (n *Node) value() Value {
+	if n.isConstant() {
+		return n.op.(constant).Value()
+	}
 	if dv, ok := n.boundTo.(*dualValue); ok {
 		return dv.Value
 	}
@@ -447,6 +456,9 @@ func (n *Node) Value() Value {
 
 // Grad returns the gradient if there is one.
 func (n *Node) Grad() (Value, error) {
+	if err := n.sync(); err != nil {
+		return nil, err
+	}
 	if dv, ok := n.boundTo.(*dualValue); ok {
 		return dv.d, nil
 	}
