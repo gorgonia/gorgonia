@@ -259,7 +259,7 @@ func (op *ctcLossOp) f64s(logProbsT, prealloc, targetsT, inputLengthsT, targetLe
 		}
 
 		if targetLength == 0 {
-			negLogLikelihoodA[b] = logAlphaSection[(inputLength-1)*targetWidth]
+			negLogLikelihoodA[b] = -logAlphaSection[(inputLength-1)*targetWidth]
 		} else {
 			l1 := logAlphaSection[(inputLength-1)*targetWidth+targetLength*2]
 			l2 := logAlphaSection[(inputLength-1)*targetWidth+targetLength*2-1]
@@ -435,7 +435,7 @@ func (op *ctcLossOp) f32s(logProbsT, prealloc, targetsT, inputLengthsT, targetLe
 		}
 
 		if targetLength == 0 {
-			negLogLikelihoodA[b] = logAlphaSection[(inputLength-1)*targetWidth]
+			negLogLikelihoodA[b] = -logAlphaSection[(inputLength-1)*targetWidth]
 		} else {
 			l1 := logAlphaSection[(inputLength-1)*targetWidth+targetLength*2]
 			l2 := logAlphaSection[(inputLength-1)*targetWidth+targetLength*2-1]
@@ -737,15 +737,28 @@ func (op *ctcLossDiffOp) f64s(logProbsT, targetsT, inputLengthsT, targetLengthsT
 				}
 			}
 
+			scale := float64(*gradOutT)
+			if op.reduction == ReductionMean {
+				scale /= float64(batchSize)
+				if targetLength > 1 {
+					scale /= float64(targetLength)
+				}
+			}
+
 			for t := 0; t < inputLength; t++ {
 				for c := 0; c < numLabels; c++ {
 					res := op.getOrPanicF64(gradSlice, t, c)
 					lp := lppSection[t*numLabels+c]
 
-					v := (math.Exp(lp) - math.Exp(res+nll-lp)) * float64(*gradOutT)
-
-					gradSlice.SetAt(v, t, c)
+					gradSlice.SetAt((math.Exp(lp)-math.Exp(res+nll-lp))*scale, t, c)
 				}
+			}
+		}
+
+		// the loss doesn't depend on what comes after the end of the sequence
+		for t := inputLength; t < inputSize; t++ {
+			for c := 0; c < numLabels; c++ {
+				gradSlice.SetAt(float64(0), t, c)
 			}
 		}
 	})
@@ -906,15 +919,28 @@ func (op *ctcLossDiffOp) f32s(logProbsT, targetsT, inputLengthsT, targetLengthsT
 				}
 			}
 
+			scale := float32(*gradOutT)
+			if op.reduction == ReductionMean {
+				scale /= float32(batchSize)
+				if targetLength > 1 {
+					scale /= float32(targetLength)
+				}
+			}
+
 			for t := 0; t < inputLength; t++ {
 				for c := 0; c < numLabels; c++ {
 					res := op.getOrPanicF32(gradSlice, t, c)
 					lp := lppSection[t*numLabels+c]
 
-					v := (math32.Exp(lp) - math32.Exp(res+nll-lp)) * float32(*gradOutT)
-
-					gradSlice.SetAt(v, t, c)
+					gradSlice.SetAt((math32.Exp(lp)-math32.Exp(res+nll-lp))*scale, t, c)
 				}
+			}
+		}
+
+		// the loss doesn't depend on what comes after the end of the sequence
+		for t := inputLength; t < inputSize; t++ {
+			for c := 0; c < numLabels; c++ {
+				gradSlice.SetAt(float32(0), t, c)
 			}
 		}
 	})
