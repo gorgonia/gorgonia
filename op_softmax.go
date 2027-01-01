@@ -129,28 +129,11 @@ func (op *softmaxOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 
 // DoDiff calculates the diff and sets its value to the output node. Implementation for ADOp interface.
 func (op *softmaxOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) error {
-	if len(inputs) != 1 {
-		return fmt.Errorf("SoftmaxOp.DoDiff needs 1 arguments")
-	}
-
-	odv := output.boundTo.(*dualValue)
-	idv := inputs[0].boundTo.(*dualValue)
-	idvd := idv.d.(*tensor.Dense)
-	diffOp := &softmaxDiffOp{op}
-
-	result, err := diffOp.Do(idv.Value, odv.Value, odv.d)
-	if err != nil {
+	if err := checkArity(op, len(inputs)); err != nil {
 		return err
 	}
-
-	sum, err := idvd.Add(result.(*tensor.Dense), tensor.UseUnsafe())
-	if err != nil {
-		return err
-	}
-
-	odv.d = sum
-
-	return nil
+	xdv, ydv := getDV(inputs[0], output)
+	return addDerivOf(xdv, &softmaxDiffOp{op}, xdv.Value, ydv.Value, ydv.d)
 }
 
 // SymDiff applies the diff op. Implementation for SDOp interface.

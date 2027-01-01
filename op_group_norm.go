@@ -3,7 +3,6 @@ package gorgonia
 import (
 	"fmt"
 	"hash"
-	"log"
 	"math"
 
 	"github.com/chewxy/hm"
@@ -463,28 +462,11 @@ func (op *GroupNormOp) ceilLog2F32(x int) int {
 
 // DoDiff calculates the diff and sets its value to the output node. Implementation for ADOp interface.
 func (op *GroupNormOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) error {
-	if len(inputs) != 1 {
-		return fmt.Errorf("GroupNorm.DoDiff needs 1 arguments")
-	}
-
-	odv := output.boundTo.(*dualValue)
-	idv := inputs[0].boundTo.(*dualValue)
-	idvd := idv.d.(*tensor.Dense)
-	diffOp := &groupNormDiffOp{op}
-
-	result, err := diffOp.Do(idv.Value, odv.Value, odv.d)
-	if err != nil {
+	if err := checkArity(op, len(inputs)); err != nil {
 		return err
 	}
-
-	sum, err := idvd.Add(result.(*tensor.Dense), tensor.UseUnsafe())
-	if err != nil {
-		return err
-	}
-
-	odv.d = sum
-
-	return nil
+	xdv, ydv := getDV(inputs[0], output)
+	return addDerivOf(xdv, &groupNormDiffOp{op}, xdv.Value, ydv.d, ydv.Value)
 }
 
 // SymDiff applies the diff op. Implementation for SDOp interface.
@@ -496,7 +478,7 @@ func (op *GroupNormOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) 
 
 	diffOp := &groupNormDiffOp{op}
 
-	dy, err := ApplyOp(diffOp, inputs[0], grad)
+	dy, err := ApplyOp(diffOp, inputs[0], grad, output)
 	if err != nil {
 		return nil, err
 	}
@@ -509,11 +491,12 @@ func (op *GroupNormOp) DiffWRT(inputs int) []bool {
 	return []bool{true}
 }
 
+// groupNormDiffOp uses what the last run of the op has kept. The third input is the result of that run, so that it always comes first.
 type groupNormDiffOp struct {
 	*GroupNormOp
 }
 
-func (op *groupNormDiffOp) Arity() int { return 2 }
+func (op *groupNormDiffOp) Arity() int { return 3 }
 
 func (op *groupNormDiffOp) ReturnsPtr() bool { return false }
 
@@ -538,21 +521,22 @@ func (op *groupNormDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) 
 func (op *groupNormDiffOp) Type() hm.Type {
 	a := hm.TypeVariable('a')
 
-	return hm.NewFnType(a, a, a) // f(float64) float64
+	return hm.NewFnType(a, a, a, a)
 }
 
 func (op *groupNormDiffOp) OverwritesInput() int { return -1 }
 
 func (op *groupNormDiffOp) Do(inputs ...Value) (Value, error) {
-	input := inputs[0]
-	grad := inputs[1]
+	if err := checkArity(op, len(inputs)); err != nil {
+		return nil, err
+	}
 
-	dy, err := CloneValue(input)
+	dy, err := CloneValue(inputs[0])
 	if err != nil {
 		return nil, err
 	}
 
-	return op.UsePreallocDo(dy, input, grad)
+	return op.UsePreallocDo(dy, inputs...)
 }
 
 func (op *groupNormDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
@@ -565,8 +549,6 @@ func (op *groupNormDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value
 	input := inputs[0].(*tensor.Dense)
 	buffer := prealloc.(*tensor.Dense)
 	outGrad := inputs[1].(*tensor.Dense)
-
-	log.Printf("outgrad: %v", outGrad)
 
 	switch input.Dtype() {
 	case Float64:
@@ -745,9 +727,7 @@ func (op *groupNormDiffOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, err
 }
 
 // DiffWRT is an implementation for the SDOp interface
-func (op *groupNormDiffOp) DiffWRT(inputs int) []bool {
-	return []bool{false, false}
-}
+func (op *groupNormDiffOp) DiffWRT(inputs int) []bool { return make([]bool, inputs) }
 
 // ensure it complies with the Op interface
 var (

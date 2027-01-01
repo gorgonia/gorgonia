@@ -300,7 +300,7 @@ func log2DiffExpr(x, y, gradY *Node) (retVal *Node, err error) {
 		return nil, errors.Wrap(err, "getConst failed")
 	}
 
-	if retVal, err = HadamardDiv(x, log2); err != nil {
+	if retVal, err = HadamardProd(x, log2); err != nil {
 		return nil, errors.Wrap(err, hadamardProdFail)
 	}
 	WithGroupName(gradClust)(retVal)
@@ -494,6 +494,7 @@ func inverseDiff(x, y *Node) (err error) {
 	return
 }
 
+// The derivative of 1/√x is -y³/2.
 func inverseSqrtDiffExpr(x, y, gradY *Node) (retVal *Node, err error) {
 	var two *Node
 	if two, err = getConst(x, "two"); err != nil {
@@ -502,10 +503,10 @@ func inverseSqrtDiffExpr(x, y, gradY *Node) (retVal *Node, err error) {
 	if retVal, err = Cube(y); err != nil {
 		return nil, errors.Wrapf(err, cubeFail)
 	}
-	if retVal, err = HadamardProd(two, retVal); err != nil {
+	if retVal, err = HadamardProd(gradY, retVal); err != nil {
 		return nil, errors.Wrapf(err, hadamardProdFail)
 	}
-	if retVal, err = HadamardDiv(gradY, retVal); err != nil {
+	if retVal, err = HadamardDiv(retVal, two); err != nil {
 		return nil, errors.Wrapf(err, hadamardDivFail)
 	}
 	return Neg(retVal)
@@ -524,21 +525,18 @@ func inverseSqrtDiff(x, y *Node) (err error) {
 		return errors.Wrapf(err, doFail, cb)
 	}
 
-	mul := newElemBinOp(mulOpType, x, y)
-	if d, err = mul.Do(two.boundTo, d); err != nil {
+	mul := newElemBinOp(mulOpType, y, y)
+	if d, err = mul.Do(ydv.d, d); err != nil {
 		return errors.Wrapf(err, doFail, mul)
 	}
 
-	div := newElemBinOp(divOpType, y, x)
-	if d, err = div.Do(ydv.d, d); err != nil {
+	div := newElemBinOp(divOpType, y, two)
+	if d, err = div.Do(d, two.Value()); err != nil {
 		return errors.Wrapf(err, doFail, div)
 	}
 
-	sub := newElemBinOp(subOpType, x, y)
-	if _, err = sub.Do(xdv.d, d); err != nil {
-		return errors.Wrapf(err, doFail, sub)
-	}
-	return nil
+	neg := newElemUnaryOp(negOpType, y)
+	return addDerivOf(xdv, neg, d)
 }
 
 func cubeDiffExpr(x, y, gradY *Node) (retVal *Node, err error) {

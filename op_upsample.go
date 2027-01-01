@@ -125,6 +125,15 @@ func (op *upsampleOp) Do(inputs ...Value) (retVal Value, err error) {
 
 func (op *upsampleOp) DiffWRT(inputs int) []bool { return []bool{true} }
 
+// DoDiff calculates the derivative of the input and adds it to the one that the input already has.
+func (op *upsampleOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) error {
+	if err := checkArity(op, len(inputs)); err != nil {
+		return err
+	}
+	xdv, ydv := getDV(inputs[0], output)
+	return addDerivOf(xdv, &upsampleDiffOp{*op}, xdv.Value, ydv.Value, ydv.d)
+}
+
 func (op *upsampleOp) SymDiff(inputs Nodes, output, grad *Node) (retVal Nodes, err error) {
 	if err = checkArity(op, len(inputs)); err != nil {
 		return
@@ -147,6 +156,18 @@ type upsampleDiffOp struct {
 }
 
 func (op *upsampleDiffOp) Arity() int { return 3 }
+
+// Second derivatives are not implemented
+
+func (op *upsampleDiffOp) DiffWRT(inputs int) []bool { return make([]bool, inputs) }
+
+func (op *upsampleDiffOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
+	return nil, nyi("SymDiff", "upsampleDiffOp")
+}
+
+func (op *upsampleDiffOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) error {
+	return nyi("DoDiff", "upsampleDiffOp")
+}
 
 func (op *upsampleDiffOp) Type() hm.Type {
 	a := hm.TypeVariable('a')

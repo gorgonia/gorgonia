@@ -285,10 +285,7 @@ func (op im2colOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (err
 		im2colOp: op,
 	}
 
-	if _, err = diffOp.UsePreallocDo(imv.d, colv.d); err != nil {
-		return errors.Wrapf(err, doFail, diffOp)
-	}
-	return
+	return addDerivOf(imv, diffOp, colv.d)
 }
 
 func (op im2colOp) calcShape(s tensor.Shape) (retVal tensor.Shape) {
@@ -786,10 +783,7 @@ func (op *maxPoolOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (e
 
 	diff := &maxPoolDiffOp{op}
 
-	if _, err = diff.UsePreallocDo(inputDV.d, inputDV.Value, outDV.Value, outDV.d); err != nil {
-		return errors.Wrapf(err, doFail, diff)
-	}
-	return
+	return addDerivOf(inputDV, diff, inputDV.Value, outDV.Value, outDV.d)
 }
 
 func (op *maxPoolOp) checkInput(inputs ...Value) (tensor.Tensor, error) {
@@ -1362,6 +1356,9 @@ type BatchNormOp struct {
 
 	// training? if training then update movingMean and movingVar
 	training bool
+
+	// trained is whether the last run was one for training. The derivative has to fit to it, also if the mode has changed since.
+	trained bool
 }
 
 // Arity
@@ -1425,12 +1422,11 @@ func (op *BatchNormOp) String() string {
 
 // DoDiff does the gradient computation
 func (op *BatchNormOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) error {
-	diff := &batchnormDiffOp{op}
+	if err := checkArity(op, len(inputs)); err != nil {
+		return err
+	}
 	xdv, ydv := getDV(inputs[0], output)
-	sdv, bdv := getDV(inputs[1], inputs[2])
-	_, err := diff.UsePreallocDo(xdv.d, xdv.Value, ydv.d, sdv.Value, bdv.Value)
-
-	return err
+	return addDerivOf(xdv, &batchnormDiffOp{op}, xdv.Value, ydv.d, ydv.Value)
 }
 
 // DiffWRT ...
@@ -1446,7 +1442,7 @@ func (op *BatchNormOp) SymDiff(inputs Nodes, output *Node, grad *Node) (retVal N
 	input := inputs[0]
 
 	var dy *Node
-	if dy, err = ApplyOp(diff, input, grad); err != nil {
+	if dy, err = ApplyOp(diff, input, grad, output); err != nil {
 		return nil, err
 	}
 
@@ -1640,6 +1636,7 @@ func (op *BatchNormOp) f64s(input, output *tensor.Dense) (err error) {
 
 	var alpha, beta []float64
 
+	op.trained = op.training
 	if op.training {
 		saveMean, saveVar := op.updateStatsF64(batchSize, channels, spatialDim, input)
 		alpha, beta = op.calculateAlphaAndBetaF64(batchSize, channels, spatialDim, saveMean, saveVar)
@@ -1784,6 +1781,7 @@ func (op *BatchNormOp) f32s(input, output *tensor.Dense) (err error) {
 
 	var alpha, beta []float32
 
+	op.trained = op.training
 	if op.training {
 		saveMean, saveVar := op.updateStatsF32(batchSize, channels, spatialDim, input)
 		alpha, beta = op.calculateAlphaAndBetaF32(batchSize, channels, spatialDim, saveMean, saveVar)
@@ -1827,9 +1825,10 @@ func (op *BatchNormOp) f32s(input, output *tensor.Dense) (err error) {
 	return nil
 }
 
+// batchnormDiffOp uses what the last run of the op has kept. The third input is the result of that run, so that it always comes first.
 type batchnormDiffOp struct{ *BatchNormOp }
 
-func (op *batchnormDiffOp) Arity() int { return 2 }
+func (op *batchnormDiffOp) Arity() int { return 3 }
 
 func (op *batchnormDiffOp) Type() hm.Type {
 	dims := op.dims
@@ -1838,7 +1837,7 @@ func (op *batchnormDiffOp) Type() hm.Type {
 	}
 
 	t := TensorType{Dims: dims, Of: hm.TypeVariable('a')}
-	return hm.NewFnType(t, t, t)
+	return hm.NewFnType(t, t, t, t)
 }
 
 func (op *batchnormDiffOp) InferShape(ns ...DimSizer) (tensor.Shape, error) {
@@ -1852,15 +1851,17 @@ func (op *batchnormDiffOp) InferShape(ns ...DimSizer) (tensor.Shape, error) {
 }
 
 func (op *batchnormDiffOp) Do(values ...Value) (Value, error) {
+	if err := checkArity(op, len(values)); err != nil {
+		return nil, err
+	}
 	input := values[0].(*tensor.Dense)
-	grad := values[1].(*tensor.Dense)
 
 	dy, err := CloneValue(input)
 	if err != nil {
 		return nil, err
 	}
 
-	v, err := op.UsePreallocDo(dy, input, grad)
+	v, err := op.UsePreallocDo(dy, values...)
 
 	return v, err
 }
@@ -1881,7 +1882,7 @@ func (op *batchnormDiffOp) String() string {
 
 func (op *batchnormDiffOp) DiffWRT(inputs int) []bool {
 	// god help those who want to  do 2nd order differentiation on batchnorm
-	return []bool{false, false, false, false}
+	return make([]bool, inputs)
 }
 
 func (op *batchnormDiffOp) SymDiff(inputs Nodes, output *Node, grad *Node) (retVal Nodes, err error) {
@@ -1920,9 +1921,7 @@ func (op *batchnormDiffOp) f64s(input, prealloc, outGrad *tensor.Dense) (err err
 	dy := outGrad.Float64s()
 
 	saveMean := op.saveMean.Float64s()
-	saveVariance := op.saveVariance.Float64s()
-	runningVar := op.runningVariance.Float64s()
-	runningMean := op.runningVariance.Float64s()
+	alpha := op.alpha.Float64s() // 1/√(variance + epsilon) of the last run
 
 	batchSize := input.Shape()[0]
 	channels := input.Shape()[1]
@@ -1935,34 +1934,27 @@ func (op *batchnormDiffOp) f64s(input, prealloc, outGrad *tensor.Dense) (err err
 			dotp := float64(0.0)
 			sum := 0.0
 
-			var mean, invstd float64
-			if op.training {
-				mean = saveMean[c]
-				invstd = 1 / math.Sqrt(saveVariance[c]/float64(n)+op.epsilon)
-			} else {
-				mean = runningMean[c]
-				invstd = 1 / math.Sqrt(runningVar[c]+op.epsilon)
-			}
+			invstd := alpha[c]
 
 			for s := 0; s < n; s++ {
 				i := s*channels + c
 
 				sum += dy[i]
-				partialDotp := (in[i] - mean) * float64(dy[i])
+				partialDotp := (in[i] - saveMean[c]) * float64(dy[i])
 				dotp += partialDotp
 			}
 
 			// grad_mean = dySum / N
 			gradMean := sum / float64(n)
 
-			if op.training {
+			if op.trained {
 				k := float64(dotp*invstd*invstd) / float64(n)
 
 				for s := 0; s < n; s++ {
 					i := s*channels + c
 
 					// dx = (x - mean) * k
-					ig[i] = ((in[i] - mean) * k)
+					ig[i] = ((in[i] - saveMean[c]) * k)
 
 					// dx = (dy - dx - grad_mean) / variance
 					ig[i] = (float64(dy[i]-ig[i]-gradMean) * invstd)
@@ -1991,13 +1983,13 @@ func (op *batchnormDiffOp) f64s(input, prealloc, outGrad *tensor.Dense) (err err
 				}
 			}
 
-			invstd := 1 / math.Sqrt(float64(saveVariance[c])/float64(n)+float64(op.epsilon))
+			invstd := alpha[c]
 			k := float64(dotp*invstd*invstd) / float64(n)
 
 			// grad_mean = dySum / N
 			gradMean := sum / float64(n)
 
-			if op.training {
+			if op.trained {
 				for s := 0; s < batchSize; s++ {
 					for d := 0; d < spatialDim; d++ {
 						i := s*channels*spatialDim + c*spatialDim + d
@@ -2031,9 +2023,7 @@ func (op *batchnormDiffOp) f32s(input, prealloc, outGrad *tensor.Dense) (err err
 	dy := outGrad.Float32s()
 
 	saveMean := op.saveMean.Float32s()
-	saveVariance := op.saveVariance.Float32s()
-	runningVar := op.runningVariance.Float32s()
-	runningMean := op.runningVariance.Float32s()
+	alpha := op.alpha.Float32s() // 1/√(variance + epsilon) of the last run
 
 	batchSize := input.Shape()[0]
 	channels := input.Shape()[1]
@@ -2046,34 +2036,27 @@ func (op *batchnormDiffOp) f32s(input, prealloc, outGrad *tensor.Dense) (err err
 			dotp := float32(0.0)
 			sum := float32(0.0)
 
-			var mean, invstd float32
-			if op.training {
-				mean = saveMean[c]
-				invstd = 1 / math32.Sqrt(saveVariance[c]/float32(n)+float32(op.epsilon))
-			} else {
-				mean = runningMean[c]
-				invstd = 1 / math32.Sqrt(runningVar[c]+float32(op.epsilon))
-			}
+			invstd := alpha[c]
 
 			for s := 0; s < n; s++ {
 				i := s*channels + c
 
 				sum += dy[i]
-				partialDotp := (in[i] - mean) * dy[i]
+				partialDotp := (in[i] - saveMean[c]) * dy[i]
 				dotp += partialDotp
 			}
 
 			// grad_mean = dySum / N
 			gradMean := sum / float32(n)
 
-			if op.training {
+			if op.trained {
 				k := float32(dotp*invstd*invstd) / float32(n)
 
 				for s := 0; s < n; s++ {
 					i := s*channels + c
 
 					// dx = (x - mean) * k
-					ig[i] = ((in[i] - mean) * k)
+					ig[i] = ((in[i] - saveMean[c]) * k)
 
 					// dx = (dy - dx - grad_mean) / variance
 					ig[i] = (dy[i] - ig[i] - gradMean) * invstd
@@ -2102,13 +2085,13 @@ func (op *batchnormDiffOp) f32s(input, prealloc, outGrad *tensor.Dense) (err err
 				}
 			}
 
-			invstd := 1 / math32.Sqrt(saveVariance[c]/float32(n)+float32(op.epsilon))
+			invstd := alpha[c]
 			k := float32(dotp*invstd*invstd) / float32(n)
 
 			// grad_mean = dySum / N
 			gradMean := sum / float32(n)
 
-			if op.training {
+			if op.trained {
 				for s := 0; s < batchSize; s++ {
 					for d := 0; d < spatialDim; d++ {
 						i := s*channels*spatialDim + c*spatialDim + d
