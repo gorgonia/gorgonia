@@ -69,7 +69,7 @@ func (op *yoloOp) ReturnsPtr() bool { return false }
 func (op *yoloOp) CallsExtern() bool { return false }
 
 func (op *yoloOp) WriteHash(h hash.Hash) {
-	fmt.Fprintf(h, "YOLO{}(anchors: (%v))", op.anchors)
+	fmt.Fprintf(h, "YOLO{%v, %v, %v, %v, %v, %v}", op.anchors, op.masks, op.ignoreTresh, op.dimensions, op.numClasses, op.trainMode)
 }
 func (op *yoloOp) Hashcode() uint32 { return simpleHash(op) }
 
@@ -97,6 +97,7 @@ func (op *yoloOp) Type() hm.Type {
 
 func (op *yoloOp) OverwritesInput() int { return -1 }
 
+// checkInput returns a copy of the input, because Do changes it and other ops can use it too.
 func (op *yoloOp) checkInput(inputs ...Value) (tensor.Tensor, error) {
 	if err := checkArity(op, len(inputs)); err != nil {
 		return nil, errors.Wrap(err, "Can't check arity for YOLO operation")
@@ -109,7 +110,7 @@ func (op *yoloOp) checkInput(inputs ...Value) (tensor.Tensor, error) {
 	if in.Shape().Dims() != 4 {
 		return nil, errors.Errorf("Can't check YOLO input: expected input must have 4 dimensions")
 	}
-	return in, nil
+	return in.Clone().(tensor.Tensor), nil
 }
 
 func sigmoidSlice(v tensor.View) error {

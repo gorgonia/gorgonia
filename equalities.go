@@ -185,6 +185,9 @@ func nodeEq(a, b *Node) bool {
 		if !b.isInput() {
 			return false
 		}
+		if a.isRandom() || b.isRandom() {
+			return a.isRandom() && b.isRandom() && a.op.Hashcode() == b.op.Hashcode()
+		}
 		return a.name == b.name
 	}
 

@@ -6,6 +6,7 @@ import (
 	"math"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chewxy/hm"
@@ -52,10 +53,15 @@ type randomOp struct {
 	dt    tensor.Dtype
 
 	a, b float64 // when uniform, a,b = low, high; when gaussian, a,b = mean, stdev
+
+	id int64 // two of them have different values, so they must not be treated as a common subexpression
 }
+
+var randomOpID int64
 
 func makeRandomOp(which randomness, dt tensor.Dtype, a, b float64, shape ...int) randomOp {
 	return randomOp{
+		id:    atomic.AddInt64(&randomOpID, 1),
 		which: which,
 		shape: tensor.Shape(shape),
 		dt:    dt,
@@ -150,7 +156,7 @@ func (op randomOp) ReturnsPtr() bool     { return false }
 func (op randomOp) CallsExtern() bool    { return false }
 func (op randomOp) OverwritesInput() int { return -1 }
 func (op randomOp) WriteHash(h hash.Hash) {
-	fmt.Fprintf(h, "%d%v%f%f", op.which, op.shape, op.a, op.b)
+	fmt.Fprintf(h, "random%d%v%v,%v#%d", op.which, op.shape, op.a, op.b, op.id)
 }
 
 func (op randomOp) Hashcode() uint32 { return simpleHash(op) }
@@ -226,7 +232,7 @@ func (op im2colOp) CallsExtern() bool    { return false }
 func (op im2colOp) OverwritesInput() int { return -1 }
 
 func (op im2colOp) WriteHash(h hash.Hash) {
-	fmt.Fprintf(h, "im2col:%d-%d-%d-%d-%d-%d", op.h, op.w, op.padH, op.padW, op.strideH, op.strideW)
+	fmt.Fprintf(h, "im2col:%d-%d-%d-%d-%d-%d-%d-%d", op.h, op.w, op.padH, op.padW, op.strideH, op.strideW, op.dilationH, op.dilationW)
 }
 
 func (op im2colOp) Hashcode() uint32 { return simpleHash(op) }
@@ -483,7 +489,8 @@ func (op col2imOp) CallsExtern() bool    { return false }
 func (op col2imOp) OverwritesInput() int { return -1 }
 
 func (op col2imOp) WriteHash(h hash.Hash) {
-	fmt.Fprintf(h, "col2im:%d-%d-%d-%d-%d-%d", op.h, op.w, op.padH, op.padW, op.strideH, op.strideW)
+	fmt.Fprintf(h, "col2im:%d-%d-%d-%d-", op.unpaddedB, op.unpaddedC, op.unpaddedH, op.unpaddedW)
+	op.im2colOp.WriteHash(h)
 }
 
 func (op col2imOp) Hashcode() uint32 { return simpleHash(op) }
@@ -1410,14 +1417,14 @@ func (op *BatchNormOp) OverwritesInput() int { return -1 }
 
 // WriteHash ...
 func (op *BatchNormOp) WriteHash(h hash.Hash) {
-	fmt.Fprintf(h, "batchnorm-%1.1f-%1.1f", op.momentum, op.epsilon)
+	fmt.Fprintf(h, "batchnorm-%v-%v", op.momentum, op.epsilon)
 }
 
 // Hashcode ...
 func (op *BatchNormOp) Hashcode() uint32 { return simpleHash(op) }
 
 func (op *BatchNormOp) String() string {
-	return fmt.Sprintf("batchnorm-%1.1f-%1.1f", op.momentum, op.epsilon)
+	return fmt.Sprintf("batchnorm-%v-%v", op.momentum, op.epsilon)
 }
 
 // DoDiff does the gradient computation
@@ -1871,13 +1878,13 @@ func (op *batchnormDiffOp) Do(values ...Value) (Value, error) {
 // OverwritesInput is the same exact characteristics of batchnorm
 
 func (op *batchnormDiffOp) WriteHash(h hash.Hash) {
-	fmt.Fprintf(h, "batchnormdiff-%1.1f-%1.1f", op.momentum, op.epsilon)
+	fmt.Fprintf(h, "batchnormdiff-%v-%v", op.momentum, op.epsilon)
 }
 
 func (op *batchnormDiffOp) Hashcode() uint32 { return simpleHash(op) }
 
 func (op *batchnormDiffOp) String() string {
-	return fmt.Sprintf("batchnormdiff-%1.1f-%1.1f", op.momentum, op.epsilon)
+	return fmt.Sprintf("batchnormdiff-%v-%v", op.momentum, op.epsilon)
 }
 
 func (op *batchnormDiffOp) DiffWRT(inputs int) []bool {

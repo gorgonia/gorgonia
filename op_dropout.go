@@ -17,6 +17,7 @@ type randomGenF func() float64
 
 type dropoutOp struct {
 	probability float64
+	id          int64 // two of them drop different elements, so they must not be treated as a common subexpression
 	rndGen      randomGenF
 
 	// These are atomic because clones of a graph share the op and can run at the same time
@@ -24,9 +25,12 @@ type dropoutOp struct {
 	dropped    atomic.Bool // whether the last run dropped elements. The derivative has to fit to it, also if the mode has changed since.
 }
 
+var dropoutID int64
+
 func newDropoutOp(probability float64, rndGen randomGenF) *dropoutOp {
 	dropoutop := &dropoutOp{
 		probability: probability,
+		id:          atomic.AddInt64(&dropoutID, 1),
 		rndGen:      rndGen,
 	}
 	dropoutop.isTraining.Store(true)
@@ -45,7 +49,9 @@ func (op *dropoutOp) ReturnsPtr() bool { return false }
 
 func (op *dropoutOp) CallsExtern() bool { return false }
 
-func (op *dropoutOp) WriteHash(h hash.Hash) { fmt.Fprint(h, op.String()) }
+func (op *dropoutOp) WriteHash(h hash.Hash) {
+	fmt.Fprintf(h, "Dropout{%v, #%d}()", op.probability, op.id)
+}
 
 func (op *dropoutOp) Hashcode() uint32 { return simpleHash(op) }
 

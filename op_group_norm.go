@@ -73,7 +73,7 @@ func (op *GroupNormOp) WriteHash(h hash.Hash) {
 func (op *GroupNormOp) Hashcode() uint32 { return simpleHash(op) }
 
 func (op *GroupNormOp) String() string {
-	return fmt.Sprintf("GroupNorm{%d, %v}()", op.numGroups, op.numChannels)
+	return fmt.Sprintf("GroupNorm{%d, %v, %v}()", op.numGroups, op.numChannels, op.epsilon)
 }
 
 func (op *GroupNormOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
@@ -509,7 +509,7 @@ func (op *groupNormDiffOp) WriteHash(h hash.Hash) {
 func (op *groupNormDiffOp) Hashcode() uint32 { return simpleHash(op) }
 
 func (op *groupNormDiffOp) String() string {
-	return fmt.Sprintf("groupNormDiff{%d, %v}()", op.numGroups, op.numChannels)
+	return fmt.Sprintf("groupNormDiff{%d, %v, %v}()", op.numGroups, op.numChannels, op.epsilon)
 }
 
 func (op *groupNormDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {

@@ -57,13 +57,13 @@ func (op *ctcLossOp) ReturnsPtr() bool { return false }
 func (op *ctcLossOp) CallsExtern() bool { return false }
 
 func (op *ctcLossOp) WriteHash(h hash.Hash) {
-	fmt.Fprintf(h, "CTCLoss{}()")
+	fmt.Fprint(h, op.String())
 }
 
 func (op *ctcLossOp) Hashcode() uint32 { return simpleHash(op) }
 
 func (op *ctcLossOp) String() string {
-	return fmt.Sprintf("CTCLoss{}()")
+	return fmt.Sprintf("CTCLoss{%v}()", op.reduction)
 }
 
 func (op *ctcLossOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
@@ -503,7 +503,8 @@ func (op *ctcLossOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
 
 	diffOp := &ctcLossDiffOp{op}
 
-	ret, err := ApplyOp(diffOp, logProbs, targets, inputLengths, targetLengths, grad)
+	// the diff op uses what the op has stored, so the op has to run before
+	ret, err := ApplyOp(diffOp, logProbs, targets, inputLengths, targetLengths, grad, output)
 
 	return Nodes{ret, nil, nil, nil, nil}, err
 }
@@ -517,7 +518,15 @@ type ctcLossDiffOp struct {
 	*ctcLossOp
 }
 
-func (op *ctcLossDiffOp) Arity() int { return 5 }
+// DiffWRT is an implementation for the SDOp interface
+func (op *ctcLossDiffOp) DiffWRT(inputs int) []bool { return make([]bool, inputs) }
+
+// SymDiff applies the diff op. Implementation for SDOp interface.
+func (op *ctcLossDiffOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
+	return nil, nyi("SymDiff", "ctcLossDiffOp")
+}
+
+func (op *ctcLossDiffOp) Arity() int { return 6 }
 
 func (op *ctcLossDiffOp) WriteHash(h hash.Hash) {
 	fmt.Fprint(h, op.String())
@@ -526,7 +535,7 @@ func (op *ctcLossDiffOp) WriteHash(h hash.Hash) {
 func (op *ctcLossDiffOp) Hashcode() uint32 { return simpleHash(op) }
 
 func (op *ctcLossDiffOp) String() string {
-	return fmt.Sprintf("ctcLossDiff{}()")
+	return fmt.Sprintf("ctcLossDiff{%v}()", op.reduction)
 }
 
 func (op *ctcLossDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
@@ -541,7 +550,7 @@ func (op *ctcLossDiffOp) Type() hm.Type {
 	c := makeTensorType(1, tensor.Int)
 	d := hm.TypeVariable('d')
 
-	return hm.NewFnType(a, b, c, c, d, a)
+	return hm.NewFnType(a, b, c, c, d, d, a)
 }
 
 func (op *ctcLossDiffOp) OverwritesInput() int { return -1 }
