@@ -40,6 +40,7 @@ func returnNode(n *Node) {
 	n.inferredShape = false
 	n.unchanged = false
 	n.isStmt = false
+	n.replacedBy = nil
 	n.ofInterest = false
 	n.requiresGrad = false
 

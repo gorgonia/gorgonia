@@ -26,6 +26,7 @@ type lispMachine struct {
 	df     *dataflow
 	fwd    int
 	bwd    int
+	diff   NodeSet // the nodes that a cost is calculated from. Only these are differentiated
 
 	// logging stuff
 	watchlist Nodes
@@ -257,10 +258,38 @@ func (m *lispMachine) prepGraph() (err error) {
 	return
 }
 
+// isCost returns true if the gradients are those of n.
+func (m *lispMachine) isCost(n *Node) bool {
+	return !n.isStmt && (m.g.roots.Contains(n) || (n.isRoot() && n.replacedBy == nil))
+}
+
+// findDifferentiated finds the nodes that a cost is calculated from. The derivative of the others is 0, but calculating with that isn't the same as
+// leaving it out: 0 * Inf is NaN.
+func (m *lispMachine) findDifferentiated() {
+	m.diff = NewNodeSet()
+	var todo Nodes
+	for _, n := range m.sorted {
+		if m.isCost(n) {
+			todo = append(todo, n)
+		}
+	}
+	for len(todo) > 0 {
+		n := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if m.diff.Add(n) {
+			todo = append(todo, n.children...)
+		}
+	}
+}
+
 func (m *lispMachine) runall(errChan chan error, doneChan chan struct{}) {
 	var err error
 	if !m.runFwd() {
 		goto backward
+	}
+
+	if m.runBwd() && m.diff == nil {
+		m.findDifferentiated()
 	}
 
 	for err = nil; err == nil && m.fwd < len(m.sorted); m.fwd++ {
@@ -387,7 +416,7 @@ func (m *lispMachine) forward() (err error) {
 	m.watchedLogf(m.valueFmt, n.boundTo)
 
 	switch {
-	case (m.g.roots.Contains(n) || n.isRoot()) && !n.isStmt:
+	case m.isCost(n):
 		machineLogf("Applying op %v to root", op)
 		if n.boundTo == nil {
 			machineLogf("dvBindVar")
@@ -488,7 +517,7 @@ func (m *lispMachine) forward() (err error) {
 	m.watchedLogf("After:")
 	m.watchedLogf(m.valueFmt, n.boundTo)
 
-	if aop, ok := op.Op.(ADOp); ok && m.runBwd() {
+	if aop, ok := op.Op.(ADOp); ok && m.runBwd() && m.diff.Contains(n) {
 		instr := adInstr{
 			ADOp: aop,
 			ctx:  op.ExecutionContext,

@@ -24,7 +24,7 @@ func binOpNode(op BinaryOp, a, b *Node) (retVal *Node, err error) {
 
 			enterLogScope()
 			for _, fn := range binOpStabilizationFns[ot] {
-				if retVal, err = fn(a, b); err == nil {
+				if retVal, err = fn(withoutDoubleNeg(a), withoutDoubleNeg(b)); err == nil {
 					leaveLogScope()
 					return
 				}
@@ -146,9 +146,10 @@ func unaryOpNode(op Op, a *Node) (retVal *Node, err error) {
 		enterLogScope()
 		ot := op.(elemUnaryOp).unaryOpType()
 		for _, fn := range unaryOpStabilizationFns[ot] {
-			if retVal, err = fn(a); err == nil {
+			if retVal, err = fn(withoutDoubleNeg(a)); err == nil {
 				stabLogf("stabilized")
 				leaveLogScope()
+				a.replacedBy = retVal
 				return
 			}
 

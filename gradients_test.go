@@ -484,6 +484,33 @@ func TestReshape_boolOnLispMachine(t *testing.T) {
 	require.Equal(t, []bool{true, false, false, true}, reshaped.Data())
 }
 
+func TestConcat_emptyInputOnLispMachine(t *testing.T) {
+	g := NewGraph()
+	x := NodeFromAny(g, tensor.New(tensor.WithShape(2, 3), tensor.WithBacking([]float64{1, 2, 3, 4, 5, 6})), WithName("x"))
+	empty := NodeFromAny(g, tensor.New(tensor.WithShape(0, 3), tensor.WithBacking([]float64{})), WithName("empty"))
+	Must(Sum(Must(Square(Must(Concat(0, x, empty))))))
+	m := NewLispMachine(g)
+	defer m.Close()
+	require.NoError(t, m.RunAll())
+	grad, err := x.Grad()
+	require.NoError(t, err)
+	require.Equal(t, []float64{2, 4, 6, 8, 10, 12}, grad.Data())
+}
+
+func TestConcat_boolOnLispMachine(t *testing.T) {
+	g := NewGraph()
+	a := NodeFromAny(g, tensor.New(tensor.WithBacking([]bool{true, false})), WithName("a"))
+	b := NodeFromAny(g, tensor.New(tensor.WithBacking([]bool{false, true})), WithName("b"))
+	var joined Value
+	Read(Must(Concat(0, a, b)), &joined)
+	x := NodeFromAny(g, tensor.New(tensor.WithBacking([]float64{1, 2})), WithName("x"))
+	Must(Sum(Must(Square(x))))
+	m := NewLispMachine(g, WithManualGradient())
+	defer m.Close()
+	require.NoError(t, m.RunAll())
+	require.Equal(t, []bool{true, false, false, true}, joined.Data())
+}
+
 // The derivatives of these ops use what the forward run has kept. So the op has to run first, also in a program that only calculates a gradient
 // which doesn't depend on the result otherwise.
 func TestGradients_withoutCost(t *testing.T) {

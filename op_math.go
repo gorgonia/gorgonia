@@ -367,19 +367,19 @@ func (op elemBinOp) UnsafeDo(inputs ...Value) (retVal Value, err error) {
 	a := inputs[0]
 	b := inputs[1]
 
+	aT, aIsTensor := a.(tensor.Tensor)
+	bT, bIsTensor := b.(tensor.Tensor)
 	ashp, bshp := a.Shape(), b.Shape()
 
-	if !ashp.Eq(bshp) && ashp.TotalSize() == bshp.TotalSize() {
+	if aIsTensor && bIsTensor && !ashp.Eq(bshp) && ashp.TotalSize() == bshp.TotalSize() {
 		// temporarily reshape
-		var toReshape tensor.Tensor = b.(tensor.Tensor)
-		as := a
-		backup := b.Shape()
+		toReshape, shape, backup := bT, ashp.Clone(), bshp.Clone()
 		if bshp.Dims() < ashp.Dims() {
-			toReshape = a.(tensor.Tensor)
-			as = b
-			backup = a.Shape()
+			toReshape, shape, backup = aT, bshp.Clone(), ashp.Clone()
 		}
-		toReshape.Reshape(as.Shape().Clone()...)
+		if err = toReshape.Reshape(shape...); err != nil {
+			return nil, err
+		}
 		defer toReshape.Reshape(backup...)
 	}
 

@@ -93,6 +93,7 @@ func (g *ExprGraph) Clone() interface{} {
 		if n.deriv != nil {
 			cloned.deriv = mapping[n.deriv]
 		}
+		cloned.replacedBy = mapping[n.replacedBy]
 	}
 
 	g2.byID = make(map[int64]int)
@@ -245,7 +246,8 @@ func (g *ExprGraph) SetEdge(e graph.Edge) {
 	g.to[to] = append(g.to[to], from)
 }
 
-// Roots returns a list of nodes that are not children of any other nodes
+// Roots returns a list of nodes that are not children of any other nodes. In log(sigmoid(x)) that is only the log, as with every other function,
+// although the log is calculated without the sigmoid.
 func (g *ExprGraph) Roots() (retVal Nodes) {
 	// handle subgraph
 	if g.roots != nil {
@@ -253,13 +255,13 @@ func (g *ExprGraph) Roots() (retVal Nodes) {
 	}
 
 	for n, tos := range g.to {
-		if len(tos) == 0 {
+		if len(tos) == 0 && n.replacedBy == nil {
 			retVal = append(retVal, n)
 		}
 		// if the root is a statement (typically a read), and it only has one child
 		if len(n.children) == 1 && n.isStmt {
 			child := n.children[0]
-			if len(g.to[child]) == 1 {
+			if len(g.to[child]) == 1 && child.replacedBy == nil {
 				retVal = append(retVal, child)
 			}
 		}
@@ -642,6 +644,33 @@ func (g *ExprGraph) To(nid int64) graph.Nodes {
 	return nodeToGraphNode(ns)
 }
 
+// withReadReplaced adds the nodes which were replaced by one in ns, if something reads their value, and what they are calculated from.
+func (g *ExprGraph) withReadReplaced(ns Nodes) Nodes {
+	set := ns.mapSet()
+	for added := true; added; {
+		added = false
+		for _, n := range g.all {
+			if n.replacedBy == nil || set.Contains(n) || !set.Contains(n.replacedBy) {
+				continue
+			}
+			for _, parent := range g.to[n] {
+				if _, ok := parent.op.(readOp); !ok {
+					continue
+				}
+				for _, m := range g.walkFromRoots(n) {
+					if !set.Contains(m) {
+						set.Add(m)
+						ns = append(ns, m)
+					}
+				}
+				added = true
+				break
+			}
+		}
+	}
+	return ns
+}
+
 // subgraph is basically a subset of nodes. This is useful for compiling sub sections of the graph
 func (g *ExprGraph) subgraph(ns Nodes, findMissing bool, opts ...Nodes) *ExprGraph {
 	// ns = ns.Set()
@@ -649,6 +678,7 @@ func (g *ExprGraph) subgraph(ns Nodes, findMissing bool, opts ...Nodes) *ExprGra
 	var roots Nodes
 	// add missing stuff first
 	if findMissing {
+		ns = g.withReadReplaced(ns)
 		for _, n := range ns {
 			for _, parent := range g.to[n] {
 				if parent.isStmt {
@@ -663,23 +693,16 @@ func (g *ExprGraph) subgraph(ns Nodes, findMissing bool, opts ...Nodes) *ExprGra
 	allset := ns.mapSet()
 	if len(opts) == 0 {
 		for _, n := range ns {
-			if len(g.to[n]) == 0 {
-				if n.isStmt {
-					roots = append(roots, n.children[0])
-				} else {
-					roots = append(roots, n)
-				}
-				continue
+			if n.isStmt {
+				n = n.children[0]
 			}
-
-			var hasParent bool
+			// reading a value isn't a use of it, as opposed to assigning it to another node
+			used := n.replacedBy != nil && allset.Contains(n.replacedBy)
 			for _, parent := range g.to[n] {
-				if allset.Contains(parent) {
-					hasParent = true
-					break
-				}
+				_, read := parent.op.(readOp)
+				used = used || (!read && allset.Contains(parent))
 			}
-			if !hasParent {
+			if !used {
 				roots = append(roots, n)
 			}
 		}

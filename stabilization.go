@@ -19,7 +19,18 @@ func init() {
 		log1pExpStabilization,
 		log1pNegSigmoidStabilization,
 	}
-	unaryOpStabilizationFns[negOpType] = []func(*Node) (*Node, error){negNegOptimization}
+}
+
+// withoutDoubleNeg returns x if n is -(-x), and n otherwise.
+func withoutDoubleNeg(n *Node) *Node {
+	isNeg := func(n *Node) bool {
+		op, ok := n.op.(elemUnaryOp)
+		return ok && op.unaryOpType() == negOpType
+	}
+	for isNeg(n) && isNeg(n.children[0]) {
+		n = n.children[0].children[0]
+	}
+	return n
 }
 
 // logStabilization converts
@@ -69,11 +80,6 @@ func logStabilization(a *Node) (retVal *Node, err error) {
 	default:
 		return a, noStabilizationErr{}
 	}
-
-	g := a.g
-	g.removeAllEdgesFrom(a) // remove all references
-	g.RemoveNode(a)
-	defer returnNode(a) // send it back to the pool, since it is literally useless now
 
 	if bot == subOpType {
 		if retVal, err = Neg(x); err == nil {
@@ -165,7 +171,6 @@ func log1pExpStabilization(a *Node) (retVal *Node, err error) {
 	}
 
 	x := a.children[0]
-	stabLogf("OKKKKK")
 	return Softplus(x)
 }
 
@@ -208,52 +213,28 @@ func logSoftmaxStabilization(a *Node) (retVal *Node, err error) {
 
 	switch op := a.op.(type) {
 	case *softmaxOp:
-		op.isLog = true
-		return a, nil
+		if op.isLog {
+			return a, noStabilizationErr{}
+		}
+		return logOfSoftmax(a)
 	case elemBinOp, broadcastOp:
 		if add, fstRepeats, sndRepeats := addInsteadOfMul(op); add != nil {
-			fst := a.children[0]
-			snd := a.children[1]
+			fst := withoutDoubleNeg(a.children[0])
+			snd := withoutDoubleNeg(a.children[1])
 
-			var hasSm bool
-			var smop1, smop2 *softmaxOp
-			if smop, ok := fst.op.(*softmaxOp); ok && !fstRepeats {
-				hasSm = true
-				smop1 = smop
+			isSoftmax := func(n *Node, repeats bool) bool {
+				op, ok := n.op.(*softmaxOp)
+				return ok && !op.isLog && !repeats
 			}
-			if smop, ok := snd.op.(*softmaxOp); ok && !sndRepeats {
-				hasSm = true
-				smop2 = smop
-			}
-
-			if hasSm {
-				var newFst, newSnd *Node
-				switch {
-				case smop1 != nil && smop2 == nil:
-					smop1.isLog = true
-					newFst = fst
-					if newSnd, err = logOf(snd, sndRepeats); err != nil {
-						return nil, err
-					}
-				case smop1 == nil && smop2 != nil:
-					smop2.isLog = true
-					newSnd = snd
-					if newFst, err = logOf(fst, fstRepeats); err != nil {
-						return nil, err
-					}
-				case smop1 != nil && smop2 != nil:
-					smop1.isLog = true
-					smop2.isLog = true
-					newFst = fst
-					newSnd = snd
-				default:
-					return a, noStabilizationErr{}
+			if isSoftmax(fst, fstRepeats) || isSoftmax(snd, sndRepeats) {
+				newFst, err := logOf(fst, fstRepeats)
+				if err != nil {
+					return nil, err
 				}
-
-				// g := a.g
-				// g.removeAllEdgesFrom(a) // remove all references
-				// g.RemoveNode(a)
-				// returnNode(a) // send it back to the pool, since it is literally useless now
+				newSnd, err := logOf(snd, sndRepeats)
+				if err != nil {
+					return nil, err
+				}
 				return add(newFst, newSnd)
 			}
 
@@ -261,6 +242,13 @@ func logSoftmaxStabilization(a *Node) (retVal *Node, err error) {
 	}
 	return a, noStabilizationErr{}
 
+}
+
+// logOfSoftmax returns a log-softmax of the input of n, which is a softmax. n stays as it is, because other nodes can use it, or someone its value.
+func logOfSoftmax(n *Node) (*Node, error) {
+	op := *n.op.(*softmaxOp)
+	op.isLog = true
+	return ApplyOp(&op, n.children[0])
 }
 
 // logOf returns the log of n. If its elements are repeated by the op that uses it, the log isn't stabilized, because that can change or remove
@@ -288,21 +276,4 @@ func addInsteadOfMul(op Op) (add func(a, b *Node) (*Node, error), fstRepeats, sn
 		}
 	}
 	return nil, false, false
-}
-
-/* Graph Optimizations */
-
-// negNegOptimization optimizes away -(-x) to just return x
-// place before neg
-func negNegOptimization(a *Node) (retVal *Node, err error) {
-	stabLogf("Optimizing -(-x)")
-	enterLogScope()
-	defer leaveLogScope()
-
-	if euo, ok := a.op.(elemUnaryOp); !ok || (ok && euo.unaryOpType() != negOpType) {
-		return a, noStabilizationErr{}
-	}
-
-	x := a.children[0]
-	return x, nil
 }

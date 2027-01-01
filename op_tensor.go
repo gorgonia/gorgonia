@@ -1333,7 +1333,9 @@ func (op concatOp) SymDiff(inputs Nodes, output *Node, grad *Node) (retVal Nodes
 
 func (op concatOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) error {
 	odv := output.boundTo.(*dualValue)
-	odvd := odv.d.(tensor.Tensor)
+	if odv.d.Dtype() == Bool {
+		return nil // it has no derivative, and can't be added
+	}
 
 	var start int
 	for _, in := range inputs {
@@ -1341,25 +1343,23 @@ func (op concatOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) erro
 			return errors.Errorf("Wanted dimension %d is larger than the shape %v", op.axis, in.shape)
 		}
 		end := in.shape[op.axis] + start
+		if end == start {
+			continue // the input is empty, and an empty slice would mean everything
+		}
 
-		idv := in.boundTo.(*dualValue)
-		idvd := idv.d.(tensor.Tensor)
-
-		sliced, err := odvd.Slice(S(start, end))
+		slice := newSliceOp(S(start, end), op.axis, op.d)
+		d, err := slice.Do(odv.d)
 		if err != nil {
+			return errors.Wrapf(err, doFail, slice)
+		}
+		if end-start == 1 { // the slice doesn't have that dimension
+			if d, err = (reshapeOp{from: d.Shape(), to: in.shape}).Do(d); err != nil {
+				return err
+			}
+		}
+		if err = addDerivFrom(ctx, in, d, output.Device()); err != nil {
 			return err
 		}
-
-		// TODO: fix VAdd hack
-		// add to odvd
-		switch st := sliced.(type) {
-		case *tensor.Dense:
-			d := idvd.(*tensor.Dense)
-			d.Add(st, tensor.UseUnsafe())
-		default:
-			return errors.Errorf(nyiTypeFail, "DoDiff (hack) ", st)
-		}
-
 		start = end
 	}
 	return nil
