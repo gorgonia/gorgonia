@@ -44,18 +44,28 @@ func (op *sparsemaxOp) ReturnsPtr() bool { return false }
 func (op *sparsemaxOp) CallsExtern() bool { return false }
 
 func (op *sparsemaxOp) WriteHash(h hash.Hash) {
-	fmt.Fprintf(h, "Sparsemax{}()")
+	fmt.Fprint(h, op.String())
 }
 
 func (op *sparsemaxOp) Hashcode() uint32 { return simpleHash(op) }
 
 func (op *sparsemaxOp) String() string {
-	return fmt.Sprintf("Sparsemax{}()")
+	return fmt.Sprintf("Sparsemax{axis=%d}()", op.axis)
 }
 
 func (op *sparsemaxOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
-	s := inputs[0].(tensor.Shape).Clone()
-	return s, nil
+	s := inputs[0].(tensor.Shape)
+	if err := op.checkAxis(s); err != nil {
+		return nil, err
+	}
+	return s.Clone(), nil
+}
+
+func (op *sparsemaxOp) checkAxis(s tensor.Shape) error {
+	if op.axis < -1 || op.axis >= s.Dims() || s.Dims() == 0 {
+		return errors.Errorf("Sparsemax: axis %d is out of range for shape %v", op.axis, s)
+	}
+	return nil
 }
 
 func (op *sparsemaxOp) Type() hm.Type {
@@ -86,18 +96,29 @@ func (op *sparsemaxOp) Do(inputs ...Value) (Value, error) {
 		return nil, fmt.Errorf("Can't check Sparsemax input: %w", err)
 	}
 
-	inputShape := inputTensor.Shape()
+	if err := op.checkAxis(inputTensor.Shape()); err != nil {
+		return nil, err
+	}
+	dims, engine := inputTensor.Dims(), inputTensor.Engine()
 
-	if op.axis != -1 {
-		axes := make([]int, inputTensor.Dims())
-		axes[op.axis] = 1
+	// The loops are for the last axis, so another one swaps places with it
+	var swapped []int
+	if op.axis != -1 && op.axis != dims-1 {
+		swapped = make([]int, dims)
+		for i := range swapped {
+			swapped[i] = i
+		}
+		swapped[op.axis], swapped[dims-1] = dims-1, op.axis
 
-		inputTensor, err = tensor.Transpose(inputTensor, axes...)
+		inputTensor, err = tensor.Transpose(inputTensor, swapped...)
 		if err != nil {
 			return nil, fmt.Errorf("error tranposing the input tensor: %w", err)
 		}
 	}
 
+	if inputTensor, err = rowMajor(inputTensor); err != nil {
+		return nil, err
+	}
 	var output interface{}
 
 	switch inputTensor.Dtype() {
@@ -115,7 +136,11 @@ func (op *sparsemaxOp) Do(inputs ...Value) (Value, error) {
 		return nil, fmt.Errorf("invalid input type for Sparsemax, expected float64 or float32, got: %v", inputTensor.Dtype())
 	}
 
-	return tensor.New(tensor.Of(inputTensor.Dtype()), tensor.WithShape(inputShape.Clone()...), tensor.WithEngine(inputTensor.Engine()), tensor.WithBacking(output)), nil
+	retVal := tensor.New(tensor.Of(inputTensor.Dtype()), tensor.WithShape(inputTensor.Shape().Clone()...), tensor.WithEngine(engine), tensor.WithBacking(output))
+	if swapped != nil {
+		return tensor.Transpose(retVal, swapped...)
+	}
+	return retVal, nil
 }
 
 // FIXME: go2 generics
@@ -309,32 +334,11 @@ func (op *sparsemaxOp) float64sparseMax(inputTensor tensor.Tensor) (interface{},
 
 // DoDiff calculates the diff and sets its value to the output node. Implementation for ADOp interface.
 func (op *sparsemaxOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) error {
-	if len(inputs) != 2 {
-		return fmt.Errorf("SparsemaxOp.DoDiff needs 2 arguments")
-	}
-
-	odv := output.boundTo.(*dualValue)
-	odvd := odv.Value.(tensor.Tensor)
-	diffOp := &sparsemaxDiffOp{}
-
-	result, err := diffOp.Do(odvd, inputs[1].boundTo)
-	if err != nil {
+	if err := checkArity(op, len(inputs)); err != nil {
 		return err
 	}
-
-	err = result.(*tensor.Dense).Reshape(odvd.Shape()...)
-	if err != nil {
-		return err
-	}
-
-	sum, err := odvd.(*tensor.Dense).Add(result.(*tensor.Dense), tensor.UseUnsafe())
-	if err != nil {
-		return err
-	}
-
-	odv.d = sum
-
-	return nil
+	xdv, ydv := getDV(inputs[0], output)
+	return addDerivOf(xdv, &sparsemaxDiffOp{axis: op.axis}, ydv.Value, ydv.d)
 }
 
 // SymDiff applies the diff op. Implementation for SDOp interface.
@@ -346,7 +350,7 @@ func (op *sparsemaxOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) 
 
 	t := output
 
-	diffOp := &sparsemaxDiffOp{}
+	diffOp := &sparsemaxDiffOp{axis: op.axis}
 	nodes := make(Nodes, 1)
 
 	nodes[0], err = ApplyOp(diffOp, t, grad)
@@ -364,10 +368,7 @@ func (op *sparsemaxOp) DiffWRT(inputs int) []bool {
 }
 
 type sparsemaxDiffOp struct {
-}
-
-func newSparsemaxOpDiff() *sparsemaxDiffOp {
-	return &sparsemaxDiffOp{}
+	axis int
 }
 
 func (op *sparsemaxDiffOp) Arity() int {
@@ -379,13 +380,13 @@ func (op *sparsemaxDiffOp) ReturnsPtr() bool { return false }
 func (op *sparsemaxDiffOp) CallsExtern() bool { return false }
 
 func (op *sparsemaxDiffOp) WriteHash(h hash.Hash) {
-	fmt.Fprintf(h, "SparsemaxDiff{}()")
+	fmt.Fprint(h, op.String())
 }
 
 func (op *sparsemaxDiffOp) Hashcode() uint32 { return simpleHash(op) }
 
 func (op *sparsemaxDiffOp) String() string {
-	return fmt.Sprintf("SparsemaxDiff{}()")
+	return fmt.Sprintf("SparsemaxDiff{axis=%d}()", op.axis)
 }
 
 func (op *sparsemaxDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
@@ -438,80 +439,64 @@ func (op *sparsemaxDiffOp) checkInput(inputs ...Value) (*tensor.Dense, *tensor.D
 	return in, gradient, nil
 }
 
-func (op *sparsemaxDiffOp) mul(a tensor.Tensor, b tensor.Tensor) (tensor.Tensor, error) {
-	if a.Dims() != b.Dims() {
-		return tensor.Outer(a, b)
-	}
-
-	return tensor.Mul(a, b)
-}
-
+// Do returns the derivative of the input. The first input is the result of Sparsemax. Where that is 0 the derivative is 0 too, and the mean of
+// the others is subtracted from them.
 func (op *sparsemaxDiffOp) Do(inputs ...Value) (Value, error) {
-	inputTensor, gradTensor, err := op.checkInput(inputs...)
+	y, grad, err := op.checkInput(inputs...)
 	if err != nil {
 		return nil, fmt.Errorf("Can't check SparsemaxDiff input: %w", err)
 	}
 
-	if inputTensor.Size() != gradTensor.Size() {
-		return nil, fmt.Errorf("sparsemaxDiffOp.Do inputs sizes should be equal")
+	shape := y.Shape()
+	if !shape.Eq(grad.Shape()) || y.Dtype() != grad.Dtype() {
+		return nil, errors.Errorf("SparsemaxDiff: the result and its gradient have to be alike. Got %v of %v and %v of %v", y.Shape(), y.Dtype(), grad.Shape(), grad.Dtype())
 	}
-
-	var zero interface{}
-
-	if inputTensor.Dtype() == tensor.Float32 {
-		zero = float32(0.0)
-	} else {
-		zero = float64(0.0)
+	axis := op.axis
+	if axis == -1 {
+		axis = len(shape) - 1
 	}
-
-	nonZeros, err := inputTensor.ElNeScalar(zero, false, tensor.AsSameType())
-	if err != nil {
-		return nil, fmt.Errorf("sparsemaxDiffOp.Do failed to get non-zeros: %w", err)
+	if axis < 0 || axis >= len(shape) {
+		return nil, errors.Errorf("SparsemaxDiff: axis %d is out of range for shape %v", op.axis, shape)
 	}
-
-	mul, err := op.mul(nonZeros, gradTensor)
-	if err != nil {
-		return nil, fmt.Errorf("sparsemaxDiffOp.Do failed to mul grad tensor: %w", err)
+	if y, err = rowMajor(y); err != nil {
+		return nil, err
 	}
-
-	a, err := tensor.Sum(mul, 1)
-	if err != nil {
+	if grad, err = rowMajor(grad); err != nil {
 		return nil, err
 	}
 
-	b, err := tensor.Sum(nonZeros, 1)
-	if err != nil {
-		return nil, err
+	retVal := tensor.New(tensor.Of(y.Dtype()), tensor.WithShape(shape.Clone()...), tensor.WithEngine(y.Engine()))
+	stride := tensor.Shape(shape[axis+1:]).TotalSize()
+	switch y.Dtype() {
+	case Float64:
+		sparsemaxBackward(retVal.Float64s(), y.Float64s(), grad.Float64s(), shape[axis], stride)
+	case Float32:
+		sparsemaxBackward(retVal.Float32s(), y.Float32s(), grad.Float32s(), shape[axis], stride)
+	default:
+		return nil, errors.Errorf(nyiTypeFail, "SparsemaxDiff", y.Dtype())
 	}
+	return retVal, nil
+}
 
-	sum, err := tensor.Div(a, b)
-	if err != nil {
-		return nil, err
-	}
-
-	if sum.Dims() == 1 && gradTensor.Dims() == 2 {
-		err := sum.Reshape(sum.Shape()[0], 1)
-		if err != nil {
-			return nil, err
+// sparsemaxBackward does the work of sparsemaxDiffOp, for groups of n elements that are stride apart.
+func sparsemaxBackward[T float](out, y, grad []T, n, stride int) {
+	for i := range y {
+		if i/stride%n != 0 {
+			continue // not the first of its group
 		}
-
-		sum, err = tensor.Repeat(sum, 1, gradTensor.Shape()[1])
-		if err != nil {
-			panic(err)
+		var sum, count T
+		for j := i; j < i+n*stride; j += stride {
+			if y[j] != 0 {
+				sum += grad[j]
+				count++
+			}
+		}
+		for j := i; j < i+n*stride; j += stride {
+			if y[j] != 0 {
+				out[j] = grad[j] - sum/count
+			}
 		}
 	}
-
-	sub, err := tensor.Sub(gradTensor, sum)
-	if err != nil {
-		return nil, err
-	}
-
-	result, err := op.mul(nonZeros, sub)
-	if err != nil {
-		return nil, err
-	}
-
-	return result, nil
 }
 
 // ensure it complies with the Op interface

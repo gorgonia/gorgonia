@@ -108,6 +108,11 @@ var (
 var oneone = tensor.Shape{1, 1}
 
 func init() {
+	// graphs in different goroutines use these, so the hash must not be calculated when it's first needed
+	for _, n := range []*Node{onef32, onef64, oneMoref32, oneMoref64, zerof32, zerof64, twof64, twof32, threef64, threef32, ln2f64, ln2f32} {
+		n.Hashcode()
+	}
+
 	constmap = map[string]map[tensor.Dtype]*Node{
 		"zero": {
 			Float32: zerof32,

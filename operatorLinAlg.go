@@ -277,16 +277,14 @@ func outerProdDiffExpr(transA, transB bool, x, y, z, gradZ *Node) (retVal Nodes,
 func outerProdDiff(ctx ExecutionContext, transA, transB bool, x, y, z *Node) (err error) {
 	xdv, ydv, zdv := getDV3(x, y, z)
 
-	mul := newElemBinOp(mulOpType, x, z)
-	err = mul.IncrDo(xdv.d, xdv.Value, zdv.d)
-	err = mul.IncrDo(xdv.d, ydv.Value, zdv.d)
-	if err = checkErrSetDeriv(err, xdv); err != nil {
+	// z = x × yᵀ, so dx = dz × y and dy = dzᵀ × x
+	op := linAlgBinOp{āBinaryOperator: matVecMulOperator}
+	if err = addDerivOf(xdv, op, zdv.d, ydv.Value); err != nil {
 		return errors.Wrapf(err, autodiffFail, x)
 	}
-
-	err = mul.IncrDo(ydv.d, ydv.Value, zdv.d)
-	if err = checkErrSetDeriv(err, ydv); err != nil {
-		return errors.Wrapf(err, autodiffFail, x)
+	op.transA = true
+	if err = addDerivOf(ydv, op, zdv.d, xdv.Value); err != nil {
+		return errors.Wrapf(err, autodiffFail, y)
 	}
 	return
 }

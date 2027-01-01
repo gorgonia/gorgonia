@@ -45,6 +45,9 @@ type Node struct {
 	origBuf any    // full-capacity backing slice for NoGrad pool reuse (GC'd with node if unreleased)
 	dataOn  Device // where is the data on
 
+	// If an op on this node was replaced by a more stable expression without it, this is the result of that. For a user it's a parent of this node.
+	replacedBy *Node
+
 	// to track derivations
 	derivOf Nodes
 	deriv   *Node
@@ -548,7 +551,7 @@ func (n *Node) Name() string {
 func (n *Node) WriteHash(h hash.Hash32) {
 	fmt.Fprintf(h, "%v%v", n.t, n.shape)
 
-	if n.isInput() {
+	if n.isInput() && !n.isRandom() {
 		h.Write([]byte(n.name))
 	} else {
 
