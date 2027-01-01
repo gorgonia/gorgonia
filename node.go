@@ -548,7 +548,7 @@ func (n *Node) Name() string {
 func (n *Node) WriteHash(h hash.Hash32) {
 	fmt.Fprintf(h, "%v%v", n.t, n.shape)
 
-	if n.isInput() {
+	if n.isInput() && !n.isRandom() {
 		h.Write([]byte(n.name))
 	} else {
 

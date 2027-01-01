@@ -203,12 +203,60 @@ func addDeriv(dv *dualValue, grad Value) error {
 		}
 		return dv.SetDeriv(cl)
 	}
+	if _, ok := dv.d.(Scalar); ok {
+		if _, ok := grad.(tensor.Tensor); ok {
+			// UnsafeDo writes to the tensor, which can share its memory with the derivative of the output
+			cl, err := CloneValue(grad)
+			if err != nil {
+				return errors.Wrapf(err, cloneFail, grad)
+			}
+			grad = cl
+		}
+	}
 	add := newEBOByType(addOpType, TypeOf(dv.d), TypeOf(grad))
 	sum, err := add.UnsafeDo(dv.d, grad)
 	if err != nil {
 		return errors.Wrapf(err, unsafeDoFail, add)
 	}
 	return dv.SetDeriv(sum)
+}
+
+// addDerivFrom is addDeriv for a grad and a node that can be on different devices. The addition is done on the device of n.
+func addDerivFrom(ctx ExecutionContext, n *Node, grad Value, from Device) error {
+	dv := n.boundTo.(*dualValue)
+	dev := n.Device()
+	if dev != from {
+		moved, err := ctx.Transfer(dev, from, grad, dev == CPU)
+		if err != nil {
+			return errors.Wrapf(err, "Cannot move a gradient from %v to %v", from, dev)
+		}
+		if dev != CPU {
+			defer ctx.PutValue(dev, moved)
+		}
+		grad = moved
+	}
+	if dev == CPU {
+		return addDeriv(dv, grad)
+	}
+
+	add := NewAddOp(n, n, ctx)
+	add.Device = dev
+	d, err := add.Do(dv.d, grad)
+	if err != nil {
+		return errors.Wrapf(err, doFail, add)
+	}
+	ctx.Signal() // the work has to be done before the memory of grad is used for something else
+	return dv.SetDeriv(d)
+}
+
+// addDerivOf runs diff, the op for the derivative of an input, and adds the result to dv. The input can be used by other ops too, so its derivative
+// must not be overwritten.
+func addDerivOf(dv *dualValue, diff Op, inputs ...Value) error {
+	grad, err := diff.Do(inputs...)
+	if err != nil {
+		return errors.Wrapf(err, doFail, diff)
+	}
+	return addDeriv(dv, grad)
 }
 
 // reluDiffOp computes the gradient of Rectify: grad where x >= 0 (or x > 0
@@ -280,8 +328,12 @@ func (op reluDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 		return out, nil
 	}
 	return doKernel(op, prealloc, inputs,
-		func(out []float32, in []*tensor.Dense) { reluBackward(out, in[0].Float32s(), in[1].Float32s(), op.strict) },
-		func(out []float64, in []*tensor.Dense) { reluBackward(out, in[0].Float64s(), in[1].Float64s(), op.strict) })
+		func(out []float32, in []*tensor.Dense) {
+			reluBackward(out, in[0].Float32s(), in[1].Float32s(), op.strict)
+		},
+		func(out []float64, in []*tensor.Dense) {
+			reluBackward(out, in[0].Float64s(), in[1].Float64s(), op.strict)
+		})
 }
 
 func (op reluDiffOp) pass(v any) bool {

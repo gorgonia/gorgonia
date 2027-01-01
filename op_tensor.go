@@ -1499,17 +1499,20 @@ func (op reshapeOp) SymDiff(inputs Nodes, output *Node, grad *Node) (retVal Node
 }
 
 func (op reshapeOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (err error) {
-	var grad Value
-	if grad, err = output.Grad(); err != nil {
+	if err = checkArity(op, len(inputs)); err != nil {
 		return
 	}
-	T := grad.(tensor.Tensor)
-	if err = T.Reshape(op.from...); err != nil {
-		return
+	x := inputs[0]
+	_, ydv := getDV(x, output)
+	if ydv.d.Dtype() == Bool {
+		return nil // it has no derivative, and can't be added
 	}
-	input := inputs[0]
-	dv := input.boundTo.(*dualValue)
-	return dv.SetDeriv(T)
+	back := reshapeOp{from: op.to, to: op.from}
+	d, err := back.Do(ydv.d)
+	if err != nil {
+		return errors.Wrapf(err, doFail, back)
+	}
+	return addDerivFrom(ctx, x, d, output.Device())
 }
 
 /* PRIVATE FUNCTIONS */

@@ -57,13 +57,13 @@ func (op *ctcLossOp) ReturnsPtr() bool { return false }
 func (op *ctcLossOp) CallsExtern() bool { return false }
 
 func (op *ctcLossOp) WriteHash(h hash.Hash) {
-	fmt.Fprintf(h, "CTCLoss{}()")
+	fmt.Fprint(h, op.String())
 }
 
 func (op *ctcLossOp) Hashcode() uint32 { return simpleHash(op) }
 
 func (op *ctcLossOp) String() string {
-	return fmt.Sprintf("CTCLoss{}()")
+	return fmt.Sprintf("CTCLoss{%v}()", op.reduction)
 }
 
 func (op *ctcLossOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
@@ -259,7 +259,7 @@ func (op *ctcLossOp) f64s(logProbsT, prealloc, targetsT, inputLengthsT, targetLe
 		}
 
 		if targetLength == 0 {
-			negLogLikelihoodA[b] = logAlphaSection[(inputLength-1)*targetWidth]
+			negLogLikelihoodA[b] = -logAlphaSection[(inputLength-1)*targetWidth]
 		} else {
 			l1 := logAlphaSection[(inputLength-1)*targetWidth+targetLength*2]
 			l2 := logAlphaSection[(inputLength-1)*targetWidth+targetLength*2-1]
@@ -435,7 +435,7 @@ func (op *ctcLossOp) f32s(logProbsT, prealloc, targetsT, inputLengthsT, targetLe
 		}
 
 		if targetLength == 0 {
-			negLogLikelihoodA[b] = logAlphaSection[(inputLength-1)*targetWidth]
+			negLogLikelihoodA[b] = -logAlphaSection[(inputLength-1)*targetWidth]
 		} else {
 			l1 := logAlphaSection[(inputLength-1)*targetWidth+targetLength*2]
 			l2 := logAlphaSection[(inputLength-1)*targetWidth+targetLength*2-1]
@@ -503,7 +503,8 @@ func (op *ctcLossOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
 
 	diffOp := &ctcLossDiffOp{op}
 
-	ret, err := ApplyOp(diffOp, logProbs, targets, inputLengths, targetLengths, grad)
+	// the diff op uses what the op has stored, so the op has to run before
+	ret, err := ApplyOp(diffOp, logProbs, targets, inputLengths, targetLengths, grad, output)
 
 	return Nodes{ret, nil, nil, nil, nil}, err
 }
@@ -517,7 +518,15 @@ type ctcLossDiffOp struct {
 	*ctcLossOp
 }
 
-func (op *ctcLossDiffOp) Arity() int { return 5 }
+// DiffWRT is an implementation for the SDOp interface
+func (op *ctcLossDiffOp) DiffWRT(inputs int) []bool { return make([]bool, inputs) }
+
+// SymDiff applies the diff op. Implementation for SDOp interface.
+func (op *ctcLossDiffOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
+	return nil, nyi("SymDiff", "ctcLossDiffOp")
+}
+
+func (op *ctcLossDiffOp) Arity() int { return 6 }
 
 func (op *ctcLossDiffOp) WriteHash(h hash.Hash) {
 	fmt.Fprint(h, op.String())
@@ -526,7 +535,7 @@ func (op *ctcLossDiffOp) WriteHash(h hash.Hash) {
 func (op *ctcLossDiffOp) Hashcode() uint32 { return simpleHash(op) }
 
 func (op *ctcLossDiffOp) String() string {
-	return fmt.Sprintf("ctcLossDiff{}()")
+	return fmt.Sprintf("ctcLossDiff{%v}()", op.reduction)
 }
 
 func (op *ctcLossDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
@@ -541,7 +550,7 @@ func (op *ctcLossDiffOp) Type() hm.Type {
 	c := makeTensorType(1, tensor.Int)
 	d := hm.TypeVariable('d')
 
-	return hm.NewFnType(a, b, c, c, d, a)
+	return hm.NewFnType(a, b, c, c, d, d, a)
 }
 
 func (op *ctcLossDiffOp) OverwritesInput() int { return -1 }
@@ -564,16 +573,17 @@ func (op *ctcLossDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, 
 	targetLengthsT := inputs[3].(*tensor.Dense)
 	gradOutT := inputs[4]
 
+	var err error
 	switch logProbsT.Dtype() {
 	case Float64:
-		op.f64s(logProbsT, targetsT, inputLengthsT, targetLengthsT, prealloc.(*tensor.Dense), gradOutT.(*F64))
+		err = op.f64s(logProbsT, targetsT, inputLengthsT, targetLengthsT, prealloc.(*tensor.Dense), gradOutT.(*F64))
 	case Float32:
-		op.f32s(logProbsT, targetsT, inputLengthsT, targetLengthsT, prealloc.(*tensor.Dense), gradOutT.(*F32))
+		err = op.f32s(logProbsT, targetsT, inputLengthsT, targetLengthsT, prealloc.(*tensor.Dense), gradOutT.(*F32))
 	default:
 		log.Panicf("%T type is not supported for CTCLoss op", logProbsT.Dtype())
 	}
 
-	return prealloc, nil
+	return prealloc, err
 }
 
 func (op *ctcLossDiffOp) f64s(logProbsT, targetsT, inputLengthsT, targetLengthsT, gradT *tensor.Dense, gradOutT *F64) error {
@@ -727,15 +737,28 @@ func (op *ctcLossDiffOp) f64s(logProbsT, targetsT, inputLengthsT, targetLengthsT
 				}
 			}
 
+			scale := float64(*gradOutT)
+			if op.reduction == ReductionMean {
+				scale /= float64(batchSize)
+				if targetLength > 1 {
+					scale /= float64(targetLength)
+				}
+			}
+
 			for t := 0; t < inputLength; t++ {
 				for c := 0; c < numLabels; c++ {
 					res := op.getOrPanicF64(gradSlice, t, c)
 					lp := lppSection[t*numLabels+c]
 
-					v := (math.Exp(lp) - math.Exp(res+nll-lp)) * float64(*gradOutT)
-
-					gradSlice.SetAt(v, t, c)
+					gradSlice.SetAt((math.Exp(lp)-math.Exp(res+nll-lp))*scale, t, c)
 				}
+			}
+		}
+
+		// the loss doesn't depend on what comes after the end of the sequence
+		for t := inputLength; t < inputSize; t++ {
+			for c := 0; c < numLabels; c++ {
+				gradSlice.SetAt(float64(0), t, c)
 			}
 		}
 	})
@@ -896,15 +919,28 @@ func (op *ctcLossDiffOp) f32s(logProbsT, targetsT, inputLengthsT, targetLengthsT
 				}
 			}
 
+			scale := float32(*gradOutT)
+			if op.reduction == ReductionMean {
+				scale /= float32(batchSize)
+				if targetLength > 1 {
+					scale /= float32(targetLength)
+				}
+			}
+
 			for t := 0; t < inputLength; t++ {
 				for c := 0; c < numLabels; c++ {
 					res := op.getOrPanicF32(gradSlice, t, c)
 					lp := lppSection[t*numLabels+c]
 
-					v := (math32.Exp(lp) - math32.Exp(res+nll-lp)) * float32(*gradOutT)
-
-					gradSlice.SetAt(v, t, c)
+					gradSlice.SetAt((math32.Exp(lp)-math32.Exp(res+nll-lp))*scale, t, c)
 				}
+			}
+		}
+
+		// the loss doesn't depend on what comes after the end of the sequence
+		for t := inputLength; t < inputSize; t++ {
+			for c := 0; c < numLabels; c++ {
+				gradSlice.SetAt(float32(0), t, c)
 			}
 		}
 	})

@@ -1016,45 +1016,44 @@ func hadamardPowDiff(ctx ExecutionContext, x, y, z *Node) (err error) {
 		return
 	}
 
-	// dzdx
-	var pow Value
-	powOp := newEBOByType(powOpType, TypeOf(xdv.Value), TypeOf(ym1))
-	if pow, err = powOp.Do(xdv.Value, ym1); err != nil {
-		return
+	mul := func(a, b Value) (Value, error) {
+		op := newEBOByType(mulOpType, TypeOf(a), TypeOf(b))
+		retVal, err := op.Do(a, b)
+		return retVal, errors.Wrapf(err, doFail, op)
 	}
 
-	mul := newEBOByType(mulOpType, TypeOf(ydv.Value), TypeOf(xdv.Value))
-	if pow, err = mul.UnsafeDo(pow, ydv.Value); err != nil {
-		return
-	}
-
-	if err = mul.IncrDo(xdv.d, pow, zdv.d); err != nil {
-		var ver Valuer
-		var ok bool
-		if ver, ok = err.(Valuer); !ok {
+	if !x.isConstant() {
+		powOp := newEBOByType(powOpType, TypeOf(xdv.Value), TypeOf(ym1))
+		var d Value
+		if d, err = powOp.Do(xdv.Value, ym1); err != nil {
+			return errors.Wrapf(err, doFail, powOp)
+		}
+		if d, err = mul(d, ydv.Value); err != nil {
 			return
 		}
-
-		xdv.SetDeriv(ver.Value())
-	}
-
-	// dzdy
-	var logx Value
-	logOp := newElemUnaryOp(lnOpType, x)
-	if logx, err = logOp.Do(xdv.Value); err != nil {
-		return
-	}
-	if logx, err = mul.Do(zdv.Value, logx); err != nil {
-		return
-	}
-	if err = mul.IncrDo(ydv.d, logx, zdv.d); err != nil {
-		var ver Valuer
-		var ok bool
-		if ver, ok = err.(Valuer); !ok {
+		if d, err = mul(d, zdv.d); err != nil {
 			return
 		}
+		if err = addDeriv(xdv, d); err != nil {
+			return
+		}
+	}
 
-		ydv.SetDeriv(ver.Value())
+	if !y.isConstant() {
+		logOp := newElemUnaryOp(lnOpType, x)
+		var d Value
+		if d, err = logOp.Do(xdv.Value); err != nil {
+			return errors.Wrapf(err, doFail, logOp)
+		}
+		if d, err = mul(zdv.Value, d); err != nil {
+			return
+		}
+		if d, err = mul(d, zdv.d); err != nil {
+			return
+		}
+		if err = addDeriv(ydv, d); err != nil {
+			return
+		}
 	}
 	return nil
 }
