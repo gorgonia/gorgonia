@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"log"
 	"math"
+	"sync/atomic"
 
 	"github.com/chewxy/hm"
 	"github.com/pkg/errors"
@@ -16,22 +17,27 @@ type randomGenF func() float64
 
 type dropoutOp struct {
 	probability float64
-	isTraining  bool
-	dropped     bool // whether the last run dropped elements. The derivative has to fit to it, also if the mode has changed since.
 	rndGen      randomGenF
+
+	// These are atomic because clones of a graph share the op and can run at the same time
+	isTraining atomic.Bool
+	dropped    atomic.Bool // whether the last run dropped elements. The derivative has to fit to it, also if the mode has changed since.
 }
 
 func newDropoutOp(probability float64, rndGen randomGenF) *dropoutOp {
 	dropoutop := &dropoutOp{
 		probability: probability,
-		isTraining:  true,
 		rndGen:      rndGen,
 	}
+	dropoutop.isTraining.Store(true)
 
 	return dropoutop
 }
 
-func (op *dropoutOp) SetTraining(isTraining bool) error { op.isTraining = isTraining; return nil }
+func (op *dropoutOp) SetTraining(isTraining bool) error {
+	op.isTraining.Store(isTraining)
+	return nil
+}
 
 func (op *dropoutOp) Arity() int { return 1 }
 
@@ -43,7 +49,9 @@ func (op *dropoutOp) WriteHash(h hash.Hash) { fmt.Fprint(h, op.String()) }
 
 func (op *dropoutOp) Hashcode() uint32 { return simpleHash(op) }
 
-func (op *dropoutOp) String() string { return fmt.Sprintf("Dropout{training=%v}()", op.isTraining) }
+func (op *dropoutOp) String() string {
+	return fmt.Sprintf("Dropout{training=%v}()", op.isTraining.Load())
+}
 
 func (op *dropoutOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	return inputs[0].(tensor.Shape), nil
@@ -79,8 +87,8 @@ func (op *dropoutOp) Do(inputs ...Value) (retVal Value, err error) {
 		return nil, fmt.Errorf("Can't check Dropout input: %w", err)
 	}
 
-	if op.probability == 0 || !op.isTraining {
-		op.dropped = false
+	if op.probability == 0 || !op.isTraining.Load() {
+		op.dropped.Store(false)
 		return inputTensor, nil
 	}
 
@@ -97,8 +105,8 @@ func (op *dropoutOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 		return nil, fmt.Errorf("Can't check Dropout input: %w", err)
 	}
 
-	if op.probability == 0 || !op.isTraining {
-		op.dropped = false
+	if op.probability == 0 || !op.isTraining.Load() {
+		op.dropped.Store(false)
 		return inputTensor, nil
 	}
 
@@ -110,7 +118,7 @@ func (op *dropoutOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 // do sets the elements that it drops to -0, and never one that it keeps. That equals 0, but tells the derivative which elements were kept, as a kept
 // one can be 0 too. Storing that in the op would not work, because clones of a graph share it and can run at the same time.
 func (op *dropoutOp) do(input, output interface{}) {
-	op.dropped = true
+	op.dropped.Store(true)
 	keepProb := 1.0 - op.probability
 
 	switch v := input.(type) {
@@ -218,7 +226,7 @@ func (op *dropoutDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (retVal 
 	output := inputs[1].(*tensor.Dense)
 	outGrad := inputs[2].(*tensor.Dense)
 
-	if !op.dropped {
+	if !op.dropped.Load() {
 		return prealloc, tensor.Copy(result, outGrad)
 	}
 	keepProb := 1 - op.probability // the elements that Do keeps are divided by this

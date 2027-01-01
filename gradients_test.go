@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -65,6 +66,7 @@ func gradientCases() map[string]func(input func(shape ...int) *Node) (*Node, err
 		"MaxPool": func(in in) (*Node, error) {
 			return MaxPool2D(in(2, 3, 6, 8), tensor.Shape{3, 3}, []int{1, 1}, []int{2, 2})
 		},
+		"Upsample": func(in in) (*Node, error) { return Upsample2D(in(2, 3, 3, 4), 2) },
 		"AveragePool": func(in in) (*Node, error) {
 			return AveragePool2D(in(2, 3, 6, 8), tensor.Shape{2, 2}, []int{0, 0}, []int{2, 2})
 		},
@@ -356,12 +358,57 @@ func TestSparsemax_axis(t *testing.T) {
 	for _, axis := range []int{-2, 2} {
 		_, err := newSparsemaxOp(axis).Do(x)
 		require.Error(t, err)
+		_, err = Sparsemax(NodeFromAny(NewGraph(), x, WithName("x")), axis)
+		require.Error(t, err)
 	}
 
 	// Different axes are different ops
 	g := NewGraph()
 	n := NodeFromAny(g, x, WithName("x"))
 	require.NotEqual(t, Must(Sparsemax(n, 0)), Must(Sparsemax(n, 1)))
+}
+
+// The order of the elements in memory makes no difference.
+func TestSparsemax_transposedInput(t *testing.T) {
+	rows := []float64{1, 0.5, 0, 0, 5, 1}
+	columnMajor := tensor.New(tensor.WithShape(3, 2), tensor.AsFortran(append([]float64{}, rows...)))
+	lazy := tensor.New(tensor.WithShape(2, 3), tensor.WithBacking([]float64{1, 0, 5, 0.5, 0, 1}))
+	require.NoError(t, lazy.T())
+	for axis := -1; axis < 2; axis++ {
+		want, err := newSparsemaxOp(axis).Do(tensor.New(tensor.WithShape(3, 2), tensor.WithBacking(append([]float64{}, rows...))))
+		require.NoError(t, err)
+		for name, x := range map[string]*tensor.Dense{"column-major": columnMajor, "lazily transposed": lazy} {
+			got, err := newSparsemaxOp(axis).Do(x)
+			require.NoError(t, err)
+			require.Equal(t, want.Shape(), got.Shape())
+			require.Equal(t, want.Data(), got.Data(), "%s, axis %d", name, axis)
+		}
+	}
+}
+
+// Clones of a graph share the ops. The race detector checks that they can run at the same time.
+func TestDropout_concurrentClones(t *testing.T) {
+	g := NewGraph()
+	x := NewVector(g, Float64, WithShape(100), WithName("x"), WithInit(Ones()))
+	_, err := Grad(Must(Sum(Must(Dropout(x, 0.5)))), x)
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	for range 4 {
+		clone := g.Clone().(*ExprGraph)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m := NewTapeMachine(clone)
+			defer m.Close()
+			for range 10 {
+				if err := m.RunAll(); err != nil {
+					t.Error(err)
+				}
+				m.Reset()
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestDropout_prealloc(t *testing.T) {
@@ -504,6 +551,31 @@ func TestGrad_unrelatedCosts(t *testing.T) {
 	}
 }
 
+// Grad can be called again after the derivative of Upsample2D is in the graph. Second derivatives return an error.
+func TestUpsample_secondGrad(t *testing.T) {
+	g := NewGraph()
+	x := NodeFromAny(g, tensor.New(tensor.WithShape(1, 1, 1, 2), tensor.WithBacking([]float64{1, 2})), WithName("x"))
+	first, err := Grad(Must(Sum(Must(Upsample2D(x, 2)))), x)
+	require.NoError(t, err)
+	y := NewScalar(g, Float64, WithName("y"), WithValue(3.0))
+	second, err := Grad(Must(Square(y)), y)
+	require.NoError(t, err)
+	m := NewTapeMachine(g)
+	defer m.Close()
+	require.NoError(t, m.RunAll())
+	require.Equal(t, []float64{4, 4}, first[0].Value().Data())
+	require.Equal(t, 6.0, second[0].Value().Data())
+
+	g = NewGraph()
+	x = NodeFromAny(g, tensor.New(tensor.WithShape(1, 1, 1, 2), tensor.WithBacking([]float64{1, 2})), WithName("x"))
+	first, err = Grad(Must(Sum(Must(Square(Must(Upsample2D(x, 2)))))), x)
+	require.NoError(t, err)
+	Must(Sum(first[0]))
+	lisp := NewLispMachine(g)
+	defer lisp.Close()
+	require.Error(t, lisp.RunAll())
+}
+
 // The derivative of the output is for its own consumers only, also if the input is a scalar that other ops use.
 func TestLispMachine_gradientOfScalar(t *testing.T) {
 	g := NewGraph()
@@ -545,6 +617,31 @@ func TestDropout_gradientOfZero(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, run.want, toFloat64s(grad))
 			}
+		}
+	}
+}
+
+// The gradient of the result of an op with a scalar can be read after the run.
+func TestElemBinOp_gradientOfOutput(t *testing.T) {
+	for name, op := range map[string]func(a, b *Node) (*Node, error){"Add": Add, "Sub": Sub, "HadamardProd": HadamardProd, "HadamardDiv": HadamardDiv} {
+		for _, scalarFirst := range []bool{true, false} {
+			g := NewGraph()
+			x := NewScalar(g, Float64, WithName("x"), WithValue(2.0))
+			y := NodeFromAny(g, tensor.New(tensor.WithBacking([]float64{1, 2})), WithName("y"))
+			a, b := x, y
+			if !scalarFirst {
+				a, b = y, x
+			}
+			z := Must(op(a, b))
+			weights := NodeFromAny(g, tensor.New(tensor.WithBacking([]float64{3, 4})), WithName("weights"))
+			Must(Sum(Must(HadamardProd(z, weights))))
+			m := NewLispMachine(g)
+			require.NoError(t, m.RunAll())
+			grad, err := z.Grad()
+			require.NoError(t, err)
+			require.Equal(t, []float64{3, 4}, grad.Data(), name)
+			require.Equal(t, tensor.Shape{2}, grad.Shape(), name)
+			m.Close()
 		}
 	}
 }

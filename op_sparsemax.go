@@ -54,8 +54,18 @@ func (op *sparsemaxOp) String() string {
 }
 
 func (op *sparsemaxOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
-	s := inputs[0].(tensor.Shape).Clone()
-	return s, nil
+	s := inputs[0].(tensor.Shape)
+	if err := op.checkAxis(s); err != nil {
+		return nil, err
+	}
+	return s.Clone(), nil
+}
+
+func (op *sparsemaxOp) checkAxis(s tensor.Shape) error {
+	if op.axis < -1 || op.axis >= s.Dims() || s.Dims() == 0 {
+		return errors.Errorf("Sparsemax: axis %d is out of range for shape %v", op.axis, s)
+	}
+	return nil
 }
 
 func (op *sparsemaxOp) Type() hm.Type {
@@ -86,10 +96,10 @@ func (op *sparsemaxOp) Do(inputs ...Value) (Value, error) {
 		return nil, fmt.Errorf("Can't check Sparsemax input: %w", err)
 	}
 
-	dims := inputTensor.Dims()
-	if op.axis < -1 || op.axis >= dims {
-		return nil, errors.Errorf("Sparsemax: axis %d is out of range for shape %v", op.axis, inputTensor.Shape())
+	if err := op.checkAxis(inputTensor.Shape()); err != nil {
+		return nil, err
 	}
+	dims, engine := inputTensor.Dims(), inputTensor.Engine()
 
 	// The loops are for the last axis, so another one swaps places with it
 	var swapped []int
@@ -106,6 +116,9 @@ func (op *sparsemaxOp) Do(inputs ...Value) (Value, error) {
 		}
 	}
 
+	if inputTensor, err = rowMajor(inputTensor); err != nil {
+		return nil, err
+	}
 	var output interface{}
 
 	switch inputTensor.Dtype() {
@@ -123,7 +136,7 @@ func (op *sparsemaxOp) Do(inputs ...Value) (Value, error) {
 		return nil, fmt.Errorf("invalid input type for Sparsemax, expected float64 or float32, got: %v", inputTensor.Dtype())
 	}
 
-	retVal := tensor.New(tensor.Of(inputTensor.Dtype()), tensor.WithShape(inputTensor.Shape().Clone()...), tensor.WithEngine(inputTensor.Engine()), tensor.WithBacking(output))
+	retVal := tensor.New(tensor.Of(inputTensor.Dtype()), tensor.WithShape(inputTensor.Shape().Clone()...), tensor.WithEngine(engine), tensor.WithBacking(output))
 	if swapped != nil {
 		return tensor.Transpose(retVal, swapped...)
 	}

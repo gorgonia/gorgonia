@@ -265,6 +265,14 @@ func (op elemBinOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (er
 		}
 	}()
 	if !output.IsScalar() {
+		if outdv := output.boundTo.(*dualValue); output.Device() == CPU && (inputs[0].IsScalar() || inputs[1].IsScalar()) {
+			// the derivative of a scalar is calculated in the tensor of the output's derivative, which is then returned to the pool
+			d := outdv.d
+			if outdv.d, err = CloneValue(d); err != nil {
+				return errors.Wrapf(err, cloneFail, d)
+			}
+			defer func() { outdv.d = d }()
+		}
 		for i, in := range inputs {
 			if indv := in.boundTo.(*dualValue); in.IsScalar() {
 				if d, ok := indv.d.(Scalar); ok {

@@ -67,7 +67,7 @@ func BinaryXent(output, target *Node) (retVal *Node, err error) {
 
 // Dropout is a convenience function to implement dropout.
 // It uses randomly zeroes out a *Tensor with a probability drawn from
-// a uniform distribution
+// a uniform distribution. The elements that it drops are -0, which equals 0 but tells the gradient that they were dropped.
 func Dropout(x *Node, dropProb float64) (retVal *Node, err error) {
 	rand := rng.NewUniformGenerator(time.Now().UnixNano())
 
