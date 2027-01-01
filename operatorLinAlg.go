@@ -101,10 +101,11 @@ func matMulDiffExpr(transA, transB bool, x, y, z, gradZ *Node) (retVal Nodes, er
 	return
 }
 
-func matMulDiff(ctx ExecutionContext, transA, transB bool, x, y, z *Node) (err error) {
+func matMulDiff(ctx ExecutionContext, p maxProcs, transA, transB bool, x, y, z *Node) (err error) {
 	xdv, ydv, zdv := getDV3(x, y, z)
 
 	op := linAlgBinOp{
+		maxProcs:        p,
 		āBinaryOperator: matMulOperator,
 	}
 
@@ -201,10 +202,11 @@ func matVecMulDiffExpr(transA, transB bool, x, y, z, gradZ *Node) (retVal Nodes,
 	return Nodes{dzdx, dzdy}, nil
 }
 
-func matVecMulDiff(ctx ExecutionContext, transA, transB bool, x, y, z *Node) (err error) {
+func matVecMulDiff(ctx ExecutionContext, p maxProcs, transA, transB bool, x, y, z *Node) (err error) {
 	xdv, ydv, zdv := getDV3(x, y, z)
 
 	op := linAlgBinOp{
+		maxProcs:        p,
 		āBinaryOperator: outerProdOperator,
 	}
 
@@ -218,6 +220,7 @@ func matVecMulDiff(ctx ExecutionContext, transA, transB bool, x, y, z *Node) (er
 	}
 
 	op = linAlgBinOp{
+		maxProcs:        p,
 		āBinaryOperator: matVecMulOperator,
 		transA:          !transA,
 	}
@@ -243,7 +246,7 @@ func vecDotDiffExpr(transA, transB bool, x, y, z, gradZ *Node) (retVal Nodes, er
 	return
 }
 
-func vecDotDiff(ctx ExecutionContext, transA, transB bool, x, y, z *Node) (err error) {
+func vecDotDiff(ctx ExecutionContext, p maxProcs, transA, transB bool, x, y, z *Node) (err error) {
 	xdv, ydv, zdv := getDV3(x, y, z)
 
 	mul := newElemBinOp(mulOpType, x, z)
@@ -274,7 +277,7 @@ func outerProdDiffExpr(transA, transB bool, x, y, z, gradZ *Node) (retVal Nodes,
 	return
 }
 
-func outerProdDiff(ctx ExecutionContext, transA, transB bool, x, y, z *Node) (err error) {
+func outerProdDiff(ctx ExecutionContext, p maxProcs, transA, transB bool, x, y, z *Node) (err error) {
 	xdv, ydv, zdv := getDV3(x, y, z)
 
 	mul := newElemBinOp(mulOpType, x, z)
@@ -344,10 +347,11 @@ func batchedMatMulDiffExpr(transA, transB bool, x, y, z, gradZ *Node) (retVal No
 	return
 }
 
-func batchedMatMulDiff(ctx ExecutionContext, transA, transB bool, x, y, z *Node) (err error) {
+func batchedMatMulDiff(ctx ExecutionContext, p maxProcs, transA, transB bool, x, y, z *Node) (err error) {
 	xdv, ydv, zdv := getDV3(x, y, z)
 
 	op := linAlgBinOp{
+		maxProcs:        p,
 		āBinaryOperator: batchedMatMulOperator,
 	}
 
@@ -433,7 +437,7 @@ func reshape(name string, t tensor.Tensor, shape ...int) error {
 	return nil
 }
 
-func batchedMatMul(a, b, c tensor.Tensor, transA, transB, incr bool) (retVal tensor.Tensor, err error) {
+func batchedMatMul(p maxProcs, a, b, c tensor.Tensor, transA, transB, incr bool) (retVal tensor.Tensor, err error) {
 	shapeA := a.Shape().Clone()
 	shapeB := b.Shape().Clone()
 	outer := shapeA[:len(shapeA)-2]
@@ -460,6 +464,7 @@ func batchedMatMul(a, b, c tensor.Tensor, transA, transB, incr bool) (retVal ten
 				batch := outer.TotalSize()
 				m, k, n := innerA[0], innerA[1], innerB[1]
 				matA, matB, matC := m*k, k*n, m*n
+				inner := p.inEach(batch)
 				switch a.Dtype() {
 				case Float32:
 					var beta float32
@@ -467,9 +472,9 @@ func batchedMatMul(a, b, c tensor.Tensor, transA, transB, incr bool) (retVal ten
 						beta = 1
 					}
 					aData, bData, cData := ad.Float32s(), bd.Float32s(), cd.Float32s()
-					parallelFor(batch, 1, func(from, to int) {
+					p.parallelFor(batch, 1, func(from, to int) {
 						for i := from; i < to; i++ {
-							gemm(transA, transB, m, n, k, 1, aData[i*matA:(i+1)*matA], bData[i*matB:(i+1)*matB], beta, cData[i*matC:(i+1)*matC])
+							gemm(inner, transA, transB, m, n, k, 1, aData[i*matA:(i+1)*matA], bData[i*matB:(i+1)*matB], beta, cData[i*matC:(i+1)*matC])
 						}
 					})
 					return c, nil
@@ -479,9 +484,9 @@ func batchedMatMul(a, b, c tensor.Tensor, transA, transB, incr bool) (retVal ten
 						beta = 1
 					}
 					aData, bData, cData := ad.Float64s(), bd.Float64s(), cd.Float64s()
-					parallelFor(batch, 1, func(from, to int) {
+					p.parallelFor(batch, 1, func(from, to int) {
 						for i := from; i < to; i++ {
-							gemm(transA, transB, m, n, k, 1, aData[i*matA:(i+1)*matA], bData[i*matB:(i+1)*matB], beta, cData[i*matC:(i+1)*matC])
+							gemm(inner, transA, transB, m, n, k, 1, aData[i*matA:(i+1)*matA], bData[i*matB:(i+1)*matB], beta, cData[i*matC:(i+1)*matC])
 						}
 					})
 					return c, nil
@@ -532,7 +537,7 @@ func batchedMatMul(a, b, c tensor.Tensor, transA, transB, incr bool) (retVal ten
 			fo = tensor.WithReuse(cs)
 		}
 
-		if _, err = tensor.MatMul(as, bs, fo); err != nil {
+		if _, err = tensor.MatMul(p.limit(as), bs, fo); err != nil {
 			return nil, errors.Wrapf(err, "MatMul on batch %v failed.", ss)
 		}
 

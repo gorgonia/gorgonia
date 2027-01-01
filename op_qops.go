@@ -5,7 +5,6 @@ import (
 	"hash"
 	"math"
 	"math/bits"
-	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -337,6 +336,8 @@ func QConv2dAddReLU(im, residual *Node, qw *QWeights, pad, stride, dilation []in
 }
 
 type qConv2dOp struct {
+	maxProcs
+
 	qw                    *QWeights
 	pad, stride, dilation [2]int
 	relu                  bool
@@ -387,6 +388,8 @@ func (op qConv2dOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	}
 	return outSh, nil
 }
+
+func (op qConv2dOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
 
 func (op qConv2dOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
@@ -477,18 +480,18 @@ func borrowQTmpF32(n int) (*[]float32, int) {
 
 // quantizeParallel quantizes src -> dst in parallel using 16-wide NEON,
 // propagating NaN consistently across all input lengths.
-func quantizeParallel(dst []int8, src []float32) float32 {
+func quantizeParallel(p maxProcs, dst []int8, src []float32) float32 {
 	n := len(src)
 	if n == 0 {
 		return 0
 	}
-	if n < 65536 {
+	if n < 65536 || p.procs() == 1 {
 		return qgemm.QuantizeSymF32(dst, src)
 	}
 	const chunk = 65536
 	nChunks := (n + chunk - 1) / chunk
 	maxes := make([]float32, nChunks)
-	parallelFor(nChunks, 1, func(from, to int) {
+	p.parallelFor(nChunks, 1, func(from, to int) {
 		for ci := from; ci < to; ci++ {
 			a := ci * chunk
 			b := a + chunk
@@ -510,7 +513,7 @@ func quantizeParallel(dst []int8, src []float32) float32 {
 	}
 	scale := maxAbs / 127.0
 	invScale := 127.0 / maxAbs
-	parallelFor(nChunks, 1, func(from, to int) {
+	p.parallelFor(nChunks, 1, func(from, to int) {
 		for ci := from; ci < to; ci++ {
 			a := ci * chunk
 			b := a + chunk
@@ -521,13 +524,6 @@ func quantizeParallel(dst []int8, src []float32) float32 {
 		}
 	})
 	return scale
-}
-
-func quantizeWithSerial(dst []int8, src []float32, serial bool) float32 {
-	if serial {
-		return qgemm.QuantizeSymF32(dst, src)
-	}
-	return quantizeParallel(dst, src)
 }
 
 func qConvForward(op qConv2dOp, out []float32, imTensor, resTensor *tensor.Dense) {
@@ -543,7 +539,7 @@ func qConvForward(op qConv2dOp, out []float32, imTensor, resTensor *tensor.Dense
 	ow := (w+2*op.pad[1]-op.dilation[1]*(kw-1)-1)/op.stride[1] + 1
 	size := oh * ow
 
-	par := opPar(op.serial)
+	p := op.loops(op.serial)
 	if groups > 1 {
 		goc := oc / groups
 		ks := gic * kh * kw
@@ -564,8 +560,11 @@ func qConvForward(op qConv2dOp, out []float32, imTensor, resTensor *tensor.Dense
 				stripH = oh
 			}
 		}
-		innerSerial := op.serial || n*groups >= runtime.GOMAXPROCS(0)
-		par(n*groups, 1, func(from, to int) {
+		inner := p.inEach(n * groups)
+		if n*groups >= p.procs() {
+			inner = 1
+		}
+		p.parallelFor(n*groups, 1, func(from, to int) {
 			imI8Buf, imI8Idx := borrowQBufI8(&qImI8Pools, inGroupElems)
 			imI8 := *imI8Buf
 			colsBuf, colsIdx := borrowQBufI8(&qColsI8Pools, ks*stripH*ow)
@@ -589,18 +588,12 @@ func qConvForward(op qConv2dOp, out []float32, imTensor, resTensor *tensor.Dense
 					}
 					stripSize := (yEnd - yStart) * ow
 					cols := (*colsBuf)[:ks*stripSize]
-					im2colsStripI8(gic, h, w, kh, kw, oh, ow, op.pad, op.stride, op.dilation, imI8, cols, yStart, yEnd, innerSerial)
+					im2colsStripI8(inner, gic, h, w, kh, kw, oh, ow, op.pad, op.stride, op.dilation, imI8, cols, yStart, yEnd)
+					var r []float32
 					if res != nil {
-						if innerSerial {
-							qgemm.GemmPackedAddReLUSerial(pw, cols, stripSize, false, gScale, stripSize, dst[yStart*ow:], size, res[yStart*ow:], size)
-						} else {
-							qgemm.GemmPackedAddReLUPar(pw, cols, stripSize, false, gScale, stripSize, dst[yStart*ow:], size, res[yStart*ow:], size, nil)
-						}
-					} else if innerSerial {
-						qgemm.GemmPackedSerial(pw, cols, stripSize, false, gScale, stripSize, dst[yStart*ow:], size, op.relu)
-					} else {
-						qgemm.GemmPacked(pw, cols, stripSize, false, gScale, stripSize, dst[yStart*ow:], size, op.relu)
+						r = res[yStart*ow:]
 					}
+					qConvGemm(inner, pw, cols, stripSize, gScale, dst[yStart*ow:], r, size, op.relu)
 				}
 			}
 			qColsI8Pools[colsIdx].Put(colsBuf)
@@ -624,20 +617,12 @@ func qConvForward(op qConv2dOp, out []float32, imTensor, resTensor *tensor.Dense
 	pointwise := kh == 1 && kw == 1 && op.stride == [2]int{1, 1} && op.pad == [2]int{0, 0}
 	if pointwise {
 		for bi := 0; bi < n; bi++ {
-			imScale := quantizeWithSerial(imI8, imF32[bi*inPerBatch:(bi+1)*inPerBatch], op.serial)
-			dst := out[bi*oc*size : (bi+1)*oc*size]
+			imScale := quantizeParallel(p, imI8, imF32[bi*inPerBatch:(bi+1)*inPerBatch])
+			var res []float32
 			if resF32 != nil {
-				res := resF32[bi*oc*size : (bi+1)*oc*size]
-				if op.serial {
-					qgemm.GemmPackedAddReLUSerial(op.qw.pw, imI8, size, false, imScale, size, dst, size, res, size)
-				} else {
-					qgemm.GemmPackedAddReLUPar(op.qw.pw, imI8, size, false, imScale, size, dst, size, res, size, parallelFor)
-				}
-			} else if op.serial {
-				qgemm.GemmPackedSerial(op.qw.pw, imI8, size, false, imScale, size, dst, size, op.relu)
-			} else {
-				qgemm.GemmPackedPar(op.qw.pw, imI8, size, false, imScale, size, dst, size, op.relu, parallelFor)
+				res = resF32[bi*oc*size : (bi+1)*oc*size]
 			}
+			qConvGemm(p, op.qw.pw, imI8, size, imScale, out[bi*oc*size:(bi+1)*oc*size], res, size, op.relu)
 		}
 		qImI8Pools[imI8Idx].Put(imI8Buf)
 		return
@@ -657,7 +642,7 @@ func qConvForward(op qConv2dOp, out []float32, imTensor, resTensor *tensor.Dense
 
 	colsBuf, colsIdx := borrowQBufI8(&qColsI8Pools, ks*stripH*ow)
 	for bi := 0; bi < n; bi++ {
-		imScale := quantizeWithSerial(imI8, imF32[bi*inPerBatch:(bi+1)*inPerBatch], op.serial)
+		imScale := quantizeParallel(p, imI8, imF32[bi*inPerBatch:(bi+1)*inPerBatch])
 		dst := out[bi*oc*size : (bi+1)*oc*size]
 		var res []float32
 		if resF32 != nil {
@@ -670,25 +655,34 @@ func qConvForward(op qConv2dOp, out []float32, imTensor, resTensor *tensor.Dense
 			}
 			stripSize := (yEnd - yStart) * ow
 			cols := (*colsBuf)[:ks*stripSize]
-			im2colsStripI8(ic, h, w, kh, kw, oh, ow, op.pad, op.stride, op.dilation, imI8, cols, yStart, yEnd, op.serial)
+			im2colsStripI8(p, ic, h, w, kh, kw, oh, ow, op.pad, op.stride, op.dilation, imI8, cols, yStart, yEnd)
+			var r []float32
 			if res != nil {
-				if op.serial {
-					qgemm.GemmPackedAddReLUSerial(op.qw.pw, cols, stripSize, false, imScale, stripSize, dst[yStart*ow:], size, res[yStart*ow:], size)
-				} else {
-					qgemm.GemmPackedAddReLUPar(op.qw.pw, cols, stripSize, false, imScale, stripSize, dst[yStart*ow:], size, res[yStart*ow:], size, parallelFor)
-				}
-			} else if op.serial {
-				qgemm.GemmPackedSerial(op.qw.pw, cols, stripSize, false, imScale, stripSize, dst[yStart*ow:], size, op.relu)
-			} else {
-				qgemm.GemmPackedPar(op.qw.pw, cols, stripSize, false, imScale, stripSize, dst[yStart*ow:], size, op.relu, parallelFor)
+				r = res[yStart*ow:]
 			}
+			qConvGemm(p, op.qw.pw, cols, stripSize, imScale, dst[yStart*ow:], r, size, op.relu)
 		}
 	}
 	qColsI8Pools[colsIdx].Put(colsBuf)
 	qImI8Pools[imI8Idx].Put(imI8Buf)
 }
 
-func im2colsStripI8(ic, h, w, kh, kw, oh, ow int, pad, stride, dil [2]int, im, cols []int8, yStart, yEnd int, serial bool) {
+// qConvGemm multiplies the weights with the n columns of im and scale, and adds res unless it is nil. The rows of dst and res are stride apart.
+func qConvGemm(p maxProcs, pw *qgemm.PackedWeights, im []int8, n int, scale float32, dst, res []float32, stride int, relu bool) {
+	serial := p.procs() == 1
+	switch {
+	case res != nil && serial:
+		qgemm.GemmPackedAddReLUSerial(pw, im, n, false, scale, n, dst, stride, res, stride)
+	case res != nil:
+		qgemm.GemmPackedAddReLUPar(pw, im, n, false, scale, n, dst, stride, res, stride, p.parallelFor)
+	case serial:
+		qgemm.GemmPackedSerial(pw, im, n, false, scale, n, dst, stride, relu)
+	default:
+		qgemm.GemmPackedPar(pw, im, n, false, scale, n, dst, stride, relu, p.parallelFor)
+	}
+}
+
+func im2colsStripI8(p maxProcs, ic, h, w, kh, kw, oh, ow int, pad, stride, dil [2]int, im, cols []int8, yStart, yEnd int) {
 	stripH := yEnd - yStart
 	stripSize := stripH * ow
 	inside := func(size, outLen, pad, stride, dil, k int) (from, to, start int) {
@@ -708,7 +702,7 @@ func im2colsStripI8(ic, h, w, kh, kw, oh, ow int, pad, stride, dil [2]int, im, c
 		return from, to, from*stride + offset
 	}
 	total := ic * kh * kw
-	opPar(serial)(total, grainOf(max(1, stripSize/4)), func(from, to int) {
+	p.parallelFor(total, grainOf(max(1, stripSize/4)), func(from, to int) {
 		for idx := from; idx < to; idx++ {
 			ch := idx / (kh * kw)
 			rem := idx % (kh * kw)
@@ -777,6 +771,8 @@ func QLinear(x *Node, qw *QWeights, relu bool) (*Node, error) {
 }
 
 type qLinearOp struct {
+	maxProcs
+
 	qw     *QWeights
 	relu   bool
 	serial bool
@@ -800,6 +796,8 @@ func (op qLinearOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	return tensor.Shape{s[0][0], op.qw.shape[0]}, nil
 }
 
+func (op qLinearOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op qLinearOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op qLinearOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
@@ -813,9 +811,10 @@ func (op qLinearOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error
 			xI8 := *xI8Buf
 			xScBuf, xScIdx := borrowQTmpF32(sq)
 			xScales := *xScBuf
+			p := op.loops(op.serial)
 			if sq > 0 {
 				grain := max(1, 65536/max(1, inDim))
-				opPar(op.serial)(sq, grain, func(from, to int) {
+				p.parallelFor(sq, grain, func(from, to int) {
 					for r := from; r < to; r++ {
 						xScales[r] = qgemm.QuantizeSymF32(xI8[r*inDim:(r+1)*inDim], xF32[r*inDim:(r+1)*inDim])
 					}
@@ -825,10 +824,10 @@ func (op qLinearOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error
 			// Compute Y [sq, outDim] = (W [outDim, inDim] @ X^T [inDim, sq])^T directly
 			// into out with per-token dynamic activation scales, avoiding both
 			// outlier-induced per-tensor accuracy loss and any intermediate transpose buffer.
-			if op.serial {
+			if p.procs() == 1 {
 				qgemm.GemmPackedTransOutPerColSerial(op.qw.pw, xI8, inDim, true, xScales, sq, out, outDim, op.relu)
 			} else {
-				qgemm.GemmPackedTransOutPerColPar(op.qw.pw, xI8, inDim, true, xScales, sq, out, outDim, op.relu, parallelFor)
+				qgemm.GemmPackedTransOutPerColPar(op.qw.pw, xI8, inDim, true, xScales, sq, out, outDim, op.relu, p.parallelFor)
 			}
 			qTmpF32Pools[xScIdx].Put(xScBuf)
 			qImI8Pools[xI8Idx].Put(xI8Buf)
@@ -884,6 +883,8 @@ func QMultiHeadAttentionPackedQK(qk, v *Node, nHeads int, scale float32) (*Node,
 }
 
 type qMHAOp struct {
+	maxProcs
+
 	nHeads   int
 	scale    float32
 	packedQK bool
@@ -916,6 +917,8 @@ func (op qMHAOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	}
 	return sh, nil
 }
+
+func (op qMHAOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
 
 func (op qMHAOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
@@ -989,11 +992,8 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 
 	// Choose 8-row-aligned query tiling from a 512 KB L2 budget for scores
 	// [blockRows, sk] and core-balancing when nHeads does not divide GOMAXPROCS.
-	par := opPar(op.serial)
-	procs := 1
-	if !op.serial {
-		procs = runtime.GOMAXPROCS(0)
-	}
+	p := op.loops(op.serial)
+	procs := p.procs()
 	blockRows := sq
 	if sq >= 128 && sk >= 128 && (procs > 1 || sq*sk*4 > 512*1024) {
 		const scoresL2Bytes = 512 * 1024
@@ -1032,7 +1032,7 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 			vOutScales = make([]float32, op.nHeads)
 		}
 
-		par(op.nHeads, 1, func(from, to int) {
+		p.parallelFor(op.nHeads, 1, func(from, to int) {
 			kI8Buf, kI8Idx := borrowQBufI8(&qImI8Pools, sk*headDim)
 			kI8 := *kI8Buf
 			for h := from; h < to; h++ {
@@ -1078,7 +1078,8 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 		})
 
 		totalTasks := op.nHeads * qBlocks
-		par(totalTasks, 1, func(from, to int) {
+		inner := op.inEach(totalTasks)
+		p.parallelFor(totalTasks, 1, func(from, to int) {
 			scoresBuf, scoresIdx := borrowQTmpF32(blockRows * sk)
 			rowScBuf, rowScIdx := borrowQTmpF32(blockRows)
 			qI8Buf, qI8Idx := borrowQBufI8(&qImI8Pools, blockRows*headDim)
@@ -1120,7 +1121,7 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 				if useFP16 != nil && useFP16[h] {
 					qgemm.GemmF16PrepackedB(scores, sk, allVF16[h*vPerHead:(h+1)*vPerHead], bq, headDim, sk, vOutScales[h], out[q0*dModel+off:], dModel)
 				} else {
-					gemmStridedAll(false, false, bq, headDim, sk, 1, scores, sk, v[off:], dModel, 0, out[q0*dModel+off:], dModel)
+					gemmStridedAll(inner, false, false, bq, headDim, sk, 1, scores, sk, v[off:], dModel, 0, out[q0*dModel+off:], dModel)
 				}
 			}
 
@@ -1136,7 +1137,8 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 		return
 	}
 
-	par(op.nHeads, 1, func(from, to int) {
+	inner := op.inEach(op.nHeads)
+	p.parallelFor(op.nHeads, 1, func(from, to int) {
 		scoresBuf, scoresIdx := borrowQTmpF32(sq * sk)
 		rowScBuf, rowScIdx := borrowQTmpF32(sq)
 		qI8Buf, qI8Idx := borrowQBufI8(&qImI8Pools, sq*headDim)
@@ -1205,7 +1207,7 @@ func qMHAForward(op qMHAOp, out []float32, in []*tensor.Dense) {
 					continue
 				}
 			}
-			gemmStridedAll(false, false, sq, headDim, sk, 1, scores, sk, v[off:], dModel, 0, out[off:], dModel)
+			gemmStridedAll(inner, false, false, sq, headDim, sk, 1, scores, sk, v[off:], dModel, 0, out[off:], dModel)
 		}
 
 		qImI8Pools[kI8Idx].Put(kI8Buf)

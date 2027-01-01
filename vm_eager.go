@@ -48,6 +48,7 @@ type EagerMachine struct {
 	noGrad    bool // when true, operations are executed but not recorded
 	evalMode  bool
 	serialOps bool
+	maxProcs  int
 	watchNaN  bool
 	watchInf  bool
 
@@ -77,7 +78,7 @@ type EagerMachine struct {
 
 // NewEagerMachine creates a VM that executes operations as they are applied. Nodes have to be created in the graph returned by Graph().
 //
-// The supported options are EvalMode, WithSerialOps, WithNaNWatch, WithInfWatch and WithEngine.
+// The supported options are EvalMode, WithSerialOps, WithMaxProcs, WithNaNWatch, WithInfWatch and WithEngine.
 func NewEagerMachine(opts ...VMOpt) *EagerMachine {
 	m := &EagerMachine{g: NewGraph(), types: make(map[eagerTypeKey]hm.Type)}
 	m.g.eager = m
@@ -746,19 +747,20 @@ type OwnsResultOp interface {
 // do executes the op of n, reusing memory from m.free (in Backward) or from
 // released NoGrad capacity buckets when available.
 func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
+	nodeOp := limitOp(n.op, m.maxProcs)
 	if (!m.inBackward && !m.noGrad) || n.IsScalar() || n.shape.Dims() > 4 {
-		return n.op.Do(inputs...)
+		return nodeOp.Do(inputs...)
 	}
 
 	// Only ops that are known to always write their result to memory of its own are eligible.
 	// Others may return (a view of) an input, which would then be overwritten while still in use.
 	var op UsePreallocDoer
-	switch o := n.op.(type) {
+	switch o := nodeOp.(type) {
 	case elemBinOp:
 		op = o
 	case linAlgBinOp:
 		if o.āBinaryOperator != matMulOperator && o.āBinaryOperator != batchedMatMulOperator {
-			return n.op.Do(inputs...)
+			return nodeOp.Do(inputs...)
 		}
 		op = o
 	case *softmaxOp:
@@ -767,11 +769,11 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 		op = o
 	case OwnsResultOp:
 		if !o.OwnsResult() {
-			return n.op.Do(inputs...)
+			return nodeOp.Do(inputs...)
 		}
 		op = o
 	default:
-		return n.op.Do(inputs...)
+		return nodeOp.Do(inputs...)
 	}
 
 	var buf Value
@@ -791,7 +793,7 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 	var err error
 	if buf != nil {
 		if v, err = op.UsePreallocDo(buf, inputs...); err != nil {
-			v, err = n.op.Do(inputs...)
+			v, err = nodeOp.Do(inputs...)
 		}
 		if !m.inBackward {
 			if err == nil && denseBasePtr(v) == denseBasePtr(buf) {
@@ -801,7 +803,7 @@ func (m *EagerMachine) do(n *Node, inputs []Value) (Value, error) {
 			}
 		}
 	} else {
-		v, err = n.op.Do(inputs...)
+		v, err = nodeOp.Do(inputs...)
 	}
 	if err != nil {
 		return nil, err

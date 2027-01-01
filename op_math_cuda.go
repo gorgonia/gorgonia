@@ -236,7 +236,7 @@ func (op linAlgBinOp) CUDADo(extern External, dev Device, prealloc Value, inputs
 		return tensor.Outer(aT, bT, tensor.WithReuse(pT))
 	case batchedMatMulOperator:
 		// checks were done when the op was created
-		return batchedMatMul(aT, bT, nil, op.transA, op.transB, false)
+		return batchedMatMul(op.maxProcs, aT, bT, nil, op.transA, op.transB, false)
 	}
 	panic("Unreachable")
 }

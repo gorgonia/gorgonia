@@ -21,6 +21,8 @@ func Linear(x, w, bias *Node) (*Node, error) {
 }
 
 type linearOp struct {
+	maxProcs
+
 	d      int
 	bias   bool
 	serial bool
@@ -59,12 +61,14 @@ func (op linearOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	return retVal, nil
 }
 
+func (op linearOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op linearOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op linearOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	return doKernel(op, prealloc, inputs,
-		func(out []float32, in []*tensor.Dense) { linear(out, in, op.serial) },
-		func(out []float64, in []*tensor.Dense) { linear(out, in, op.serial) })
+		func(out []float32, in []*tensor.Dense) { linear(op, out, in) },
+		func(out []float64, in []*tensor.Dense) { linear(op, out, in) })
 }
 
 func (op linearOp) ownsResult()           {}
@@ -135,6 +139,8 @@ func (op linearDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	return tensor.Shape{s[0][last]}, nil
 }
 
+func (op linearDiffOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op linearDiffOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op linearDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
@@ -151,7 +157,7 @@ func (op linearDiffOp) SymDiff(_ Nodes, _, _ *Node) (Nodes, error) {
 	return nil, nyi("SymDiff", op)
 }
 
-func linear[T float](out []T, in []*tensor.Dense, serial bool) {
+func linear[T float](op linearOp, out []T, in []*tensor.Dense) {
 	x, w := elemsOf[T](in[0]), elemsOf[T](in[1])
 	no, ni := in[1].Shape()[0], in[1].Shape()[1]
 	if no == 0 || len(out) == 0 {
@@ -165,14 +171,14 @@ func linear[T float](out []T, in []*tensor.Dense, serial bool) {
 	if len(in) == 3 {
 		bias := elemsOf[T](in[2])
 		beta = 1
-		opPar(serial)(n, grainOf(no/4), func(from, to int) {
+		op.loops(op.serial).parallelFor(n, grainOf(no/4), func(from, to int) {
 			for i := from; i < to; i++ {
 				copy(chunk(out, i, no), bias)
 			}
 		})
 	}
 	if ni > 0 {
-		gemm(false, true, n, no, ni, 1, x, w, beta, out)
+		gemm(op.maxProcs, false, true, n, no, ni, 1, x, w, beta, out)
 	}
 }
 
@@ -186,10 +192,10 @@ func linearDiff[T float](op linearDiffOp, out []T, in []*tensor.Dense) {
 	n := len(grad) / no
 	switch op.wrt {
 	case 0:
-		gemm(false, false, n, len(out)/n, no, 1, grad, elemsOf[T](in[1]), 0, out)
+		gemm(op.maxProcs, false, false, n, len(out)/n, no, 1, grad, elemsOf[T](in[1]), 0, out)
 	case 1:
-		gemm(true, false, no, len(out)/no, n, 1, grad, elemsOf[T](in[1]), 0, out)
+		gemm(op.maxProcs, true, false, no, len(out)/no, n, 1, grad, elemsOf[T](in[1]), 0, out)
 	default:
-		sumRows(out, n, no, func(sum []T, i int) { addTo(sum, chunk(grad, i, no)) })
+		sumRows(op.maxProcs, out, n, no, func(sum []T, i int) { addTo(sum, chunk(grad, i, no)) })
 	}
 }

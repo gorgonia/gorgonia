@@ -22,17 +22,24 @@ func StochasticDepth(x *Node, prob float64) (*Node, error) {
 	if prob == 0 {
 		return x, nil
 	}
-	return ApplyOp(&stochasticDepthOp{prob: prob, id: atomic.AddInt64(&stochasticDepthID, 1), training: true, random: rand.Float64}, x)
+	return ApplyOp(&stochasticDepthOp{prob: prob, id: atomic.AddInt64(&stochasticDepthID, 1), training: true, random: rand.Float64, stochasticDepthState: new(stochasticDepthState)}, x)
 }
 
 var stochasticDepthID int64
 
 type stochasticDepthOp struct {
+	maxProcs
+
 	prob     float64
 	id       int64 // two of them don't yield the same result, so they must not be treated as a common subexpression
 	training bool
 	random   func() float64
-	scales   []float64 // what the samples were multiplied with
+	*stochasticDepthState
+}
+
+// stochasticDepthState is what an op leaves for its derivative. Copies of an op share it.
+type stochasticDepthState struct {
+	scales []float64 // what the samples were multiplied with
 }
 
 func (op *stochasticDepthOp) Arity() int { return 1 }
@@ -56,6 +63,12 @@ func (op *stochasticDepthOp) InferShape(inputs ...DimSizer) (tensor.Shape, error
 // SetTraining implements TrainModeOp.
 func (op *stochasticDepthOp) SetTraining(training bool) error { op.training = training; return nil }
 
+func (op *stochasticDepthOp) WithMaxProcs(n int) Op {
+	limited := *op
+	limited.maxProcs = newMaxProcs(n)
+	return &limited
+}
+
 func (op *stochasticDepthOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op *stochasticDepthOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
@@ -63,7 +76,7 @@ func (op *stochasticDepthOp) UsePreallocDo(prealloc Value, inputs ...Value) (Val
 		return nil, err
 	}
 	op.sample(inputs[0].Shape()[0])
-	return scaleSamples(op, op.scales, prealloc, inputs)
+	return scaleSamples(op.maxProcs, op, op.scales, prealloc, inputs)
 }
 
 // sample decides which of the n samples are skipped.
@@ -117,10 +130,14 @@ func (op stochasticDepthDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, er
 	return s[0].Clone(), nil
 }
 
+func (op stochasticDepthDiffOp) WithMaxProcs(n int) Op {
+	return stochasticDepthDiffOp{op.of.WithMaxProcs(n).(*stochasticDepthOp)}
+}
+
 func (op stochasticDepthDiffOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op stochasticDepthDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
-	return scaleSamples(op, op.of.scales, prealloc, inputs)
+	return scaleSamples(op.of.maxProcs, op, op.of.scales, prealloc, inputs)
 }
 
 func (op stochasticDepthDiffOp) ownsResult()           {}
@@ -131,21 +148,21 @@ func (op stochasticDepthDiffOp) WriteHash(h hash.Hash) { fmt.Fprint(h, op.String
 func (op stochasticDepthDiffOp) Hashcode() uint32      { return simpleHash(op) }
 func (op stochasticDepthDiffOp) String() string        { return fmt.Sprintf("%vDiff", op.of) }
 
-func scaleSamples(op Op, scales []float64, prealloc Value, inputs []Value) (Value, error) {
+func scaleSamples(p maxProcs, op Op, scales []float64, prealloc Value, inputs []Value) (Value, error) {
 	if len(inputs) > 0 && (inputs[0].Shape().Dims() == 0 || inputs[0].Shape()[0] != len(scales)) {
 		return nil, errors.Errorf("Expected %d samples for %v. Got shape %v", len(scales), op, inputs[0].Shape())
 	}
 	return doKernel(op, prealloc, inputs,
-		func(out []float32, in []*tensor.Dense) { scaleRows(out, in[0].Float32s(), scales) },
-		func(out []float64, in []*tensor.Dense) { scaleRows(out, in[0].Float64s(), scales) })
+		func(out []float32, in []*tensor.Dense) { scaleRows(p, out, in[0].Float32s(), scales) },
+		func(out []float64, in []*tensor.Dense) { scaleRows(p, out, in[0].Float64s(), scales) })
 }
 
-func scaleRows[T float](out, in []T, scales []float64) {
+func scaleRows[T float](p maxProcs, out, in []T, scales []float64) {
 	if len(in) == 0 {
 		return
 	}
 	size := len(in) / len(scales)
-	parallelFor(len(scales), grainOf(size), func(from, to int) {
+	p.parallelFor(len(scales), grainOf(size), func(from, to int) {
 		for i := from; i < to; i++ {
 			dst, src, scale := chunk(out, i, size), chunk(in, i, size), T(scales[i])
 			switch scale {

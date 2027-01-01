@@ -31,6 +31,8 @@ func RoPE(x, cos, sin *Node) (*Node, error) {
 }
 
 type ropeOp struct {
+	maxProcs
+
 	d       int
 	inverse bool
 	serial  bool
@@ -66,6 +68,8 @@ func (op ropeOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	return x.Clone(), nil
 }
 
+func (op ropeOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op ropeOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op ropeOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
@@ -74,13 +78,13 @@ func (op ropeOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 			xSh := in[0].Shape()
 			seqLen, headDim := xSh[xSh.Dims()-2], xSh[xSh.Dims()-1]
 			outer := xSh.TotalSize() / (seqLen * headDim)
-			ropeKernel(out, in[0].Float32s(), in[1].Float32s(), in[2].Float32s(), outer, seqLen, headDim, op.inverse, op.serial)
+			ropeKernel(op.loops(op.serial), out, in[0].Float32s(), in[1].Float32s(), in[2].Float32s(), outer, seqLen, headDim, op.inverse)
 		},
 		func(out []float64, in []*tensor.Dense) {
 			xSh := in[0].Shape()
 			seqLen, headDim := xSh[xSh.Dims()-2], xSh[xSh.Dims()-1]
 			outer := xSh.TotalSize() / (seqLen * headDim)
-			ropeKernel(out, in[0].Float64s(), in[1].Float64s(), in[2].Float64s(), outer, seqLen, headDim, op.inverse, op.serial)
+			ropeKernel(op.loops(op.serial), out, in[0].Float64s(), in[1].Float64s(), in[2].Float64s(), outer, seqLen, headDim, op.inverse)
 		})
 }
 
@@ -112,10 +116,10 @@ func (op ropeOp) SymDiff(inputs Nodes, output, grad *Node) (Nodes, error) {
 	return ret, nil
 }
 
-func ropeKernel[T float](out, x, cosT, sinT []T, outer, seqLen, headDim int, inverse, serial bool) {
+func ropeKernel[T float](p maxProcs, out, x, cosT, sinT []T, outer, seqLen, headDim int, inverse bool) {
 	half := headDim / 2
 	totalRows := outer * seqLen
-	opPar(serial)(totalRows, grainOf(4*headDim), func(from, to int) {
+	p.parallelFor(totalRows, grainOf(4*headDim), func(from, to int) {
 		for row := from; row < to; row++ {
 			t := row % seqLen
 			xRow := x[row*headDim : (row+1)*headDim]
@@ -123,18 +127,18 @@ func ropeKernel[T float](out, x, cosT, sinT []T, outer, seqLen, headDim int, inv
 			cRow := cosT[t*half : (t+1)*half]
 			sRow := sinT[t*half : (t+1)*half]
 			if inverse {
-				for p := 0; p < half; p++ {
-					x0, x1 := xRow[2*p], xRow[2*p+1]
-					c, s := cRow[p], sRow[p]
-					oRow[2*p] = x0*c + x1*s
-					oRow[2*p+1] = -x0*s + x1*c
+				for i := 0; i < half; i++ {
+					x0, x1 := xRow[2*i], xRow[2*i+1]
+					c, s := cRow[i], sRow[i]
+					oRow[2*i] = x0*c + x1*s
+					oRow[2*i+1] = -x0*s + x1*c
 				}
 			} else {
-				for p := 0; p < half; p++ {
-					x0, x1 := xRow[2*p], xRow[2*p+1]
-					c, s := cRow[p], sRow[p]
-					oRow[2*p] = x0*c - x1*s
-					oRow[2*p+1] = x0*s + x1*c
+				for i := 0; i < half; i++ {
+					x0, x1 := xRow[2*i], xRow[2*i+1]
+					c, s := cRow[i], sRow[i]
+					oRow[2*i] = x0*c - x1*s
+					oRow[2*i+1] = x0*s + x1*c
 				}
 			}
 		}

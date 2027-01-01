@@ -14,7 +14,11 @@ import (
 // It's not the approximation with tanh. It runs on the CPU only.
 func GELU(x *Node) (*Node, error) { return ApplyOp(geluOp{serial: isSerialNode(x)}, x) }
 
-type geluOp struct{ serial bool }
+type geluOp struct {
+	maxProcs
+
+	serial bool
+}
 
 func (op geluOp) Arity() int { return 1 }
 
@@ -31,17 +35,19 @@ func (op geluOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	return s[0].Clone(), nil
 }
 
+func (op geluOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op geluOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op geluOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	return doKernel(op, prealloc, inputs,
 		func(out []float32, in []*tensor.Dense) {
 			x := in[0].Float32s()
-			opPar(op.serial)(len(x), 4096, func(from, to int) { simd.GELU(out[from:to], x[from:to]) })
+			op.loops(op.serial).parallelFor(len(x), 4096, func(from, to int) { simd.GELU(out[from:to], x[from:to]) })
 		},
 		func(out []float64, in []*tensor.Dense) {
 			x := in[0].Float64s()
-			opPar(op.serial)(len(x), 2048, func(from, to int) {
+			op.loops(op.serial).parallelFor(len(x), 2048, func(from, to int) {
 				for i := from; i < to; i++ {
 					out[i] = x[i] * normCDF(x[i])
 				}
@@ -84,17 +90,19 @@ func (op geluDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	return s[0].Clone(), nil
 }
 
+func (op geluDiffOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op geluDiffOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op geluDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	return doKernel(op, prealloc, inputs,
 		func(out []float32, in []*tensor.Dense) {
 			x, g := in[0].Float32s(), in[1].Float32s()
-			parallelFor(len(x), 4096, func(from, to int) { simd.GELUDiff(out[from:to], x[from:to], g[from:to]) })
+			op.parallelFor(len(x), 4096, func(from, to int) { simd.GELUDiff(out[from:to], x[from:to], g[from:to]) })
 		},
 		func(out []float64, in []*tensor.Dense) {
 			x, g := in[0].Float64s(), in[1].Float64s()
-			parallelFor(len(x), 2048, func(from, to int) {
+			op.parallelFor(len(x), 2048, func(from, to int) {
 				for i := from; i < to; i++ {
 					out[i] = g[i] * (normCDF(x[i]) + x[i]*normPDF(x[i]))
 				}

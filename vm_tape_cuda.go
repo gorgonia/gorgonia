@@ -93,32 +93,33 @@ func (instr *execOp) exec(m *tapeMachine) (err error) {
 		setEngine(v, e)
 	case CLDoer:
 	default:
+		op = limitOp(op, m.maxProcs)
 		switch {
 		case instr.preAllocated:
-			if pd, ok := instr.op.(UsePreallocDoer); ok {
+			if pd, ok := op.(UsePreallocDoer); ok {
 				p := m.cpumem[instr.writeTo.id]
 				if v, err = pd.UsePreallocDo(p, inputs...); err != nil {
 					return errors.Wrapf(err, "Happened while attempting to execute %v. Node is %x. Register was: %v ", instr, instr.id, instr.writeTo.id)
 				}
 			} else {
 				// TODO: maybe warn?
-				if v, err = instr.op.Do(inputs...); err != nil {
+				if v, err = op.Do(inputs...); err != nil {
 					return errors.Wrap(err, opDoFail)
 				}
 			}
 		case instr.useUnsafe:
-			if ud, ok := instr.op.(UnsafeDoer); ok {
+			if ud, ok := op.(UnsafeDoer); ok {
 				if v, err = ud.UnsafeDo(inputs...); err != nil {
 					return errors.Wrap(err, "Failed to carry UnsafeDo()")
 				}
 			} else {
 				// TODO: warn?
-				if v, err = instr.op.Do(inputs...); err != nil {
+				if v, err = op.Do(inputs...); err != nil {
 					return errors.Wrap(err, opDoFail)
 				}
 			}
 		default:
-			if v, err = instr.op.Do(inputs...); err != nil {
+			if v, err = op.Do(inputs...); err != nil {
 				return errors.Wrap(err, opDoFail)
 			}
 		}

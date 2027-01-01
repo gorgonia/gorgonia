@@ -25,6 +25,8 @@ func LogSoftMax(x *Node, axes ...int) (*Node, error) {
 }
 
 type softmaxOp struct {
+	maxProcs
+
 	shape tensor.Shape
 	axis  int
 	isLog bool
@@ -83,6 +85,12 @@ func (op *softmaxOp) checkInput(inputs ...Value) (tensor.Tensor, error) {
 	return in, nil
 }
 
+func (op *softmaxOp) WithMaxProcs(n int) Op {
+	limited := *op
+	limited.maxProcs = newMaxProcs(n)
+	return &limited
+}
+
 func (op *softmaxOp) Do(inputs ...Value) (retVal Value, err error) {
 	inputTensor, err := op.checkInput(inputs...)
 	if err != nil {
@@ -113,12 +121,12 @@ func (op *softmaxOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, erro
 	}
 
 	if !op.isLog {
-		_, err = tensor.SoftMax(inputTensor, axis, tensor.WithReuse(prealloc.(tensor.Tensor)), tensor.UseUnsafe())
+		_, err = tensor.SoftMax(op.limit(inputTensor), axis, tensor.WithReuse(prealloc.(tensor.Tensor)), tensor.UseUnsafe())
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		_, err = tensor.LogSoftMax(inputTensor, axis, tensor.WithReuse(prealloc.(tensor.Tensor)), tensor.UseUnsafe())
+		_, err = tensor.LogSoftMax(op.limit(inputTensor), axis, tensor.WithReuse(prealloc.(tensor.Tensor)), tensor.UseUnsafe())
 		if err != nil {
 			return nil, err
 		}
@@ -259,6 +267,10 @@ func (op *softmaxDiffOp) checkInput(inputs ...Value) (tensor.Tensor, tensor.Tens
 	return in, out, grad, nil
 }
 
+func (op *softmaxDiffOp) WithMaxProcs(n int) Op {
+	return &softmaxDiffOp{op.softmaxOp.WithMaxProcs(n).(*softmaxOp)}
+}
+
 func (op *softmaxDiffOp) Do(inputs ...Value) (Value, error) {
 	x, y, grad, err := op.checkInput(inputs...)
 	if err != nil {
@@ -278,10 +290,10 @@ func (op *softmaxDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, 
 	}
 
 	if op.isLog {
-		return tensor.LogSoftMaxB(y, grad, op.axis, tensor.WithReuse(prealloc.(tensor.Tensor)), tensor.UseUnsafe())
+		return tensor.LogSoftMaxB(op.limit(y), grad, op.axis, tensor.WithReuse(prealloc.(tensor.Tensor)), tensor.UseUnsafe())
 	}
 
-	return tensor.SoftMaxB(y, grad, op.axis, tensor.WithReuse(prealloc.(tensor.Tensor)), tensor.UseUnsafe())
+	return tensor.SoftMaxB(op.limit(y), grad, op.axis, tensor.WithReuse(prealloc.(tensor.Tensor)), tensor.UseUnsafe())
 }
 
 // ensure it complies with the Op interface

@@ -336,8 +336,8 @@ gorgonia.org/gorgonia v0.9.17/go.mod h1:g66b5Z6ATUdhVqYl2ZAAwblv5hnGW08vNinGLcnr
 gorgonia.org/tensor v0.9.0-beta/go.mod h1:05Y4laKuVlj4qFoZIZW1q/9n1jZkgDBOLmKXZdBLG1w=
 gorgonia.org/tensor v0.9.17/go.mod h1:75SMdLLhZ+2oB0/EE8lFEIt1Caoykdd4bz1mAe59deg=
 gorgonia.org/tensor v0.9.20/go.mod h1:75SMdLLhZ+2oB0/EE8lFEIt1Caoykdd4bz1mAe59deg=
-gorgonia.org/tensor v0.9.25-0.20261229031704-8fda3f20d5b0 h1:kI9JLO642WIoFhLhLkI1gnLkg7uFJsmztFf4UpHM0M0=
-gorgonia.org/tensor v0.9.25-0.20261229031704-8fda3f20d5b0/go.mod h1:7fTcRSS9xsRjJRKN1bX2rWHMy1lfMstbCmnbU4baROw=
+gorgonia.org/tensor v0.9.25-0.20270101070551-a34d040eb928 h1:/zHNeG5x++XQLhTrbPR/gHrYUGf3IbFhDIwF1Iytrb4=
+gorgonia.org/tensor v0.9.25-0.20270101070551-a34d040eb928/go.mod h1:DR9aQpk1xlzJLDNDC0csfZCANe0JyCOTGyS3CA93zso=
 gorgonia.org/vecf32 v0.7.0/go.mod h1:iHG+kvTMqGYA0SgahfO2k62WRnxmHsqAREGbayRDzy8=
 gorgonia.org/vecf32 v0.9.0/go.mod h1:NCc+5D2oxddRL11hd+pCB1PEyXWOyiQxfZ/1wwhOXCA=
 gorgonia.org/vecf32 v0.9.1-0.20261228221526-90d41cb39c88 h1:jkNtEtbbEA8JXDjwKp5dCMSq9VTVby9yeNiQEvU7UQw=

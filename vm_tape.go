@@ -39,6 +39,7 @@ type tapeMachine struct {
 
 	runFlags uint16 //  spare2: trace(copy values and put into nodes)
 	evalMode bool
+	maxProcs int
 
 	// memory reuse
 	reuseMem     bool

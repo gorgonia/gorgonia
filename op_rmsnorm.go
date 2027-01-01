@@ -19,6 +19,8 @@ func RMSNorm(x, scale *Node, epsilon float64) (*Node, error) {
 }
 
 type rmsNormOp struct {
+	maxProcs
+
 	epsilon float64
 	d       int
 	serial  bool
@@ -51,15 +53,17 @@ func (op rmsNormOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	return s[0].Clone(), nil
 }
 
+func (op rmsNormOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op rmsNormOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op rmsNormOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
 	return doKernel(op, prealloc, inputs,
 		func(out []float32, in []*tensor.Dense) {
-			rmsNormForwardF32(op.epsilon, out, in[0].Float32s(), in[1].Float32s(), op.serial)
+			rmsNormForwardF32(op, out, in[0].Float32s(), in[1].Float32s())
 		},
 		func(out []float64, in []*tensor.Dense) {
-			rmsNormForwardF64(op.epsilon, out, in[0].Float64s(), in[1].Float64s(), op.serial)
+			rmsNormForwardF64(op, out, in[0].Float64s(), in[1].Float64s())
 		})
 }
 
@@ -121,6 +125,8 @@ func (op rmsNormDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error) {
 	return tensor.Shape{s[1][s[1].Dims()-1]}, nil
 }
 
+func (op rmsNormDiffOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op rmsNormDiffOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op rmsNormDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
@@ -141,14 +147,14 @@ func (op rmsNormDiffOp) String() string {
 func (op rmsNormDiffOp) DiffWRT(inputs int) []bool                  { return make([]bool, inputs) }
 func (op rmsNormDiffOp) SymDiff(_ Nodes, _, _ *Node) (Nodes, error) { return nil, nyi("SymDiff", op) }
 
-func rmsNormForwardF32(eps float64, out, x, scale []float32, serial bool) {
+func rmsNormForwardF32(op rmsNormOp, out, x, scale []float32) {
 	D := len(scale)
 	if D == 0 || len(x) == 0 {
 		return
 	}
 	rows := len(x) / D
 	invD := 1.0 / float64(D)
-	opPar(serial)(rows, grainOf(4*D), func(from, to int) {
+	op.loops(op.serial).parallelFor(rows, grainOf(4*D), func(from, to int) {
 		_ = scale[D-1]
 		for r := from; r < to; r++ {
 			off := r * D
@@ -170,7 +176,7 @@ func rmsNormForwardF32(eps float64, out, x, scale []float32, serial bool) {
 				v := float64(xr[i])
 				sumSq += v * v
 			}
-			invRMS := float32(1.0 / math.Sqrt(sumSq*invD+eps))
+			invRMS := float32(1.0 / math.Sqrt(sumSq*invD+op.epsilon))
 			i = 0
 			for ; i+4 <= D; i += 4 {
 				or[i] = xr[i] * invRMS * scale[i]
@@ -185,14 +191,14 @@ func rmsNormForwardF32(eps float64, out, x, scale []float32, serial bool) {
 	})
 }
 
-func rmsNormForwardF64(eps float64, out, x, scale []float64, serial bool) {
+func rmsNormForwardF64(op rmsNormOp, out, x, scale []float64) {
 	D := len(scale)
 	if D == 0 || len(x) == 0 {
 		return
 	}
 	rows := len(x) / D
 	invD := 1.0 / float64(D)
-	opPar(serial)(rows, grainOf(4*D), func(from, to int) {
+	op.loops(op.serial).parallelFor(rows, grainOf(4*D), func(from, to int) {
 		for r := from; r < to; r++ {
 			off := r * D
 			xr := x[off : off+D]
@@ -201,7 +207,7 @@ func rmsNormForwardF64(eps float64, out, x, scale []float64, serial bool) {
 			for i := 0; i < D; i++ {
 				sumSq += xr[i] * xr[i]
 			}
-			invRMS := 1.0 / math.Sqrt(sumSq*invD+eps)
+			invRMS := 1.0 / math.Sqrt(sumSq*invD+op.epsilon)
 			for i := 0; i < D; i++ {
 				or[i] = xr[i] * invRMS * scale[i]
 			}
@@ -241,7 +247,7 @@ func rmsNormBackwardF32(op rmsNormDiffOp, out []float32, in []*tensor.Dense) {
 	}
 	rows := len(x) / D
 	invD := 1.0 / float64(D)
-	parallelFor(rows, grainOf(6*D), func(from, to int) {
+	op.parallelFor(rows, grainOf(6*D), func(from, to int) {
 		for r := from; r < to; r++ {
 			off := r * D
 			var sumSq, dot float64
@@ -290,7 +296,7 @@ func rmsNormBackwardF64(op rmsNormDiffOp, out []float64, in []*tensor.Dense) {
 	}
 	rows := len(x) / D
 	invD := 1.0 / float64(D)
-	parallelFor(rows, grainOf(6*D), func(from, to int) {
+	op.parallelFor(rows, grainOf(6*D), func(from, to int) {
 		for r := from; r < to; r++ {
 			off := r * D
 			var sumSq, dot float64

@@ -928,6 +928,8 @@ func (op sliceIncrOp) String() string {
 // }
 
 type transposeOp struct {
+	maxProcs
+
 	pattern []int
 	d       int
 	serial  bool
@@ -1005,6 +1007,8 @@ func (op transposeOp) DoDiff(ctx ExecutionContext, inputs Nodes, output *Node) (
 	return
 }
 
+func (op transposeOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op transposeOp) Do(inputs ...Value) (retVal Value, err error) {
 	machineLogf("Doing %v", op)
 	enterLogScope()
@@ -1033,7 +1037,12 @@ func (op transposeOp) Do(inputs ...Value) (retVal Value, err error) {
 	copy(throwaway, op.pattern)
 	// return tensor.T(t, throwaway...)
 
-	return tensor.Transpose(t, throwaway...)
+	ret, err := tensor.Transpose(op.limit(t), throwaway...)
+	if err != nil {
+		return nil, err
+	}
+	op.unlimit(ret, t)
+	return ret, nil
 }
 
 func (op transposeOp) ownsResult() {}
@@ -1073,10 +1082,10 @@ func (op transposeOp) direct(dst, src *tensor.Dense) bool {
 	}
 	switch src.Dtype() {
 	case tensor.Float32:
-		permute(dst.Float32s(), src.Float32s(), sh, pat, op.serial)
+		permute(op.loops(op.serial), dst.Float32s(), src.Float32s(), sh, pat)
 		return true
 	case tensor.Float64:
-		permute(dst.Float64s(), src.Float64s(), sh, pat, op.serial)
+		permute(op.loops(op.serial), dst.Float64s(), src.Float64s(), sh, pat)
 		return true
 	}
 	return false
@@ -1097,15 +1106,15 @@ func onCPU(t *tensor.Dense) bool {
 }
 
 // permute copies src, which has the given shape, to dst with the axes in the order of the pattern.
-func permute[T any](dst, src []T, shape tensor.Shape, pattern []int, serial bool) {
+func permute[T any](p maxProcs, dst, src []T, shape tensor.Shape, pattern []int) {
 	strides, stride := make([]int, len(shape)), 1
 	for i := len(shape) - 1; i >= 0; i-- {
 		strides[i] = stride
 		stride *= shape[i]
 	}
 	sizes, steps := make([]int, len(pattern)), make([]int, len(pattern))
-	for i, p := range pattern {
-		sizes[i], steps[i] = shape[p], strides[p]
+	for i, axis := range pattern {
+		sizes[i], steps[i] = shape[axis], strides[axis]
 	}
 
 	// The last axes that are next to each other in src too are copied at once, and the one before them is the inner loop
@@ -1123,7 +1132,7 @@ func permute[T any](dst, src []T, shape tensor.Shape, pattern []int, serial bool
 		rows = 1
 	}
 	l := permuteLoop{sizes: sizes[:outer], steps: steps[:outer], size: size, step: step, run: run}
-	opPar(serial)(rows, grainOf(size*run), func(from, to int) { permuteRows(dst, src, l, from, to) })
+	p.parallelFor(rows, grainOf(size*run), func(from, to int) { permuteRows(dst, src, l, from, to) })
 }
 
 // permuteLoop describes how permute reads src. Each row of dst consists of size runs, which are step elements apart in src. The axes

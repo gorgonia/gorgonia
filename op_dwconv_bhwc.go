@@ -46,6 +46,8 @@ func DepthwiseConv2dBHWC(x, w, bias *Node, pad, stride []int) (*Node, error) {
 }
 
 type dwConv2dBHWCOp struct {
+	maxProcs
+
 	pad, stride [2]int
 	hasBias     bool
 	serial      bool
@@ -106,6 +108,8 @@ func borrowDWKernelF32(n int) *[]float32 {
 	return &b
 }
 
+func (op dwConv2dBHWCOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op dwConv2dBHWCOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op dwConv2dBHWCOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
@@ -152,7 +156,7 @@ func dwConvBHWCForwardF32(op dwConv2dBHWCOp, out []float32, in []*tensor.Dense) 
 	strH, strW := op.stride[0], op.stride[1]
 
 	totalRows := n * oh
-	opPar(op.serial)(totalRows, grainOf(max(1, ow*c*kSize/8)), func(from, to int) {
+	op.loops(op.serial).parallelFor(totalRows, grainOf(max(1, ow*c*kSize/8)), func(from, to int) {
 		for rowIdx := from; rowIdx < to; rowIdx++ {
 			bi := rowIdx / oh
 			oy := rowIdx % oh
@@ -353,6 +357,8 @@ func (op dwConv2dBHWCDiffOp) InferShape(inputs ...DimSizer) (tensor.Shape, error
 	return tensor.Shape(op.shape[:]).Clone(), nil
 }
 
+func (op dwConv2dBHWCDiffOp) WithMaxProcs(n int) Op { op.maxProcs = newMaxProcs(n); return op }
+
 func (op dwConv2dBHWCDiffOp) Do(inputs ...Value) (Value, error) { return doAlloc(op, inputs) }
 
 func (op dwConv2dBHWCDiffOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, error) {
@@ -436,7 +442,7 @@ func dwConvBHWCBackwardF32(op dwConv2dBHWCDiffOp, out []float32, in []*tensor.De
 			gBatchStride := oh * gRowStride
 			oBatchStride := h * w * c
 			totalRows := n * h
-			opPar(op.serial)(totalRows, grainOf(max(1, w*c*kSize/8)), func(from, to int) {
+			op.loops(op.serial).parallelFor(totalRows, grainOf(max(1, w*c*kSize/8)), func(from, to int) {
 				for rowIdx := from; rowIdx < to; rowIdx++ {
 					bi := rowIdx / h
 					iy := rowIdx % h
@@ -501,7 +507,7 @@ func dwConvBHWCBackwardF32(op dwConv2dBHWCDiffOp, out []float32, in []*tensor.De
 			}
 		}
 		totalRows := n * h
-		opPar(op.serial)(totalRows, grainOf(max(1, w*c*kSize/8)), func(from, to int) {
+		op.loops(op.serial).parallelFor(totalRows, grainOf(max(1, w*c*kSize/8)), func(from, to int) {
 			for rowIdx := from; rowIdx < to; rowIdx++ {
 				bi := rowIdx / h
 				iy := rowIdx % h
@@ -563,7 +569,7 @@ func dwConvBHWCBackwardF32(op dwConv2dBHWCDiffOp, out []float32, in []*tensor.De
 
 		var mu sync.Mutex
 		accKC := make([]float32, kSize*c)
-		opPar(op.serial)(totalRows, grainOf(max(1, ow*c*kSize/8)), func(from, to int) {
+		op.loops(op.serial).parallelFor(totalRows, grainOf(max(1, ow*c*kSize/8)), func(from, to int) {
 			local := make([]float32, kSize*c)
 			for rowIdx := from; rowIdx < to; rowIdx++ {
 				bi := rowIdx / oh
@@ -653,7 +659,7 @@ func dwConvBHWCBackward[T float](op dwConv2dBHWCDiffOp, out []T, in []*tensor.De
 			}
 		}
 		clear(out)
-		parallelFor(n, 1, func(from, to int) {
+		op.loops(op.serial).parallelFor(n, 1, func(from, to int) {
 			for bi := from; bi < to; bi++ {
 				gBatch := grad[bi*oh*ow*c : (bi+1)*oh*ow*c]
 				oBatch := out[bi*h*w*c : (bi+1)*h*w*c]
@@ -693,7 +699,7 @@ func dwConvBHWCBackward[T float](op dwConv2dBHWCDiffOp, out []T, in []*tensor.De
 		kh, kw := op.shape[2], op.shape[3]
 		kSize := kh * kw
 		clear(out)
-		parallelFor(c, grainOf(max(1, n*oh*ow*kSize/4)), func(from, to int) {
+		op.loops(op.serial).parallelFor(c, grainOf(max(1, n*oh*ow*kSize/4)), func(from, to int) {
 			for ch := from; ch < to; ch++ {
 				dst := out[ch*kSize : (ch+1)*kSize]
 				for bi := 0; bi < n; bi++ {

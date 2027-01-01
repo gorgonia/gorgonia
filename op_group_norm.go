@@ -54,6 +54,8 @@ func GroupNorm(x, scale, bias *Node, numGroups, numChannels int, epsilon float64
 }
 
 type GroupNormOp struct {
+	maxProcs
+
 	numGroups, numChannels int
 	epsilon                float64
 
@@ -90,6 +92,12 @@ func (op *GroupNormOp) Type() hm.Type {
 }
 
 func (op *GroupNormOp) OverwritesInput() int { return -1 }
+
+func (op *GroupNormOp) WithMaxProcs(n int) Op {
+	limited := *op
+	limited.maxProcs = newMaxProcs(n)
+	return &limited
+}
 
 func (op *GroupNormOp) Do(inputs ...Value) (Value, error) {
 	input := inputs[0]
@@ -133,7 +141,7 @@ func (op *GroupNormOp) f64s(xT, prealloc *tensor.Dense, batchSize, channels, ima
 	meanA := op.mean.Float64s()
 	rstdA := op.rstd.Float64s()
 
-	runInParallel(0, op.numGroups*batchSize, func(i int) {
+	op.runInParallel(0, op.numGroups*batchSize, func(i int) {
 		baseIndex := i * innerSize
 		xSection := x[baseIndex : baseIndex+innerSize]
 
@@ -302,7 +310,7 @@ func (op *GroupNormOp) f32s(xT, prealloc *tensor.Dense, batchSize, channels, ima
 	meanA := op.mean.Float32s()
 	rstdA := op.rstd.Float32s()
 
-	runInParallel(0, op.numGroups*batchSize, func(i int) {
+	op.runInParallel(0, op.numGroups*batchSize, func(i int) {
 		baseIndex := i * innerSize
 		xSection := x[baseIndex : baseIndex+innerSize]
 
@@ -543,6 +551,10 @@ func (op *groupNormDiffOp) Type() hm.Type {
 
 func (op *groupNormDiffOp) OverwritesInput() int { return -1 }
 
+func (op *groupNormDiffOp) WithMaxProcs(n int) Op {
+	return &groupNormDiffOp{op.GroupNormOp.WithMaxProcs(n).(*GroupNormOp)}
+}
+
 func (op *groupNormDiffOp) Do(inputs ...Value) (Value, error) {
 	input := inputs[0]
 	grad := inputs[1]
@@ -602,7 +614,7 @@ func (op *groupNormDiffOp) f64s(input, prealloc, outGrad *tensor.Dense) (err err
 	d := channels / op.numGroups
 	s := 1.0 / float64(d*imageSize)
 
-	runInParallel(0, batchSize*op.numGroups, func(i int) {
+	op.runInParallel(0, batchSize*op.numGroups, func(i int) {
 		baseIndex := i * d
 
 		dsSection := ds[baseIndex : baseIndex+d]
@@ -642,7 +654,7 @@ func (op *groupNormDiffOp) computeInternalGradientsF64(batchSize, channels, imag
 	dsA := make([]float64, batchSize*channels)
 	dbA := make([]float64, batchSize*channels)
 
-	runInParallel(0, batchSize*channels, func(i int) {
+	op.runInParallel(0, batchSize*channels, func(i int) {
 		baseIndex := i * imageSize
 
 		dySection := dy[baseIndex : baseIndex+imageSize]
@@ -679,7 +691,7 @@ func (op *groupNormDiffOp) f32s(input, prealloc, outGrad *tensor.Dense) (err err
 	d := channels / op.numGroups
 	s := 1.0 / float32(d*imageSize)
 
-	runInParallel(0, batchSize*op.numGroups, func(i int) {
+	op.runInParallel(0, batchSize*op.numGroups, func(i int) {
 		baseIndex := i * d
 
 		dsSection := ds[baseIndex : baseIndex+d]
@@ -719,7 +731,7 @@ func (op *groupNormDiffOp) computeInternalGradientsF32(batchSize, channels, imag
 	dsA := make([]float32, batchSize*channels)
 	dbA := make([]float32, batchSize*channels)
 
-	runInParallel(0, batchSize*channels, func(i int) {
+	op.runInParallel(0, batchSize*channels, func(i int) {
 		baseIndex := i * imageSize
 
 		dySection := dy[baseIndex : baseIndex+imageSize]
