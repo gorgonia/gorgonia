@@ -48,17 +48,17 @@ func reductionInferShape(along []int, in tensor.Shape) (tensor.Shape, error) {
 	if len(along) == 0 {
 		return tensor.ScalarShape(), nil
 	}
-	shape := in.Clone()
+	reduced := make([]bool, in.Dims())
 	for _, d := range along {
-		if d >= shape.Dims() {
+		if d >= in.Dims() {
 			return nil, fmt.Errorf("shape error, along %d is not a valid axis for shape %v", d, in)
 		}
-		shape[d] = 0
+		reduced[d] = true
 	}
 
 	var dims []int
-	for _, d := range shape {
-		if d != 0 {
+	for i, d := range in {
+		if !reduced[i] {
 			dims = append(dims, d)
 		}
 	}

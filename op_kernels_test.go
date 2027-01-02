@@ -73,6 +73,10 @@ func weighted(y *Node) *Node {
 
 func float64sOf(t testing.TB, v Value) []float64 {
 	switch data := v.Data().(type) {
+	case float32:
+		return []float64{float64(data)}
+	case float64:
+		return []float64{data}
 	case []float64:
 		return data
 	case []float32:
@@ -300,5 +304,62 @@ func TestKernels_invalid(t *testing.T) {
 		"linear's bias": apply([]tensor.Shape{{2, 3}, {4, 3}, {3}}, func(in Nodes) (*Node, error) { return Linear(in[0], in[1], in[2]) }),
 	} {
 		assert.Error(t, err, name)
+	}
+}
+
+// Ops that work on each element have the same value and gradient for a scalar as for the element of a tensor.
+func TestKernels_scalars(t *testing.T) {
+	for name, f := range map[string]func(x *Node) (*Node, error){
+		"GELU":    GELU,
+		"SiLU":    SiLU,
+		"AddReLU": func(x *Node) (*Node, error) { return AddReLU(x, x) },
+		"Rectify": Rectify,
+	} {
+		for _, dt := range []tensor.Dtype{Float32, Float64} {
+			for _, v := range []float64{0.75, -0.5} {
+				run := func(scalar bool) (value, grad float64) {
+					g := NewGraph()
+					var x, cost *Node
+					if scalar {
+						var val interface{} = v
+						if dt == Float32 {
+							val = float32(v)
+						}
+						x = NewScalar(g, dt, WithName("x"), WithValue(val))
+						cost = Must(f(x))
+					} else {
+						var vals interface{} = []float64{v, 0}
+						if dt == Float32 {
+							vals = []float32{float32(v), 0}
+						}
+						x = NewVector(g, dt, WithShape(2), WithName("x"), WithValue(tensor.New(tensor.WithBacking(vals))))
+						cost = Must(Sum(Must(f(x))))
+					}
+					_, err := Grad(cost, x)
+					require.NoError(t, err)
+					m := NewTapeMachine(g, BindDualValues(x), WithMemoryReuse(cost))
+					defer m.Close()
+					for i := 0; i < 2; i++ {
+						m.Reset()
+						require.NoError(t, m.RunAll(), "%v of a %v", name, dt)
+					}
+					d, err := x.Grad()
+					require.NoError(t, err)
+					return float64sOf(t, cost.Value())[0], float64sOf(t, d)[0]
+				}
+				value, grad := run(true)
+				wantValue, wantGrad := run(false)
+				assert.InDelta(t, wantValue, value, 1e-6, "%v(%v) of type %v", name, v, dt)
+				assert.InDelta(t, wantGrad, grad, 1e-6, "gradient of %v(%v) of type %v", name, v, dt)
+			}
+		}
+	}
+}
+
+// Ops that need tensors return an error for a scalar.
+func TestKernels_invalidScalars(t *testing.T) {
+	for _, op := range []Op{&stochasticDepthOp{prob: 0.5, training: true}, &globalAveragePoolOp{}, rmsNormOp{}} {
+		_, err := op.Do(NewF32(1))
+		require.Error(t, err, "%T", op)
 	}
 }
