@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"gorgonia.org/tensor"
 )
 
@@ -576,4 +577,52 @@ func TestFollowupOp(t *testing.T) {
 	}
 	assert.Equal(t, []float64{8, 10, 18, 20}, amx.Value().Data(), "data mismatch")
 	assert.Equal(t, []float64{17, 22, 51, 56}, asx.Value().Data(), "data mismatch")
+}
+
+func TestReductionInferShapeEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		along    []int
+		in, want tensor.Shape
+	}{
+		{[]int{2, 3}, tensor.Shape{0, 3, 4, 5}, tensor.Shape{0, 3}},
+		{[]int{0}, tensor.Shape{2, 0}, tensor.Shape{0}},
+		{[]int{0, 1}, tensor.Shape{2, 0}, tensor.ScalarShape()},
+	} {
+		got, err := reductionInferShape(tc.along, tc.in)
+		require.NoError(t, err)
+		require.True(t, tc.want.Eq(got), "%v along %v: got %v, want %v", tc.in, tc.along, got, tc.want)
+	}
+}
+
+// The gradient has the shape of the input, also if that is empty.
+func TestReductionGradEmpty(t *testing.T) {
+	for name, reduce := range map[string]func(*Node, ...int) (*Node, error){"Sum": Sum, "Max": Max} {
+		for _, shape := range []tensor.Shape{{0, 3, 4, 5}, {3, 0, 4, 5}, {2, 3, 4, 5}} {
+			g := NewGraph()
+			x := NewTensor(g, Float32, 4, WithShape(shape...), WithName("x"))
+			y := Must(reduce(x, 2, 3))
+			require.True(t, shape[:2].Eq(y.Shape()), "%v of %v has shape %v", name, shape, y.Shape())
+			grads, err := Grad(Must(Sum(y)), x)
+			require.NoError(t, err, "%v of %v", name, shape)
+			require.True(t, shape.Eq(grads[0].Shape()), "the gradient of %v of %v has shape %v", name, shape, grads[0].Shape())
+		}
+	}
+}
+
+func TestCalcBroadcastShape(t *testing.T) {
+	for _, tc := range []struct {
+		shape tensor.Shape
+		along []int
+		want  tensor.Shape
+	}{
+		{tensor.Shape{2, 3}, []int{2, 3}, tensor.Shape{2, 3, 1, 1}},
+		{tensor.Shape{0, 3}, []int{2, 3}, tensor.Shape{0, 3, 1, 1}},
+		{tensor.Shape{0, 3}, []int{0, 2}, tensor.Shape{1, 0, 1, 3}},
+		{tensor.Shape{3, 0, 0}, []int{1}, tensor.Shape{3, 1, 0, 0}},
+		{tensor.ScalarShape(), []int{0, 1, 2, 3}, tensor.Shape{1, 1, 1, 1}},
+	} {
+		n := NewTensor(NewGraph(), Float32, tc.shape.Dims(), WithShape(tc.shape...), WithName("n"))
+		got := calcBroadcastShape(n, 4, tc.along)
+		require.True(t, tc.want.Eq(got), "%v along %v: got %v, want %v", tc.shape, tc.along, got, tc.want)
+	}
 }

@@ -1,6 +1,8 @@
 package gorgonia
 
 import (
+	"slices"
+
 	"github.com/pkg/errors"
 	"gorgonia.org/tensor"
 )
@@ -53,13 +55,12 @@ func calcBroadcastShape(a *Node, expectedDims int, broadcastAlong []int) (newSha
 		}
 	case shp.Dims() == expectedDims:
 	default:
-		for _, s := range a.Shape() {
-			// search for first non 0
-			for j := range newShape {
-				if newShape[j] == 0 {
-					newShape[j] = s
-					break
-				}
+		// The other axes, in order. Any of them can have size 0.
+		next := 0
+		for j := range newShape {
+			if next < len(shp) && !slices.Contains(broadcastAlong, j) {
+				newShape[j] = shp[next]
+				next++
 			}
 		}
 	}
