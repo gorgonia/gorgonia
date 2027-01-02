@@ -173,14 +173,22 @@ func maxAlong(t *tensor.Dense, along ...int) (*tensor.Dense, error) {
 		return t.Max(along...)
 	}
 	shape := t.Shape()[:kept].Clone()
-	in, out := t.Float32s(), make([]float32, shape.TotalSize())
+	out := make([]float32, shape.TotalSize())
+	maxRows(out, t.Float32s())
+	return tensor.New(tensor.WithShape(shape...), tensor.WithBacking(out)), nil
+}
+
+// maxRows sets each element of out to the maximum of a row of in. All rows have the same length, which can't be 0.
+func maxRows(out, in []float32) {
+	if len(out) == 0 {
+		return
+	}
 	size := len(in) / len(out)
 	grain := len(out)
 	if len(in) > 3<<17 { // for less, reading memory is the limit, and more goroutines don't help
 		grain = 1 + 65536/size
 	}
 	parallelFor(len(out), grain, func(from, to int) { simd.MaxRows(out[from:to], in[from*size:to*size]) })
-	return tensor.New(tensor.WithShape(shape...), tensor.WithBacking(out)), nil
 }
 
 // lastAxes returns how many axes come before the given ones. It reports false if those are not the last ones of the d axes.

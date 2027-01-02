@@ -439,3 +439,9 @@ func BatchNorm(x, scale, bias *Node, momentum, epsilon float64) (retVal, γ, β 
 func GlobalAveragePool2D(x *Node) (*Node, error) {
 	return ApplyOp(&globalAveragePoolOp{}, x)
 }
+
+// GlobalMaxPool2D consumes an input tensor X and returns the largest value in each channel, which is NaN if one of the values is.
+// The expected input shape is BCHW, as for GlobalAveragePool2D. H and W can't be 0. Like that one, it can't be differentiated.
+func GlobalMaxPool2D(x *Node) (*Node, error) {
+	return ApplyOp(globalMaxPoolOp{}, x)
+}
