@@ -279,6 +279,33 @@ func TestReLU(t *testing.T) {
 	}
 }
 
+// The result for an element has the same bits at every position, also for -0 and NaN.
+func TestReLU_positions(t *testing.T) {
+	negativeZero := float32(math.Copysign(0, -1))
+	for _, v := range []float32{negativeZero, 0, -1, 2, 1e-45, -1e-45, float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
+		x, zeros := make([]float32, 40), make([]float32, 40)
+		for i := range x {
+			x[i], zeros[i] = v, negativeZero
+		}
+		for name, f := range map[string]func(out []float32){
+			"ReLU":    func(out []float32) { ReLU(out, x[:len(out)]) },
+			"AddReLU": func(out []float32) { AddReLU(out, x[:len(out)], zeros[:len(out)]) },
+		} {
+			want := make([]float32, 4)
+			f(want)
+			for n := 1; n <= len(x); n++ {
+				out := make([]float32, n)
+				f(out)
+				for i := range out {
+					if math.Float32bits(out[i]) != math.Float32bits(want[0]) {
+						t.Fatalf("%s(%v) at %d of %d: got %x, want %x", name, v, i, n, math.Float32bits(out[i]), math.Float32bits(want[0]))
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestAddReLU(t *testing.T) {
 	r := rand.New(rand.NewSource(2))
 	for n := 0; n < 70; n++ {
