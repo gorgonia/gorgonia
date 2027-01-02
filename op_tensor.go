@@ -1016,14 +1016,16 @@ func (op transposeOp) Do(inputs ...Value) (retVal Value, err error) {
 
 	t := inputs[0].(tensor.Tensor)
 
-	if d, ok := t.(*tensor.Dense); ok &&
-		(d.Dtype() == Float32 || d.Dtype() == Float64) &&
-		onCPU(d) && !d.RequiresIterator() && d.DataOrder().IsRowMajor() && d.DataOrder().IsContiguous() {
+	if d, ok := t.(*tensor.Dense); ok && canCopy(d) {
+		if d, err = rowMajor(d); err != nil {
+			return nil, err
+		}
+		t = d
 		var shp tensor.Shape
 		if shp, err = op.InferShape(d.Shape()); err != nil {
 			return nil, err
 		}
-		out := tensor.New(tensor.Of(d.Dtype()), tensor.WithShape(shp...), tensor.WithEngine(d.Engine()))
+		out := tensor.New(tensor.Of(d.Dtype()), tensor.WithShape(shp...), tensor.WithEngine(inputs[0].(*tensor.Dense).Engine()))
 		if op.direct(out, d) {
 			return out, nil
 		}
@@ -1054,8 +1056,8 @@ func (op transposeOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, err
 func (op transposeOp) direct(dst, src *tensor.Dense) bool {
 	if !onCPU(src) || !onCPU(dst) ||
 		src.Dtype() != dst.Dtype() || src.Size() != dst.Size() ||
-		denseBasePtr(src) == denseBasePtr(dst) ||
-		src.RequiresIterator() || dst.RequiresIterator() ||
+		src.Uintptr() == dst.Uintptr() ||
+		src.RequiresIterator() || dst.RequiresIterator() || src.IsMasked() || dst.IsMasked() ||
 		!src.DataOrder().IsRowMajor() || !src.DataOrder().IsContiguous() ||
 		!dst.DataOrder().IsRowMajor() || !dst.DataOrder().IsContiguous() {
 		return false
@@ -1071,6 +1073,7 @@ func (op transposeOp) direct(dst, src *tensor.Dense) bool {
 			return false
 		}
 	}
+	// Data allocates, which these two don't need
 	switch src.Dtype() {
 	case tensor.Float32:
 		permute(dst.Float32s(), src.Float32s(), sh, pat, op.serial)
@@ -1079,7 +1082,39 @@ func (op transposeOp) direct(dst, src *tensor.Dense) bool {
 		permute(dst.Float64s(), src.Float64s(), sh, pat, op.serial)
 		return true
 	}
-	return false
+	switch in := src.Data().(type) {
+	case []bool:
+		permute(dst.Data().([]bool), in, sh, pat, op.serial)
+	case []int:
+		permute(dst.Data().([]int), in, sh, pat, op.serial)
+	case []int8:
+		permute(dst.Data().([]int8), in, sh, pat, op.serial)
+	case []int16:
+		permute(dst.Data().([]int16), in, sh, pat, op.serial)
+	case []int32:
+		permute(dst.Data().([]int32), in, sh, pat, op.serial)
+	case []int64:
+		permute(dst.Data().([]int64), in, sh, pat, op.serial)
+	case []uint:
+		permute(dst.Data().([]uint), in, sh, pat, op.serial)
+	case []uint8:
+		permute(dst.Data().([]uint8), in, sh, pat, op.serial)
+	case []uint16:
+		permute(dst.Data().([]uint16), in, sh, pat, op.serial)
+	case []uint32:
+		permute(dst.Data().([]uint32), in, sh, pat, op.serial)
+	case []uint64:
+		permute(dst.Data().([]uint64), in, sh, pat, op.serial)
+	case []complex64:
+		permute(dst.Data().([]complex64), in, sh, pat, op.serial)
+	case []complex128:
+		permute(dst.Data().([]complex128), in, sh, pat, op.serial)
+	case []string:
+		permute(dst.Data().([]string), in, sh, pat, op.serial)
+	default:
+		return false
+	}
+	return true
 }
 
 // isStandardEngine reports whether e is one of the standard CPU engines.
@@ -1094,6 +1129,11 @@ func isStandardEngine(e tensor.Engine) bool {
 // onCPU returns true if t is in memory that Go can access, and has one of the standard engines. Others may have a Transpose of their own.
 func onCPU(t *tensor.Dense) bool {
 	return isStandardEngine(t.Engine()) && t.IsNativelyAccessible()
+}
+
+// canCopy reports whether rowMajor can copy all there is to t.
+func canCopy(t *tensor.Dense) bool {
+	return (isPlain(t.Dtype()) || t.Dtype() == tensor.String) && onCPU(t) && !t.IsMasked()
 }
 
 // permute copies src, which has the given shape, to dst with the axes in the order of the pattern.
@@ -1400,6 +1440,15 @@ func (op reshapeOp) Do(vals ...Value) (Value, error) {
 	switch vals[0].(type) {
 	case tensor.Tensor:
 		if v, ok := vals[0].(*tensor.Dense); ok {
+			if canCopy(v) { // the order of the elements is that of the shape
+				e := v.Engine()
+				if v, err = rowMajor(v); err != nil {
+					return nil, err
+				}
+				if v != vals[0] {
+					tensor.WithEngine(e)(v)
+				}
+			}
 			if v.IsView() {
 				val = v.Materialize()
 			} else {

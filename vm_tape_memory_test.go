@@ -682,7 +682,7 @@ func TestWithMemoryReuse_alloc(t *testing.T) {
 	require.Equal(t, memory[0], memory[2])
 }
 
-// There is no point in memory for results that the op doesn't write to it.
+// The transposeOp writes integers to the memory of the machine too.
 func TestWithMemoryReuse_transposeOfInts(t *testing.T) {
 	g := NewGraph()
 	x := NodeFromAny(g, tensor.New(tensor.WithShape(1, 2, 3, 4), tensor.WithBacking(tensor.Range(Int32, 0, 24))), WithName("x"))
@@ -693,7 +693,7 @@ func TestWithMemoryReuse_transposeOfInts(t *testing.T) {
 	defer m.Close()
 	require.NoError(t, m.RunAll())
 	require.Equal(t, x.Value().Data(), n.Value().Data())
-	require.Empty(t, m.mem.blocks)
+	require.Len(t, m.mem.blocks, 1)
 }
 
 // A small result that is needed for long doesn't take the memory that large ones could share.

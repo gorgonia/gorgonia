@@ -110,6 +110,63 @@ func TestTransposeOp_anyPattern(t *testing.T) {
 	}
 }
 
+// All types without pointers go to the memory that was passed in, also in a machine that reuses it.
+func TestTransposeOp_types(t *testing.T) {
+	for _, dt := range []tensor.Dtype{tensor.Bool, tensor.Int, tensor.Int8, tensor.Int16, tensor.Int32, tensor.Int64, tensor.Uint, tensor.Uint8,
+		tensor.Uint16, tensor.Uint32, tensor.Uint64, Float32, Float64, tensor.Complex64, tensor.Complex128} {
+		t.Run(dt.String(), func(t *testing.T) {
+			x := tensor.New(tensor.WithShape(3, 4, 5), tensor.Of(dt))
+			for i := 0; i < 60; i++ {
+				switch v := reflect.New(dt.Type).Elem(); v.Kind() {
+				case reflect.Bool:
+					x.Set(i, i%7 < 3)
+				case reflect.Complex64, reflect.Complex128:
+					v.SetComplex(complex(float64(i), 1))
+					x.Set(i, v.Interface())
+				default:
+					x.Set(i, reflect.ValueOf(i).Convert(dt.Type).Interface())
+				}
+			}
+			check := func(y Value) {
+				require.Equal(t, tensor.Shape{5, 3, 4}, y.Shape())
+				for i := 0; i < 60; i++ {
+					require.Equal(t, x.Get(i), y.(*tensor.Dense).Get(i%5*12+i/5), "element %d", i)
+				}
+			}
+			prealloc := tensor.New(tensor.WithShape(5, 3, 4), tensor.Of(dt))
+			y, err := transposeOp{pattern: []int{2, 0, 1}, d: 3}.UsePreallocDo(prealloc, x)
+			require.NoError(t, err)
+			require.True(t, y == Value(prealloc))
+			check(y)
+
+			g := NewGraph()
+			n := NodeFromAny(g, x, WithName("x"))
+			out := Must(Transpose(Must(Transpose(Must(Transpose(n, 2, 0, 1)), 1, 2, 0)), 2, 0, 1))
+			m := NewTapeMachine(g, WithMemoryReuse(out), WithResultReuse())
+			defer m.Close()
+			for i := 0; i < 3; i++ {
+				require.NoError(t, m.RunAll())
+				check(out.Value())
+				m.Reset()
+			}
+		})
+	}
+
+	for _, shape := range []tensor.Shape{{0, 3}, {3, 0}} {
+		for _, dt := range []tensor.Dtype{Float32, tensor.Int64} {
+			y, err := transposeOp{pattern: []int{1, 0}, d: 2}.Do(tensor.New(tensor.WithShape(shape...), tensor.Of(dt)))
+			require.NoError(t, err)
+			require.Equal(t, tensor.Shape{shape[1], shape[0]}, y.Shape())
+		}
+	}
+
+	// Strings have pointers, which only work in memory of their own
+	x := tensor.New(tensor.WithShape(2, 2), tensor.WithBacking([]string{"a", "b", "c", "d"}))
+	y, err := transposeOp{pattern: []int{1, 0}, d: 2}.Do(x)
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "c", "b", "d"}, y.Data())
+}
+
 // Neither result shares memory with the input, not even if it consists of all elements.
 func TestSliceOp_ownMemory(t *testing.T) {
 	for _, x := range []*tensor.Dense{
