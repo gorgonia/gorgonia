@@ -128,9 +128,7 @@ func hasOwnResult(op Op) bool {
 // that it contained.
 func canReuse(op Op, dt tensor.Dtype) bool {
 	if dt != tensor.Float64 && dt != tensor.Float32 {
-		// The transposeOp allocates the results of other types
-		_, isTranspose := op.(transposeOp)
-		return isPlain(dt) && hasOwnResult(op) && !isTranspose
+		return isPlain(dt) && hasOwnResult(op)
 	}
 	if hasOwnResult(op) {
 		return true

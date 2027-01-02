@@ -1017,8 +1017,7 @@ func (op transposeOp) Do(inputs ...Value) (retVal Value, err error) {
 	t := inputs[0].(tensor.Tensor)
 
 	if d, ok := t.(*tensor.Dense); ok &&
-		(d.Dtype() == Float32 || d.Dtype() == Float64) &&
-		onCPU(d) && !d.RequiresIterator() && d.DataOrder().IsRowMajor() && d.DataOrder().IsContiguous() {
+		isPlain(d.Dtype()) && onCPU(d) && !d.RequiresIterator() && d.DataOrder().IsRowMajor() && d.DataOrder().IsContiguous() {
 		var shp tensor.Shape
 		if shp, err = op.InferShape(d.Shape()); err != nil {
 			return nil, err
@@ -1054,8 +1053,8 @@ func (op transposeOp) UsePreallocDo(prealloc Value, inputs ...Value) (Value, err
 func (op transposeOp) direct(dst, src *tensor.Dense) bool {
 	if !onCPU(src) || !onCPU(dst) ||
 		src.Dtype() != dst.Dtype() || src.Size() != dst.Size() ||
-		denseBasePtr(src) == denseBasePtr(dst) ||
-		src.RequiresIterator() || dst.RequiresIterator() ||
+		src.Uintptr() == dst.Uintptr() ||
+		src.RequiresIterator() || dst.RequiresIterator() || src.IsMasked() || dst.IsMasked() ||
 		!src.DataOrder().IsRowMajor() || !src.DataOrder().IsContiguous() ||
 		!dst.DataOrder().IsRowMajor() || !dst.DataOrder().IsContiguous() {
 		return false
@@ -1071,6 +1070,7 @@ func (op transposeOp) direct(dst, src *tensor.Dense) bool {
 			return false
 		}
 	}
+	// Data allocates, which these two don't need
 	switch src.Dtype() {
 	case tensor.Float32:
 		permute(dst.Float32s(), src.Float32s(), sh, pat, op.serial)
@@ -1079,7 +1079,37 @@ func (op transposeOp) direct(dst, src *tensor.Dense) bool {
 		permute(dst.Float64s(), src.Float64s(), sh, pat, op.serial)
 		return true
 	}
-	return false
+	switch in := src.Data().(type) {
+	case []bool:
+		permute(dst.Data().([]bool), in, sh, pat, op.serial)
+	case []int:
+		permute(dst.Data().([]int), in, sh, pat, op.serial)
+	case []int8:
+		permute(dst.Data().([]int8), in, sh, pat, op.serial)
+	case []int16:
+		permute(dst.Data().([]int16), in, sh, pat, op.serial)
+	case []int32:
+		permute(dst.Data().([]int32), in, sh, pat, op.serial)
+	case []int64:
+		permute(dst.Data().([]int64), in, sh, pat, op.serial)
+	case []uint:
+		permute(dst.Data().([]uint), in, sh, pat, op.serial)
+	case []uint8:
+		permute(dst.Data().([]uint8), in, sh, pat, op.serial)
+	case []uint16:
+		permute(dst.Data().([]uint16), in, sh, pat, op.serial)
+	case []uint32:
+		permute(dst.Data().([]uint32), in, sh, pat, op.serial)
+	case []uint64:
+		permute(dst.Data().([]uint64), in, sh, pat, op.serial)
+	case []complex64:
+		permute(dst.Data().([]complex64), in, sh, pat, op.serial)
+	case []complex128:
+		permute(dst.Data().([]complex128), in, sh, pat, op.serial)
+	default:
+		return false
+	}
+	return true
 }
 
 // isStandardEngine reports whether e is one of the standard CPU engines.
