@@ -149,6 +149,9 @@ func doKernel(op Op, prealloc Value, inputs []Value, f32 func(out []float32, in 
 	if err := checkArity(op, len(inputs)); err != nil {
 		return nil, err
 	}
+	if _, ok := inputs[0].(Scalar); ok {
+		return doScalars(op, inputs, f32, f64)
+	}
 	in, err := rowMajors(inputs...)
 	if err != nil {
 		return nil, errors.Wrapf(err, "Cannot perform %v", op)
@@ -177,6 +180,35 @@ func doKernel(op Op, prealloc Value, inputs []Value, f32 func(out []float32, in 
 	return out, nil
 }
 
+// doScalars is doKernel for ops that work on each element, if the inputs are scalars.
+func doScalars(op Op, inputs []Value, f32 func(out []float32, in []*tensor.Dense), f64 func(out []float64, in []*tensor.Dense)) (Value, error) {
+	in, ds := make([]*tensor.Dense, len(inputs)), make([]DimSizer, len(inputs))
+	for i, v := range inputs {
+		ds[i] = tensor.ScalarShape()
+		if _, ok := v.(Scalar); !ok || v.Dtype() != inputs[0].Dtype() {
+			return nil, errors.Errorf("Cannot perform %v: Expected a %v scalar as input %d. Got %v of type %T", op, inputs[0].Dtype(), i, v, v)
+		}
+		in[i] = tensor.New(tensor.FromScalar(v.Data()))
+	}
+	if shape, err := op.InferShape(ds...); err != nil {
+		return nil, err
+	} else if !shape.IsScalar() {
+		return nil, errors.Errorf("Cannot perform %v on scalars", op)
+	}
+	switch dt := inputs[0].Dtype(); dt {
+	case tensor.Float32:
+		var out [1]float32
+		f32(out[:], in)
+		return NewF32(out[0]), nil
+	case tensor.Float64:
+		var out [1]float64
+		f64(out[:], in)
+		return NewF64(out[0]), nil
+	default:
+		return nil, errors.Errorf(nyiFail, op, dt)
+	}
+}
+
 // doAlloc implements Do in terms of UsePreallocDo.
 func doAlloc(op interface {
 	Op
@@ -192,6 +224,9 @@ func doAlloc(op interface {
 	shape, err := op.InferShape(ds...)
 	if err != nil {
 		return nil, err
+	}
+	if _, ok := inputs[0].(Scalar); ok {
+		return op.UsePreallocDo(nil, inputs...) // which returns one too
 	}
 	return op.UsePreallocDo(tensor.New(tensor.Of(inputs[0].Dtype()), tensor.WithShape(shape...)), inputs...)
 }
