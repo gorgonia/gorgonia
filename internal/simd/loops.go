@@ -120,12 +120,11 @@ func ReLU(out, x []float32) {
 	if n > 0 {
 		relu(n, &out[0], &x[0])
 	}
-	for i := n; i < len(x); i++ {
-		if x[i] < 0 {
-			out[i] = 0
-		} else {
-			out[i] = x[i]
-		}
+	if n < len(x) {
+		var in, tmp [4]float32 // for the same zeros: -0 stays as it is on AMD64, but becomes 0 on ARM64
+		copy(in[:], x[n:])
+		relu(4, &tmp[0], &in[0])
+		copy(out[n:], tmp[:])
 	}
 }
 
@@ -136,12 +135,12 @@ func AddReLU(out, a, b []float32) {
 	if n > 0 {
 		addRelu(n, &out[0], &a[0], &b[0])
 	}
-	for i := n; i < len(a); i++ {
-		if v := a[i] + b[i]; v < 0 {
-			out[i] = 0
-		} else {
-			out[i] = v
-		}
+	if n < len(a) {
+		var x, y, tmp [4]float32 // as in ReLU
+		copy(x[:], a[n:])
+		copy(y[:], b[n:])
+		addRelu(4, &tmp[0], &x[0], &y[0])
+		copy(out[n:], tmp[:])
 	}
 }
 
